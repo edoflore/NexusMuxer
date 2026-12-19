@@ -28,4 +28,4 @@ To remove the certificates later:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Trust-EdoardoFlore-Cert.ps1 -Uninstall
 ```
 
-Note: Self-signed certificates are only trusted on Windows PCs where `Trust-EdoardoFlore-Cert.ps1` has been run. On a clean third-party PC without importing the root certificate, Windows SmartScreen may still show an unknown-publisher warning even if the Authenticode signature itself is intact.
+Note: Self-signed certificates are only trusted on Windows PCs where `Trust-EdoardoFlore-Cert.ps1` has been run. On a clean third-party PC without importing the root certificate, OS security prompts may still show an unknown-publisher warning even if the Authenticode signature itself is intact.

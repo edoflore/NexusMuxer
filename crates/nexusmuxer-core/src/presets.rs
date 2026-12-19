@@ -1315,14 +1315,14 @@ mod tests {
         let all = RuleEngine::list_all_presets(&store);
         assert_eq!(all.len(), 4);
         assert!(all.iter().all(|p| !p.is_custom));
-        assert!(!all.iter().any(|p| p.id == "lg_oled_c5_sonos_mkv"));
-        assert!(!all.iter().any(|p| p.id == "youtube_hdr10_clean_mkv"));
+        assert!(!all.iter().any(|p| p.id == "smart_tv_dv81_mkv"));
+        assert!(!all.iter().any(|p| p.id == "streaming_hdr10_clean_mkv"));
         assert!(!all.iter().any(|p| p.id == "gpu_compact_hevc_dv81"));
 
         let lg_spec = CustomPresetSpec {
-            id: "lg_oled_c5_sonos_mkv".into(),
-            name: "LG OLED C5 / webOS + Sonos (MKV DV 8.1)".into(),
-            description: "LG TV + Sonos profile".into(),
+            id: "smart_tv_dv81_mkv".into(),
+            name: "Smart TV + Soundbar (MKV DV 8.1)".into(),
+            description: "Smart TV + soundbar profile".into(),
             target_hint: ".mkv".into(),
             target_container: Some(ContainerFormat::Matroska),
             is_demux: false,
@@ -1342,9 +1342,9 @@ mod tests {
             verify_output: true,
         };
         let yt_spec = CustomPresetSpec {
-            id: "youtube_hdr10_clean_mkv".into(),
-            name: "YouTube 4K Pure HDR10 (MKV without DV)".into(),
-            description: "YouTube 4K HDR10".into(),
+            id: "streaming_hdr10_clean_mkv".into(),
+            name: "4K Pure HDR10 (MKV without DV)".into(),
+            description: "4K HDR10 streaming profile".into(),
             target_hint: ".mkv".into(),
             target_container: Some(ContainerFormat::Matroska),
             is_demux: false,
@@ -1366,7 +1366,7 @@ mod tests {
 
         let g = remux_dv7_dts_graph();
         let res_lg = RuleEngine::apply_preset_with_store(
-            "lg_oled_c5_sonos_mkv",
+            "smart_tv_dv81_mkv",
             &[g.clone()],
             &PresetApplyOptions {
                 output_path: PathBuf::from("out_lg.mp4"),
@@ -1400,7 +1400,7 @@ mod tests {
         }
 
         let res_yt = RuleEngine::apply_preset_with_store(
-            "youtube_hdr10_clean_mkv",
+            "streaming_hdr10_clean_mkv",
             &[g],
             &PresetApplyOptions {
                 output_path: PathBuf::from("yt.mkv"),
@@ -1417,8 +1417,8 @@ mod tests {
         ));
         assert!(matches!(res_yt.job_spec.track_ops[3].action, TrackAction::Drop));
 
-        assert!(store.delete("youtube_hdr10_clean_mkv").unwrap());
-        assert!(store.get("youtube_hdr10_clean_mkv").is_none());
+        assert!(store.delete("streaming_hdr10_clean_mkv").unwrap());
+        assert!(store.get("streaming_hdr10_clean_mkv").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

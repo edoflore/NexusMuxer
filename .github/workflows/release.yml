@@ -1,0 +1,121 @@
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Git tag to attach to the release (e.g. v1.0.0)"
+        required: true
+        type: string
+        default: v1.0.0
+      draft:
+        description: "Create as a Draft Release for review before publishing"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Installer & Portable Package (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read app version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = Get-Content -Path "Cargo.toml" -Raw
+          if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+            "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            "setup_exe=NexusMuxer-v$ver-Setup.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            "portable_zip=NexusMuxer-v$ver-Portable-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            Write-Host "Detected NexusMuxer version: $ver"
+          } else {
+            throw "Failed to read version from Cargo.toml"
+          }
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Ensure Inno Setup 6.7+ is available
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $needInstall = $true
+          if ($iscc) {
+            $ver = (Get-Item $iscc).VersionInfo
+            Write-Host "Found ISCC.exe version $($ver.ProductVersion) at $iscc"
+            if ($ver.FileMajorPart -gt 6 -or ($ver.FileMajorPart -eq 6 -and $ver.FileMinorPart -ge 7)) {
+              $needInstall = $false
+            }
+          }
+          if ($needInstall) {
+            Write-Host "Installing/upgrading Inno Setup 6 via winget..."
+            winget install --id JRSoftware.InnoSetup --exact --silent --accept-source-agreements --accept-package-agreements
+          }
+
+      - name: Install GUI npm dependencies
+        shell: pwsh
+        run: |
+          Push-Location gui
+          npm ci
+          Pop-Location
+
+      - name: Build release packages (unsigned cloud build)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 `
+            -FetchTools `
+            -SkipSign
+
+      - name: Upload workflow release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/${{ steps.meta.outputs.setup_exe }}
+            dist/${{ steps.meta.outputs.portable_zip }}
+            dist/SHA256SUMS.txt
+            packaging/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name }}
+          name: NexusMuxer ${{ inputs.tag_name }}
+          draft: ${{ inputs.draft }}
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.meta.outputs.setup_exe }}
+            dist/${{ steps.meta.outputs.portable_zip }}
+            dist/SHA256SUMS.txt
+            packaging/THIRD_PARTY_NOTICES.md
+          body: |
+            ## Downloads
+
+            - **Installer (`.exe` — Recommended):** `${{ steps.meta.outputs.setup_exe }}` — Complete desktop suite with bundled open-source toolchain; supports per-user installation without administrator privileges or system-wide installation.
+            - **Portable (`.zip`):** `${{ steps.meta.outputs.portable_zip }}` — Extract anywhere and launch `NexusMuxer-v${{ steps.meta.outputs.version }}.exe` directly.
+            - **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
+
+            See `THIRD_PARTY_NOTICES.md` for bundled upstream tool licenses and source links.

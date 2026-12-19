@@ -706,10 +706,10 @@ fn validate_copy_compatibility(
                                 IssueSeverity::Info,
                                 "MKV_DV_PROFILE7_HINT",
                                 format!(
-                                    "Video track #{} is Dolby Vision Profile 7 in direct copy to MKV: many Smart TVs (e.g. LG webOS) fall back to HDR10.",
+                                    "Video track #{} is DV Profile 7 in direct copy to MKV: many Smart TVs fall back to HDR10.",
                                     track.index
                                 ),
-                                Some("Use `ProcessHdr(ConvertDv7To81)` to maximize Dolby Vision compatibility in MKV."),
+                                Some("Use `ProcessHdr(ConvertDv7To81)` to maximize DV compatibility in MKV."),
                             );
                         }
                     }

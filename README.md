@@ -1,8 +1,18 @@
 # NexusMuxer (NexMux) v1.0.0
 
-**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and Dolby Vision streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
+**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
 
 It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a **Tauri v2 + React/TypeScript desktop GUI** featuring light/dark/system themes, Windows taskbar progress integration, persistent window placement, live queue logs, batch folder processing, and custom Smart Presets.
+
+---
+
+## Download & Installation
+
+Pre-built Windows x64 binaries are available on the [Releases page](https://github.com/edoflore/nexusmuxer/releases/latest):
+
+- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.0.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
+- **Portable (`.zip`):** `NexusMuxer-v1.0.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.0.0.exe` directly (no installation required).
+- **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
 
 ---
 
@@ -10,8 +20,8 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 
 - **Unified Media Engine:** Orchestrates an isolated external toolchain (`FFmpeg`, `MKVToolNix`, `GPAC/MP4Box`, `dovi_tool`, `hdr10plus_tool`, `tsMuxeR`, `MediaInfo CLI`, `NVEncC64`, `QSVEncC64`, `VCEEncC64`, `SubtitleEdit CLI / SeConv`).
 - **Safe High-Volume I/O:** Atomic `.part.<ext>` writes with commit-on-zero-exit, pre-flight free-space checks (`GetDiskFreeSpaceExW`), Windows Job Objects (`KILL_ON_JOB_CLOSE`), and `BelowNormal` CPU priority with EcoQoS disabled.
-- **HDR & Dolby Vision Workflows:** Profile 7 to 8.1 conversion, RPU/HDR10+ sidecar extraction and injection, streaming in-RAM pipe nodes (`ffmpeg | dovi_tool/hdr10plus_tool`), and hardware auto-crop.
-- **Smart MP4/MOV Remux:** Direct single-pass FFmpeg remux for non-Dolby-Vision MP4/MOV outputs (preserving MPEG-TS PTS/DTS/sync tables on Open-GOP 8K/4K HEVC streams) with automatic `MP4Box` routing for Dolby Vision (`dvcC`/`dvvC`).
+- **Dynamic HDR & DV Workflows:** Profile 7 to 8.1 conversion, RPU/HDR10+ sidecar extraction and injection, streaming in-RAM pipe nodes (`ffmpeg | dovi_tool/hdr10plus_tool`), and hardware auto-crop.
+- **Smart MP4/MOV Remux:** Direct single-pass FFmpeg remux for standard (non-DV) MP4/MOV outputs (preserving MPEG-TS PTS/DTS/sync tables on Open-GOP 8K/4K HEVC streams) with automatic `MP4Box` routing for DV streams (`dvcC`/`dvvC`).
 - **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
 - **Desktop UX (v1.0.0):**
   - Native Windows taskbar progress bar during active jobs.
@@ -85,6 +95,6 @@ External command-line tools bundled inside the isolated `tools/` directory of of
 
 ---
 
-## Trademark Disclaimer
+## Disclaimer
 
-NexusMuxer is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Dolby Laboratories, LG Electronics, Sonos, Google/YouTube, NVIDIA, Intel, AMD, Microsoft, or any upstream tool maintainer. Brand and format names are used strictly in a descriptive technical context to denote compatibility.
+NexusMuxer is an independent open-source project and is not affiliated with, endorsed by, or sponsored by any hardware vendor, platform provider, or upstream tool maintainer.

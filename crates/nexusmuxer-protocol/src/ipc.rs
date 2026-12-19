@@ -451,7 +451,7 @@ mod tests {
             method: IpcMethod::ScanBatch {
                 input_dir: PathBuf::from("D:\\Series\\S01"),
                 output_dir: PathBuf::from("D:\\Out\\S01"),
-                preset_id: "lg_oled_c5_sonos_mkv".into(),
+                preset_id: "universal_mp4_dv".into(),
                 recursive: true,
                 extensions: Some(vec!["mkv".into()]),
             },

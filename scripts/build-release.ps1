@@ -123,6 +123,37 @@ function Find-SignTool {
     return $null
 }
 
+function Resolve-PfxLeafThumbprint([string]$PfxPath, [string]$Password) {
+    $col = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+    $col.Import($PfxPath, $Password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet)
+
+    $withKey = @($col | Where-Object { $_.HasPrivateKey })
+    if ($withKey.Count -eq 0) {
+        return $null
+    }
+
+    $leaf = $withKey | Where-Object {
+        $isCa = $false
+        foreach ($ext in $_.Extensions) {
+            if ($ext -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] -and $ext.CertificateAuthority) {
+                $isCa = $true
+            }
+        }
+        $hasCodeSignEku = @($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq "1.3.6.1.5.5.7.3.3" }).Count -gt 0
+        (-not $isCa) -and $hasCodeSignEku
+    } | Select-Object -First 1
+
+    if (-not $leaf) {
+        $leaf = $withKey | Where-Object {
+            @($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq "1.3.6.1.5.5.7.3.3" }).Count -gt 0
+        } | Select-Object -First 1
+    }
+    if (-not $leaf) {
+        $leaf = $withKey | Select-Object -First 1
+    }
+    return $leaf.Thumbprint
+}
+
 function Resolve-SigningConfig {
     if ($SkipSign) { return }
     if ([string]::IsNullOrWhiteSpace($SignCertPfx) -and [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
@@ -134,6 +165,13 @@ function Resolve-SigningConfig {
                 $script:SignCertPassword = (Get-Content -Path $defaultPwdFile -Raw).Trim()
             }
             Write-Host "    Auto-detected local signing certificate: $defaultPfx" -ForegroundColor DarkGray
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SignCertPfx) -and [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+        $resolvedThumb = Resolve-PfxLeafThumbprint -PfxPath $SignCertPfx -Password $SignCertPassword
+        if (-not [string]::IsNullOrWhiteSpace($resolvedThumb)) {
+            $script:SignCertThumbprint = $resolvedThumb
+            Write-Host "    Selected leaf code-signing cert thumbprint: $resolvedThumb" -ForegroundColor DarkGray
         }
     }
 }
@@ -154,6 +192,9 @@ function Sign-BinaryIfConfigured([string]$FilePath) {
         $baseArgs += @("/f", $SignCertPfx)
         if (-not [string]::IsNullOrWhiteSpace($SignCertPassword)) {
             $baseArgs += @("/p", $SignCertPassword)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+            $baseArgs += @("/sha1", $SignCertThumbprint)
         }
     } else {
         $baseArgs += @("/sha1", $SignCertThumbprint)
@@ -189,11 +230,14 @@ function Get-InnoSignToolCommand {
     }
     $signtool = Find-SignTool
     if (-not $signtool) { return $null }
-    $cmd = "`"$signtool`" sign /fd SHA256 /d `"NexusMuxer`""
+    $cmd = "`$q$signtool`$q sign /fd SHA256 /d `$qNexusMuxer`$q"
     if (-not [string]::IsNullOrWhiteSpace($SignCertPfx)) {
-        $cmd += " /f `"$SignCertPfx`""
+        $cmd += " /f `$q$SignCertPfx`$q"
         if (-not [string]::IsNullOrWhiteSpace($SignCertPassword)) {
-            $cmd += " /p `"$SignCertPassword`""
+            $cmd += " /p `$q$SignCertPassword`$q"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+            $cmd += " /sha1 $SignCertThumbprint"
         }
     } else {
         $cmd += " /sha1 $SignCertThumbprint"
@@ -470,7 +514,9 @@ Directories:
             & $Iscc @isccArgs
             if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed (exit $LASTEXITCODE)" }
             $SetupExe = Join-Path $DistDir $SetupName
-            Sign-BinaryIfConfigured $SetupExe
+            if ([string]::IsNullOrWhiteSpace($innoSignCmd)) {
+                Sign-BinaryIfConfigured $SetupExe
+            }
             $Artifacts += $SetupExe
             Write-Host "    Created: $SetupExe" -ForegroundColor Green
         }

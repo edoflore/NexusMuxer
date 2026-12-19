@@ -1,0 +1,75 @@
+{
+  "job_id": "demo_dv81_eac3",
+  "inputs": [
+    "D:\\Media\\Sample_Movie_4K_HDR.mkv"
+  ],
+  "output": {
+    "mode": "mux",
+    "output_path": "D:\\Output\\Sample_Movie_4K_HDR_remux.mkv",
+    "target_container": "matroska",
+    "title": "Sample Movie (NexusMuxer)",
+    "keep_chapters": true,
+    "keep_attachments": false,
+    "external_chapters_input": null
+  },
+  "scratch_dir": null,
+  "track_ops": [
+    {
+      "source_input_index": 0,
+      "source_track_index": 0,
+      "action": { "op": "copy" },
+      "override_language": null,
+      "override_title": null,
+      "set_default": true,
+      "set_forced": false,
+      "delay_ms_override": null,
+      "frame_rate_override": null,
+      "demux_filename_override": null
+    },
+    {
+      "source_input_index": 0,
+      "source_track_index": 1,
+      "action": {
+        "op": "transcode_audio",
+        "target_codec": "eac3",
+        "bitrate_kbps": 640,
+        "channels": 2,
+        "sample_rate_hz": 48000,
+        "speed_conversion": null
+      },
+      "override_language": "eng",
+      "override_title": "English E-AC3",
+      "set_default": true,
+      "set_forced": false,
+      "delay_ms_override": null,
+      "frame_rate_override": null,
+      "demux_filename_override": null
+    },
+    {
+      "source_input_index": 0,
+      "source_track_index": 2,
+      "action": { "op": "drop" },
+      "override_language": null,
+      "override_title": null,
+      "set_default": null,
+      "set_forced": null,
+      "delay_ms_override": null,
+      "frame_rate_override": null,
+      "demux_filename_override": null
+    },
+    {
+      "source_input_index": 0,
+      "source_track_index": 3,
+      "action": { "op": "copy" },
+      "override_language": "eng",
+      "override_title": null,
+      "set_default": false,
+      "set_forced": false,
+      "delay_ms_override": null,
+      "frame_rate_override": null,
+      "demux_filename_override": null
+    }
+  ],
+  "cleanup_policy": "delete_on_success_keep_on_error",
+  "verify_output": true
+}

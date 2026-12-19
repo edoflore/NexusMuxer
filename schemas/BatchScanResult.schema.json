@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BatchScanResult",
+  "description": "Result of scanning a folder in batch mode before queueing jobs.",
+  "type": "object",
+  "required": [
+    "input_dir",
+    "items",
+    "output_dir",
+    "preset_id",
+    "recursive",
+    "total_size_bytes"
+  ],
+  "properties": {
+    "input_dir": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/BatchFileEntry"
+      }
+    },
+    "output_dir": {
+      "type": "string"
+    },
+    "preset_id": {
+      "type": "string"
+    },
+    "recursive": {
+      "type": "boolean"
+    },
+    "total_size_bytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "BatchFileEntry": {
+      "type": "object",
+      "required": [
+        "file_size_bytes",
+        "input_path",
+        "relative_path",
+        "suggested_output_path"
+      ],
+      "properties": {
+        "file_size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "input_path": {
+          "type": "string"
+        },
+        "relative_path": {
+          "type": "string"
+        },
+        "suggested_output_path": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

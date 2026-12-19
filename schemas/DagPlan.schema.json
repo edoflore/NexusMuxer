@@ -1,0 +1,83 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DagPlan",
+  "description": "Execution plan (DAG) exposed to the GUI, including in dry-run mode.",
+  "type": "object",
+  "required": [
+    "job_id",
+    "nodes",
+    "scratch_workspace"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string"
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DagNode"
+      }
+    },
+    "scratch_workspace": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "DagNode": {
+      "type": "object",
+      "required": [
+        "command_preview",
+        "depends_on",
+        "expected_outputs",
+        "id",
+        "label",
+        "tool"
+      ],
+      "properties": {
+        "command_preview": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expected_outputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "resource": {
+          "default": "cpu_io",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NodeResource"
+            }
+          ]
+        },
+        "tool": {
+          "type": "string"
+        }
+      }
+    },
+    "NodeResource": {
+      "description": "Resource class used by a DAG node (enables dedicated GPU vs CPU/I/O semaphores).",
+      "type": "string",
+      "enum": [
+        "cpu_io",
+        "gpu"
+      ]
+    }
+  }
+}

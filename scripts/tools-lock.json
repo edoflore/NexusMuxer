@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "architecture": "x86_64-pc-windows",
+  "tools": {
+    "ffmpeg": {
+      "version": "n9.1-7-gb19b76de55",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip",
+      "sha256": "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4",
+      "subdir": "ffmpeg",
+      "license": "GPL-3.0",
+      "source_code_url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45"
+    },
+    "dovi_tool": {
+      "version": "2.3.4",
+      "url": "https://github.com/quietvoid/dovi_tool/releases/download/2.3.4/dovi_tool-2.3.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "0d9733d311dfe49f9dca0c350f7e6d978182673d333c6f07f7365daf9e6c81eb",
+      "subdir": "",
+      "license": "MIT",
+      "source_code_url": "https://github.com/quietvoid/dovi_tool/archive/refs/tags/2.3.4.tar.gz"
+    },
+    "hdr10plus_tool": {
+      "version": "1.7.2",
+      "url": "https://github.com/quietvoid/hdr10plus_tool/releases/download/1.7.2/hdr10plus_tool-1.7.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "82b2d560073941b14c6511a431f429e33e134e5caefb60d7e8f6f6e6da8e16ba",
+      "subdir": "",
+      "license": "MIT",
+      "source_code_url": "https://github.com/quietvoid/hdr10plus_tool/archive/refs/tags/1.7.2.tar.gz"
+    },
+    "tsmuxer": {
+      "version": "nightly-2024-06-06-02-00-53",
+      "url": "https://github.com/justdan96/tsMuxer/releases/download/nightly-2024-06-06-02-00-53/w64.zip",
+      "sha256": "6080376c57c54a39d9a8dc700e878929a33b33a685037d6bf3f01e406000d4bb",
+      "subdir": "",
+      "license": "Apache-2.0",
+      "source_code_url": "https://github.com/justdan96/tsMuxer"
+    },
+    "mediainfo_cli": {
+      "version": "26.12",
+      "url": "https://mediaarea.net/download/binary/mediainfo/26.12/MediaInfo_CLI_26.12_Windows_x64.zip",
+      "sha256": "a293fb47f22d1bdb9226ac13217f7862358951fed6da088ce68898e864270f17",
+      "subdir": "",
+      "license": "BSD-2-Clause",
+      "source_code_url": "https://mediaarea.net/en/MediaInfo/Download/Source"
+    },
+    "mkvtoolnix": {
+      "version": "104.0",
+      "url": "https://mkvtoolnix.download/windows/releases/104.0/mkvtoolnix-64-bit-104.0.7z",
+      "sha256": "4d14b615819d2e106893d68114e45f7bbe8092dcb4c7c3599a0c0a52313321a9",
+      "subdir": "",
+      "license": "GPL-2.0",
+      "source_code_url": "https://mkvtoolnix.download/sources/mkvtoolnix-104.0.tar.xz"
+    },
+    "gpac": {
+      "version": "v26.07.0",
+      "build_mode": "mp4box_mini_msvc",
+      "url": "https://github.com/gpac/gpac/archive/refs/tags/v26.07.0.tar.gz",
+      "sha256": "57822c1a74dcb83d76ff1f671e1b4fae2e7614e8194a5adb9f20661e0e9421dd",
+      "subdir": "gpac",
+      "license": "LGPL-2.1",
+      "source_code_url": "https://github.com/gpac/gpac/archive/refs/tags/v26.07.0.tar.gz"
+    },
+    "nvencc": {
+      "version": "9.44",
+      "url": "https://github.com/rigaya/NVEnc/releases/download/9.44/NVEncC_9.44_x64.7z",
+      "sha256": "c0624adae3e66229cc661ec3f8a6d381bf20b50e55aae41c616e596081792be2",
+      "subdir": "nvencc",
+      "license": "MIT",
+      "source_code_url": "https://github.com/rigaya/NVEnc/archive/refs/tags/9.44.tar.gz"
+    },
+    "qsvencc": {
+      "version": "8.40",
+      "url": "https://github.com/rigaya/QSVEnc/releases/download/8.40/QSVEncC_8.40_x64.7z",
+      "sha256": "4208557a8ca871fb62a80b8c0a837e492dcc9100ae506ceac948a796106470bd",
+      "subdir": "qsvencc",
+      "license": "MIT",
+      "source_code_url": "https://github.com/rigaya/QSVEnc/archive/refs/tags/8.40.tar.gz"
+    },
+    "vceencc": {
+      "version": "9.25",
+      "url": "https://github.com/rigaya/VCEEnc/releases/download/9.25/VCEEncC_9.25_x64.7z",
+      "sha256": "a70054061ddf3c1e86d59851f3e965199a85adee96443f5f78fef8e3750bc1ef",
+      "subdir": "vceencc",
+      "license": "MIT",
+      "source_code_url": "https://github.com/rigaya/VCEEnc/archive/refs/tags/9.25.tar.gz"
+    },
+    "subtitleedit_seconv": {
+      "version": "v5.4.0",
+      "url": "https://github.com/SubtitleEdit/subtitleedit/releases/download/v5.4.0/SeConv-Windows-x64.zip",
+      "sha256": "aea19664f460fcfb84e8ba8eca72419091818c6005d4e063d9950c41ea81062d",
+      "subdir": "subtitleedit",
+      "license": "GPL-3.0",
+      "source_code_url": "https://github.com/SubtitleEdit/subtitleedit/archive/refs/tags/v5.4.0.tar.gz"
+    }
+  },
+  "redist": {
+    "vc_redist_x64": {
+      "version": "14.42+",
+      "url": "https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe",
+      "sha256": "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b",
+      "license": "Microsoft Visual C++ Redistributable"
+    }
+  }
+}

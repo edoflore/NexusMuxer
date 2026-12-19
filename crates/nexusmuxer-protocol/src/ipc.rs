@@ -1,0 +1,544 @@
+use crate::events::JobEvent;
+use crate::hardware::{AutoCropResult, HardwareCapabilities};
+use crate::job::{
+    DagPlan, JobSpec, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
+    VideoEncoderBackend,
+};
+use crate::media::{ContainerFormat, MediaGraph};
+use crate::toolchain::ToolchainStatus;
+#[cfg(feature = "schema")]
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+
+/// NDJSON request sent by the GUI (or a CLI client) to the `nexusmuxer serve` daemon
+/// over the Named Pipe `\\.\pipe\nexusmuxer-ipc` or `--stdio`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct IpcRequest {
+    /// Unique request identifier (echoed in the corresponding response).
+    pub id: String,
+    #[serde(flatten)]
+    pub method: IpcMethod,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum IpcMethod {
+    /// Daemon health check and protocol version.
+    Ping,
+    /// Full external toolchain status (`nexmux doctor`).
+    GetToolchain,
+    /// GPU hardware detection (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA).
+    GetHardware,
+    /// Unified MediaGraph analysis of a container or standalone component.
+    Probe { path: PathBuf },
+    /// Black-bar auto-crop accelerated via GPU hardware decoding (CUDA/D3D11VA/QSV) or CPU fallback.
+    CropDetect {
+        path: PathBuf,
+        #[serde(default)]
+        prefer_cuda: Option<bool>,
+        #[serde(default)]
+        prefer_hwaccel: Option<bool>,
+    },
+    /// Lists all available Smart Presets (built-in + user-saved custom presets).
+    ListPresets,
+    /// Retrieves the editable definition of a custom preset saved in `%AppData%\NexusMuxer\presets`.
+    GetCustomPreset { preset_id: String },
+    /// Creates or updates a persistent custom user preset on disk.
+    SaveCustomPreset { preset: CustomPresetSpec },
+    /// Deletes a custom user preset (rejects deletion of built-in presets).
+    DeleteCustomPreset { preset_id: String },
+    /// Applies a Smart Preset (built-in or custom) to one or more inputs, generating a `JobSpec`.
+    ApplyPreset {
+        preset_id: String,
+        inputs: Vec<PathBuf>,
+        output_path: PathBuf,
+        #[serde(default)]
+        preferred_languages: Option<Vec<String>>,
+        #[serde(default)]
+        scratch_dir: Option<PathBuf>,
+    },
+    /// Scans a folder (e.g. a TV series season) and previews batch files and outputs.
+    ScanBatch {
+        input_dir: PathBuf,
+        output_dir: PathBuf,
+        preset_id: String,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        extensions: Option<Vec<String>>,
+    },
+    /// Applies a Smart Preset to all discovered files in a folder and queues them in the JobManager.
+    SubmitBatch {
+        input_dir: PathBuf,
+        output_dir: PathBuf,
+        preset_id: String,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        extensions: Option<Vec<String>>,
+        #[serde(default)]
+        preferred_languages: Option<Vec<String>>,
+        #[serde(default)]
+        scratch_dir: Option<PathBuf>,
+        #[serde(default)]
+        max_parallel_cpu: Option<usize>,
+        #[serde(default)]
+        max_parallel_gpu: Option<usize>,
+        #[serde(default)]
+        enable_streaming_pipe: Option<bool>,
+    },
+    /// Pre-flight validation without spawning child processes.
+    ValidateJob {
+        spec: JobSpec,
+        #[serde(default)]
+        enable_streaming_pipe: Option<bool>,
+    },
+    /// Dry-run DAG planning without writing files to disk.
+    PlanJob {
+        spec: JobSpec,
+        #[serde(default)]
+        run_auto_crop: bool,
+        #[serde(default)]
+        enable_streaming_pipe: Option<bool>,
+    },
+    /// Queues and runs a job in the background; events stream as `IpcMessage::Event`.
+    SubmitJob {
+        spec: JobSpec,
+        #[serde(default)]
+        max_parallel_cpu: Option<usize>,
+        #[serde(default)]
+        max_parallel_gpu: Option<usize>,
+        #[serde(default)]
+        enable_streaming_pipe: Option<bool>,
+        /// If true, forces immediate parallel start, bypassing the `max_concurrent_jobs` queue limit.
+        #[serde(default)]
+        start_immediately: bool,
+    },
+    /// Forces an immediate parallel start for a job currently waiting (`Queued`).
+    ForceStartJob { job_id: String },
+    /// Cancels a queued or running job (immediate termination via Win32 Job Object).
+    CancelJob { job_id: String },
+    /// Current status of a single job.
+    GetJobStatus { job_id: String },
+    /// List of all managed jobs (active, queued, and recent history).
+    ListJobs,
+    /// Removes all completed, failed, or cancelled jobs from queue history,
+    /// keeping any queued or running jobs intact.
+    ClearFinishedJobs,
+}
+
+/// NDJSON message emitted by the daemon to the GUI: either a response to a request
+/// or an asynchronous progress/log event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IpcMessage {
+    Response {
+        id: String,
+        result: IpcResult,
+    },
+    Error {
+        id: String,
+        code: i32,
+        message: String,
+        #[serde(default)]
+        details: Option<Value>,
+    },
+    Event {
+        event: JobEvent,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum IpcResult {
+    Pong {
+        protocol_version: String,
+        daemon_version: String,
+        pipe_name: String,
+    },
+    Toolchain(ToolchainStatus),
+    Hardware(HardwareCapabilities),
+    MediaGraph(MediaGraph),
+    AutoCrop(AutoCropResult),
+    Presets(Vec<PresetInfo>),
+    CustomPreset(Option<CustomPresetSpec>),
+    CustomPresetSaved(PresetInfo),
+    CustomPresetDeleted {
+        preset_id: String,
+        deleted: bool,
+    },
+    PresetApplied(PresetApplyResult),
+    BatchScanned(BatchScanResult),
+    BatchSubmitted(BatchSubmitResult),
+    Validation(ValidationReport),
+    Plan(DagPlan),
+    JobSubmitted(JobSummary),
+    JobForceStarted {
+        job_id: String,
+        started: bool,
+    },
+    JobCancelled {
+        job_id: String,
+        cancelled: bool,
+    },
+    JobStatus(Option<JobSummary>),
+    JobsList(Vec<JobSummary>),
+    JobsCleared {
+        removed_count: usize,
+    },
+}
+
+/// Summary descriptor of a Rule Engine Smart Preset (built-in or custom user preset).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PresetInfo {
+    pub id: String,
+    pub name: String,
+    pub category: PresetCategory,
+    pub description: String,
+    pub target_hint: String,
+    pub requires_gpu: bool,
+    pub is_demux: bool,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PresetCategory {
+    SmartTv,
+    WebUpload,
+    Universal,
+    GpuEncode,
+    AudioOnly,
+    Demux,
+    Custom,
+}
+
+/// Declarative definition of a custom Smart Preset saved by the user
+/// in `%AppData%\NexusMuxer\presets\<id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomPresetSpec {
+    /// Unique lowercase identifier (allowed characters: `a-z`, `0-9`, `_`, `-`).
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub target_hint: String,
+    /// Final container in Mux mode (e.g. `matroska`, `mp4`, `mpeg_ts`); ignored if `is_demux: true`.
+    #[serde(default)]
+    pub target_container: Option<ContainerFormat>,
+    /// If true, generates a `JobOutputMode::Demux` targeting the output directory.
+    #[serde(default)]
+    pub is_demux: bool,
+    /// Default languages for this preset (used when the request does not specify others).
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+    pub video_rule: CustomVideoRule,
+    pub audio_rule: CustomAudioRule,
+    pub subtitle_rule: CustomSubtitleRule,
+    #[serde(default = "default_true")]
+    pub keep_chapters: bool,
+    #[serde(default)]
+    pub keep_attachments: bool,
+    #[serde(default = "default_true")]
+    pub drop_commentary: bool,
+    #[serde(default = "default_true")]
+    pub verify_output: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum CustomVideoRule {
+    Copy,
+    Drop,
+    ConvertDv7To81 {
+        #[serde(default = "default_true")]
+        crop_rpu: bool,
+    },
+    StripDvToHdr10,
+    StripHdr10Plus,
+    ConvertHdr10PlusToDv81,
+    TranscodeNvEncC {
+        codec: TargetVideoCodec,
+        #[serde(default = "default_bit_depth_10")]
+        bit_depth: u8,
+        #[serde(default = "default_qvbr_20")]
+        qvbr: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default = "default_true")]
+        preserve_dynamic_hdr: bool,
+        #[serde(default = "default_true")]
+        auto_crop: bool,
+    },
+    /// Vendor-agnostic GPU transcode rule (supports NVIDIA NVEncC, Intel QSVEncC, AMD VCEEncC, and FFmpeg).
+    TranscodeGpu {
+        /// None = auto-select best detected GPU encoder (NVEncC / QSVEncC / VCEEncC).
+        #[serde(default)]
+        backend: Option<VideoEncoderBackend>,
+        codec: TargetVideoCodec,
+        #[serde(default = "default_bit_depth_10")]
+        bit_depth: u8,
+        #[serde(default = "default_qvbr_20")]
+        quality: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default = "default_true")]
+        preserve_dynamic_hdr: bool,
+        #[serde(default = "default_true")]
+        auto_crop: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum CustomAudioRule {
+    CopyAll,
+    KeepPreferredCopyOnly,
+    KeepPreferredConvertDts {
+        target_codec: TargetAudioCodec,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+    },
+    KeepPreferredConvertAll {
+        target_codec: TargetAudioCodec,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+    },
+    DropAll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum CustomSubtitleRule {
+    CopyAll,
+    KeepPreferredCopyAll,
+    KeepPreferredTextOnly,
+    KeepPreferredOcrGraphical {
+        target_format: TargetSubtitleFormat,
+        #[serde(default = "default_true")]
+        fix_common_errors: bool,
+    },
+    DropAll,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bit_depth_10() -> u8 {
+    10
+}
+
+fn default_qvbr_20() -> f32 {
+    20.0
+}
+
+/// Result of applying a Smart Preset to actual media files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PresetApplyResult {
+    pub preset_id: String,
+    pub job_spec: JobSpec,
+    /// Human-readable explanation of per-track decisions (useful in the GUI).
+    pub decisions: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Result of scanning a folder in batch mode before queueing jobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BatchScanResult {
+    pub input_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub preset_id: String,
+    pub recursive: bool,
+    pub total_size_bytes: u64,
+    pub items: Vec<BatchFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BatchFileEntry {
+    pub input_path: PathBuf,
+    pub relative_path: PathBuf,
+    pub file_size_bytes: u64,
+    pub suggested_output_path: PathBuf,
+}
+
+/// Result of submitting a folder batch to the JobManager.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BatchSubmitResult {
+    pub preset_id: String,
+    pub submitted_jobs: Vec<JobSummary>,
+    pub skipped_files: Vec<BatchSkippedFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BatchSkippedFile {
+    pub input_path: PathBuf,
+    pub reason: String,
+}
+
+/// Summary state of a job in the daemon-managed queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct JobSummary {
+    pub job_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub status: JobQueueStatus,
+    pub total_nodes: usize,
+    pub completed_nodes: usize,
+    pub progress_percent: f32,
+    pub current_node: Option<String>,
+    pub output_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub started_at_unix_ms: Option<u64>,
+    pub finished_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub eta_seconds: Option<u64>,
+    #[serde(default)]
+    pub throughput_mb_s: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JobQueueStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_request_and_message_serde_roundtrip() {
+        let ping = IpcRequest {
+            id: "req-1".into(),
+            method: IpcMethod::Ping,
+        };
+        let ping_json = serde_json::to_string(&ping).unwrap();
+        let parsed: IpcRequest = serde_json::from_str(&ping_json).unwrap();
+        assert_eq!(parsed.id, "req-1");
+        assert!(matches!(parsed.method, IpcMethod::Ping));
+
+        let batch = IpcRequest {
+            id: "req-batch".into(),
+            method: IpcMethod::ScanBatch {
+                input_dir: PathBuf::from("D:\\Series\\S01"),
+                output_dir: PathBuf::from("D:\\Out\\S01"),
+                preset_id: "lg_oled_c5_sonos_mkv".into(),
+                recursive: true,
+                extensions: Some(vec!["mkv".into()]),
+            },
+        };
+        let batch_json = serde_json::to_string(&batch).unwrap();
+        let parsed_b: IpcRequest = serde_json::from_str(&batch_json).unwrap();
+        assert!(matches!(parsed_b.method, IpcMethod::ScanBatch { .. }));
+
+        let custom = CustomPresetSpec {
+            id: "my_custom_tv".into(),
+            name: "My Custom TV".into(),
+            description: "Personal profile".into(),
+            target_hint: "MKV".into(),
+            target_container: Some(ContainerFormat::Matroska),
+            is_demux: false,
+            preferred_languages: vec!["ita".into(), "eng".into()],
+            video_rule: CustomVideoRule::ConvertDv7To81 { crop_rpu: true },
+            audio_rule: CustomAudioRule::KeepPreferredConvertDts {
+                target_codec: TargetAudioCodec::Eac3,
+                bitrate_kbps: Some(1536),
+            },
+            subtitle_rule: CustomSubtitleRule::KeepPreferredTextOnly,
+            keep_chapters: true,
+            keep_attachments: false,
+            drop_commentary: true,
+            verify_output: true,
+        };
+        let c_json = serde_json::to_string(&custom).unwrap();
+        let parsed_c: CustomPresetSpec = serde_json::from_str(&c_json).unwrap();
+        assert_eq!(parsed_c.id, "my_custom_tv");
+
+        let msg = IpcMessage::Response {
+            id: "req-1".into(),
+            result: IpcResult::Pong {
+                protocol_version: "1.5.0".into(),
+                daemon_version: "1.0.0".into(),
+                pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
+            },
+        };
+        let msg_json = serde_json::to_string(&msg).unwrap();
+        let _: IpcMessage = serde_json::from_str(&msg_json).unwrap();
+
+        let gpu_custom = CustomPresetSpec {
+            id: "my_gpu_auto".into(),
+            name: "My GPU Auto".into(),
+            description: "Vendor-agnostic GPU preset".into(),
+            target_hint: "MKV".into(),
+            target_container: Some(ContainerFormat::Matroska),
+            is_demux: false,
+            preferred_languages: vec!["eng".into()],
+            video_rule: CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::QsvEncC),
+                codec: TargetVideoCodec::Hevc,
+                bit_depth: 10,
+                quality: 20.0,
+                preset: None,
+                preserve_dynamic_hdr: true,
+                auto_crop: true,
+            },
+            audio_rule: CustomAudioRule::CopyAll,
+            subtitle_rule: CustomSubtitleRule::CopyAll,
+            keep_chapters: true,
+            keep_attachments: false,
+            drop_commentary: false,
+            verify_output: true,
+        };
+        let gpu_json = serde_json::to_string(&gpu_custom).unwrap();
+        let parsed_gpu: CustomPresetSpec = serde_json::from_str(&gpu_json).unwrap();
+        assert!(matches!(
+            parsed_gpu.video_rule,
+            CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::QsvEncC),
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn ipc_schemas_generate_cleanly() {
+        use schemars::schema_for;
+        let _ = serde_json::to_string(&schema_for!(IpcRequest)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(IpcMessage)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(PresetInfo)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(CustomPresetSpec)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(BatchScanResult)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(BatchSubmitResult)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(JobSummary)).unwrap();
+    }
+}

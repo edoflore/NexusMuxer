@@ -1,0 +1,1645 @@
+use nexusmuxer_adapters::ffprobe::{self, FfprobeOutput, FfprobeStream};
+use nexusmuxer_adapters::mediainfo::{self, MediaInfoOutput, MediaInfoTextSections, MediaInfoTrack};
+use nexusmuxer_adapters::mkvmerge::{self, MkvIdentifyOutput, MkvTrack};
+use nexusmuxer_protocol::{
+    AudioTrackDetails, Chapter, ChapterTrackDetails, ContainerFormat, DolbyVisionInfo,
+    DolbyVisionProfile, EnhancementLayerType, HdrInfo, MediaGraph, Rational, SubtitleFormat,
+    SubtitleTrackDetails, ToolKind, Track, TrackDetails, TrackKind, VideoTrackDetails,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
+use thiserror::Error;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone)]
+struct CachedGraphEntry {
+    file_size_bytes: u64,
+    mtime_nanos: u128,
+    graph: MediaGraph,
+}
+
+/// In-memory cache of `MediaGraph` instances keyed by path and automatically
+/// invalidated when the file size or `mtime` changes.
+#[derive(Debug, Default)]
+pub struct MediaGraphCache {
+    entries: RwLock<HashMap<PathBuf, CachedGraphEntry>>,
+}
+
+impl MediaGraphCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, path: &Path, file_size_bytes: u64, mtime_nanos: u128) -> Option<MediaGraph> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(path)?;
+        if entry.file_size_bytes == file_size_bytes && entry.mtime_nanos == mtime_nanos {
+            Some(entry.graph.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&self, path: PathBuf, file_size_bytes: u64, mtime_nanos: u128, graph: MediaGraph) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= MAX_GRAPH_CACHE_ENTRIES && !guard.contains_key(&path) {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
+            guard.insert(
+                path,
+                CachedGraphEntry {
+                    file_size_bytes,
+                    mtime_nanos,
+                    graph,
+                },
+            );
+        }
+    }
+}
+
+fn metadata_fingerprint(meta: &std::fs::Metadata) -> (u64, u128) {
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (size, mtime)
+}
+
+#[derive(Debug, Error)]
+pub enum InspectError {
+    #[error("File does not exist or is inaccessible: {0}")]
+    FileNotFound(PathBuf),
+
+    #[error("No inspection tool available (ffprobe and MediaInfo are missing)")]
+    NoProberAvailable,
+
+    #[error("Failed to inspect file: {0}")]
+    ProbeFailed(String),
+}
+
+#[derive(Clone)]
+pub struct MediaInspector {
+    tool_paths: HashMap<ToolKind, PathBuf>,
+}
+
+impl MediaInspector {
+    pub fn new(tool_paths: HashMap<ToolKind, PathBuf>) -> Self {
+        Self { tool_paths }
+    }
+
+    /// Inspects a file using `MediaGraphCache` (invalidates on file size or mtime change).
+    pub async fn inspect_cached(
+        &self,
+        path: &Path,
+        cache: &MediaGraphCache,
+    ) -> Result<MediaGraph, InspectError> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| InspectError::FileNotFound(path.to_path_buf()))?;
+        let (size, mtime) = metadata_fingerprint(&meta);
+        if let Some(cached) = cache.get(path, size, mtime) {
+            return Ok(cached);
+        }
+        let graph = self.inspect(path).await?;
+        cache.insert(path.to_path_buf(), size, mtime, graph.clone());
+        Ok(graph)
+    }
+
+    /// Inspects multiple files in parallel while preserving the exact order of `paths`.
+    pub async fn inspect_many(
+        &self,
+        paths: &[PathBuf],
+        cache: Option<&MediaGraphCache>,
+        max_concurrency: usize,
+    ) -> Result<Vec<MediaGraph>, InspectError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if paths.len() == 1 {
+            let g = match cache {
+                Some(c) => self.inspect_cached(&paths[0], c).await?,
+                None => self.inspect(&paths[0]).await?,
+            };
+            return Ok(vec![g]);
+        }
+
+        let mut results: Vec<Option<MediaGraph>> = vec![None; paths.len()];
+        let mut to_probe: Vec<(usize, PathBuf, u64, u128)> = Vec::new();
+
+        for (idx, p) in paths.iter().enumerate() {
+            if let Some(c) = cache {
+                let meta = tokio::fs::metadata(p)
+                    .await
+                    .map_err(|_| InspectError::FileNotFound(p.clone()))?;
+                let (size, mtime) = metadata_fingerprint(&meta);
+                if let Some(hit) = c.get(p, size, mtime) {
+                    results[idx] = Some(hit);
+                    continue;
+                }
+                to_probe.push((idx, p.clone(), size, mtime));
+            } else {
+                to_probe.push((idx, p.clone(), 0, 0));
+            }
+        }
+
+        if !to_probe.is_empty() {
+            let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+            let mut set = JoinSet::new();
+
+            for (idx, path, size, mtime) in to_probe {
+                let sem = Arc::clone(&sem);
+                let inspector = self.clone();
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let res = inspector.inspect(&path).await;
+                    (idx, path, size, mtime, res)
+                });
+            }
+
+            while let Some(joined) = set.join_next().await {
+                let (idx, path, size, mtime, res) = joined
+                    .map_err(|e| InspectError::ProbeFailed(format!("Inspect task failed: {e}")))?;
+                let graph = res?;
+                if let Some(c) = cache {
+                    c.insert(path, size, mtime, graph.clone());
+                }
+                results[idx] = Some(graph);
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Inspects a multimedia container or a standalone component
+    /// (.hevc, .ac3, .srt, RPU.bin, hdr10plus.json, chapters.xml).
+    pub async fn inspect(&self, path: &Path) -> Result<MediaGraph, InspectError> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| InspectError::FileNotFound(path.to_path_buf()))?;
+        let file_size_bytes = meta.len();
+
+        let ext_guess = classify_by_extension(path);
+
+        // Direct handling of standalone metadata files (not readable by ffprobe/MediaInfo)
+        if let Some(standalone_graph) =
+            try_inspect_metadata_component(path, ext_guess, file_size_bytes).await
+        {
+            return Ok(standalone_graph);
+        }
+
+        let ffprobe_bin = self.tool_paths.get(&ToolKind::Ffprobe);
+        let mediainfo_bin = self.tool_paths.get(&ToolKind::MediaInfoCli);
+        let mkvmerge_bin = self.tool_paths.get(&ToolKind::MkvMerge);
+
+        if ffprobe_bin.is_none() && mediainfo_bin.is_none() {
+            return Err(InspectError::NoProberAvailable);
+        }
+
+        let run_mkvmerge = matches!(ext_guess, ContainerFormat::Matroska | ContainerFormat::WebM);
+
+        let ffprobe_fut = async {
+            match ffprobe_bin {
+                Some(bin) => Some(ffprobe::probe(bin, path).await),
+                None => None,
+            }
+        };
+        let mediainfo_fut = async {
+            match mediainfo_bin {
+                Some(bin) => Some(mediainfo::probe(bin, path).await),
+                None => None,
+            }
+        };
+        let mediainfo_text_fut = async {
+            match mediainfo_bin {
+                Some(bin) => Some(mediainfo::probe_text(bin, path).await),
+                None => None,
+            }
+        };
+        let mkvmerge_fut = async {
+            if run_mkvmerge {
+                match mkvmerge_bin {
+                    Some(bin) => Some(mkvmerge::identify(bin, path).await),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        let (ff_res, mi_res, mi_text_res, mkv_res) =
+            tokio::join!(ffprobe_fut, mediainfo_fut, mediainfo_text_fut, mkvmerge_fut);
+
+        let mut warnings = Vec::new();
+
+        let ff_data = match ff_res {
+            Some(Ok(data)) => Some(data),
+            Some(Err(e)) => {
+                warn!("ffprobe failed on {}: {e}", path.display());
+                warnings.push(format!("ffprobe: {e}"));
+                None
+            }
+            None => {
+                warnings.push("ffprobe unavailable: some stream indices will be missing".into());
+                None
+            }
+        };
+
+        let mi_data = match mi_res {
+            Some(Ok(data)) => Some(data),
+            Some(Err(e)) => {
+                warn!("MediaInfo failed on {}: {e}", path.display());
+                warnings.push(format!("MediaInfo: {e}"));
+                None
+            }
+            None => {
+                warnings.push(
+                    "MediaInfo CLI unavailable: DV/HDR10+/Atmos detection limited".into(),
+                );
+                None
+            }
+        };
+
+        let mi_text_data = match mi_text_res {
+            Some(Ok(data)) => Some(data),
+            Some(Err(e)) => {
+                debug!("MediaInfo text probe failed on {}: {e}", path.display());
+                None
+            }
+            None => None,
+        };
+
+        let mkv_data = match mkv_res {
+            Some(Ok(data)) => Some(data),
+            Some(Err(e)) => {
+                debug!("mkvmerge -J not applicable on {}: {e}", path.display());
+                warnings.push(format!("mkvmerge -J: {e}"));
+                None
+            }
+            None => None,
+        };
+
+        if ff_data.is_none() && mi_data.is_none() {
+            return Err(InspectError::ProbeFailed(warnings.join(" | ")));
+        }
+
+        Ok(merge_probe_results(
+            path,
+            ext_guess,
+            file_size_bytes,
+            ff_data.as_ref(),
+            mi_data.as_ref(),
+            mi_text_data.as_ref(),
+            mkv_data.as_ref(),
+            warnings,
+        ))
+    }
+}
+
+fn classify_by_extension(path: &Path) -> ContainerFormat {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("mkv" | "mka" | "mks") => ContainerFormat::Matroska,
+        Some("webm") => ContainerFormat::WebM,
+        Some("mp4" | "m4v") => ContainerFormat::Mp4,
+        Some("mov") => ContainerFormat::Mov,
+        Some("ts") => ContainerFormat::MpegTs,
+        Some("m2ts") => ContainerFormat::M2ts,
+        Some("avi") => ContainerFormat::Avi,
+        Some("mpg" | "mpeg" | "vob") => ContainerFormat::MpegPs,
+        Some("mpls") => ContainerFormat::BlurayPlaylist,
+        Some("hevc" | "h265" | "265") => ContainerFormat::RawHevc,
+        Some("h264" | "264" | "avc") => ContainerFormat::RawAvc,
+        Some("av1" | "obu" | "ivf") => ContainerFormat::RawAv1,
+        Some(
+            "ac3" | "eac3" | "ec3" | "dts" | "dtshd" | "thd" | "truehd" | "flac" | "wav" | "pcm"
+            | "aac" | "m4a" | "opus" | "mp3" | "alac",
+        ) => ContainerFormat::RawAudio,
+        Some("srt" | "ass" | "ssa" | "sup" | "vtt" | "idx" | "sub" | "ttxt") => {
+            ContainerFormat::SubtitleFile
+        }
+        Some("bin" | "rpu") => ContainerFormat::DolbyVisionRpu,
+        Some("json") => ContainerFormat::Hdr10PlusJson,
+        Some("xml") => ContainerFormat::ChaptersFile,
+        _ => ContainerFormat::Unknown,
+    }
+}
+
+async fn try_inspect_metadata_component(
+    path: &Path,
+    ext_guess: ContainerFormat,
+    file_size_bytes: u64,
+) -> Option<MediaGraph> {
+    match ext_guess {
+        ContainerFormat::DolbyVisionRpu => Some(MediaGraph {
+            path: path.to_path_buf(),
+            container: ContainerFormat::DolbyVisionRpu,
+            file_size_bytes,
+            duration_ms: None,
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: Vec::new(),
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        }),
+        ContainerFormat::Hdr10PlusJson => {
+            let mut warnings = Vec::new();
+            if let Ok(text) = tokio::fs::read_to_string(path).await {
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) if v.get("SceneInfo").is_some() || v.get("JSONInfo").is_some() => {}
+                    Ok(_) => warnings.push(
+                        "Valid JSON file, but missing standard HDR10+ keys (SceneInfo/JSONInfo)"
+                            .into(),
+                    ),
+                    Err(e) => warnings.push(format!("Invalid JSON: {e}")),
+                }
+            }
+            Some(MediaGraph {
+                path: path.to_path_buf(),
+                container: ContainerFormat::Hdr10PlusJson,
+                file_size_bytes,
+                duration_ms: None,
+                overall_bitrate_bps: None,
+                title: None,
+                tracks: Vec::new(),
+                chapters: Vec::new(),
+                attachments_count: 0,
+                probe_warnings: warnings,
+                mediainfo_general_text: None,
+            })
+        }
+        ContainerFormat::ChaptersFile => {
+            let content = tokio::fs::read_to_string(path).await.ok();
+            let (chapters, format_label, codec_id, codec_name) = match content.as_deref() {
+                Some(raw) if raw.contains("<ChapterAtom") || raw.contains("<Chapters") => (
+                    parse_matroska_xml_chapters(raw),
+                    "Matroska XML".to_string(),
+                    "C_XML".to_string(),
+                    "Matroska XML Chapters".to_string(),
+                ),
+                Some(raw) if contains_ogm_chapters(raw) => (
+                    parse_ogm_chapters(raw),
+                    "OGM Text".to_string(),
+                    "C_OGM".to_string(),
+                    "OGM Text Chapters".to_string(),
+                ),
+                _ => (
+                    Vec::new(),
+                    "Chapters File".to_string(),
+                    "C_XML".to_string(),
+                    "Chapters".to_string(),
+                ),
+            };
+            let track = Track {
+                index: 0,
+                container_track_id: None,
+                ffprobe_stream_index: None,
+                kind: TrackKind::Chapters,
+                codec_id,
+                codec_name,
+                language: chapters.first().and_then(|c| c.language.clone()),
+                title: None,
+                is_default: false,
+                is_forced: false,
+                delay_ms: 0,
+                bitrate_bps: None,
+                details: TrackDetails::Chapters(ChapterTrackDetails {
+                    count: chapters.len() as u32,
+                    format: format_label,
+                }),
+                mediainfo_text: None,
+            };
+            Some(MediaGraph {
+                path: path.to_path_buf(),
+                container: ContainerFormat::ChaptersFile,
+                file_size_bytes,
+                duration_ms: None,
+                overall_bitrate_bps: None,
+                title: None,
+                tracks: vec![track],
+                chapters,
+                attachments_count: 0,
+                probe_warnings: Vec::new(),
+                mediainfo_general_text: None,
+            })
+        }
+        ContainerFormat::Unknown => {
+            // Detect standalone OGM text chapter files saved with `.txt`.
+            let is_txt = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+            if is_txt {
+                if let Ok(raw) = tokio::fs::read_to_string(path).await {
+                    if contains_ogm_chapters(&raw) {
+                        let chapters = parse_ogm_chapters(&raw);
+                        let track = Track {
+                            index: 0,
+                            container_track_id: None,
+                            ffprobe_stream_index: None,
+                            kind: TrackKind::Chapters,
+                            codec_id: "C_OGM".to_string(),
+                            codec_name: "OGM Text Chapters".to_string(),
+                            language: chapters.first().and_then(|c| c.language.clone()),
+                            title: None,
+                            is_default: false,
+                            is_forced: false,
+                            delay_ms: 0,
+                            bitrate_bps: None,
+                            details: TrackDetails::Chapters(ChapterTrackDetails {
+                                count: chapters.len() as u32,
+                                format: "OGM Text".to_string(),
+                            }),
+                            mediainfo_text: None,
+                        };
+                        return Some(MediaGraph {
+                            path: path.to_path_buf(),
+                            container: ContainerFormat::ChaptersFile,
+                            file_size_bytes,
+                            duration_ms: None,
+                            overall_bitrate_bps: None,
+                            title: None,
+                            tracks: vec![track],
+                            chapters,
+                            attachments_count: 0,
+                            probe_warnings: Vec::new(),
+                            mediainfo_general_text: None,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn merge_probe_results(
+    path: &Path,
+    ext_guess: ContainerFormat,
+    file_size_bytes: u64,
+    ff: Option<&FfprobeOutput>,
+    mi: Option<&MediaInfoOutput>,
+    mi_text: Option<&MediaInfoTextSections>,
+    mkv: Option<&MkvIdentifyOutput>,
+    probe_warnings: Vec<String>,
+) -> MediaGraph {
+    let mi_tracks: &[MediaInfoTrack] = mi
+        .and_then(|m| m.media.as_ref())
+        .map(|m| m.track.as_slice())
+        .unwrap_or(&[]);
+
+    let mi_general = mi_tracks.iter().find(|t| t.track_type == "General");
+    let mi_videos: Vec<&MediaInfoTrack> = mi_tracks.iter().filter(|t| t.track_type == "Video").collect();
+    let mi_audios: Vec<&MediaInfoTrack> = mi_tracks.iter().filter(|t| t.track_type == "Audio").collect();
+    let mi_texts: Vec<&MediaInfoTrack> = mi_tracks.iter().filter(|t| t.track_type == "Text").collect();
+
+    let mkv_tracks: &[MkvTrack] = mkv.map(|m| m.tracks.as_slice()).unwrap_or(&[]);
+    let mkv_videos: Vec<&MkvTrack> = mkv_tracks.iter().filter(|t| t.track_type == "video").collect();
+    let mkv_audios: Vec<&MkvTrack> = mkv_tracks.iter().filter(|t| t.track_type == "audio").collect();
+    let mkv_subs: Vec<&MkvTrack> = mkv_tracks.iter().filter(|t| t.track_type == "subtitles").collect();
+
+    let container = resolve_container(ext_guess, ff, mi_general, mkv);
+
+    let duration_ms = mi_general
+        .and_then(|g| g.get_f64("Duration").map(|s| (s * 1000.0).round() as u64))
+        .or_else(|| {
+            ff.and_then(|f| f.format.as_ref())
+                .and_then(|fmt| fmt.duration.as_deref())
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|s| (s * 1000.0).round() as u64)
+        })
+        .or_else(|| {
+            mkv.and_then(|m| m.container.as_ref())
+                .and_then(|c| c.properties.duration)
+                .map(|ns| ns / 1_000_000)
+        });
+
+    let overall_bitrate_bps = mi_general
+        .and_then(|g| g.get_u64("OverallBitRate"))
+        .or_else(|| {
+            ff.and_then(|f| f.format.as_ref())
+                .and_then(|fmt| fmt.bit_rate.as_deref())
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+
+    let title = mkv
+        .and_then(|m| m.container.as_ref())
+        .and_then(|c| c.properties.title.clone())
+        .or_else(|| mi_general.and_then(|g| g.get_str("Title")))
+        .or_else(|| {
+            ff.and_then(|f| f.format.as_ref())
+                .and_then(|fmt| fmt.tag_ci("title").map(ToString::to_string))
+        });
+
+    let attachments_count = mkv
+        .map(|m| m.attachments.len() as u32)
+        .unwrap_or_else(|| {
+            ff.map(|f| {
+                f.streams
+                    .iter()
+                    .filter(|s| {
+                        s.codec_type.as_deref() == Some("attachment")
+                            || s.disposition.attached_pic == 1
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0)
+        });
+
+    let mut chapters = extract_chapters(ff);
+    if chapters.is_empty() {
+        if let Some(menu_block) = mi_text.and_then(|t| t.menus.first()) {
+            chapters = parse_mediainfo_menu_chapters(menu_block);
+        }
+    }
+    let mut tracks = build_tracks(
+        ff,
+        &mi_videos,
+        &mi_audios,
+        &mi_texts,
+        mi_text,
+        &mkv_videos,
+        &mkv_audios,
+        &mkv_subs,
+    );
+    if !chapters.is_empty() {
+        let index = tracks.len() as u32;
+        tracks.push(build_chapters_track(
+            index,
+            container,
+            &chapters,
+            mi_text.and_then(|t| t.menus.first().cloned()),
+        ));
+    }
+
+    MediaGraph {
+        path: path.to_path_buf(),
+        container,
+        file_size_bytes,
+        duration_ms,
+        overall_bitrate_bps,
+        title,
+        tracks,
+        chapters,
+        attachments_count,
+        probe_warnings,
+        mediainfo_general_text: mi_text.and_then(|t| t.general.clone()),
+    }
+}
+
+fn resolve_container(
+    ext_guess: ContainerFormat,
+    ff: Option<&FfprobeOutput>,
+    mi_general: Option<&MediaInfoTrack>,
+    mkv: Option<&MkvIdentifyOutput>,
+) -> ContainerFormat {
+    if ext_guess != ContainerFormat::Unknown {
+        return ext_guess;
+    }
+    if let Some(m) = mkv {
+        if let Some(t) = m.container.as_ref().and_then(|c| c.container_type.as_deref()) {
+            let low = t.to_ascii_lowercase();
+            if low.contains("webm") {
+                return ContainerFormat::WebM;
+            }
+            if low.contains("matroska") {
+                return ContainerFormat::Matroska;
+            }
+        }
+    }
+    if let Some(fmt) = mi_general.and_then(|g| g.get_str("Format")) {
+        let low = fmt.to_ascii_lowercase();
+        if low.contains("matroska") {
+            return ContainerFormat::Matroska;
+        }
+        if low.contains("webm") {
+            return ContainerFormat::WebM;
+        }
+        if low.contains("mpeg-4") {
+            return ContainerFormat::Mp4;
+        }
+        if low.contains("quicktime") {
+            return ContainerFormat::Mov;
+        }
+        if low.contains("bdav") {
+            return ContainerFormat::M2ts;
+        }
+        if low.contains("mpeg-ts") {
+            return ContainerFormat::MpegTs;
+        }
+        if low.contains("hevc") {
+            return ContainerFormat::RawHevc;
+        }
+        if low.contains("avc") {
+            return ContainerFormat::RawAvc;
+        }
+    }
+    if let Some(name) = ff.and_then(|f| f.format.as_ref()).and_then(|f| f.format_name.as_deref()) {
+        if name.contains("matroska") {
+            return ContainerFormat::Matroska;
+        }
+        if name.contains("mp4") {
+            return ContainerFormat::Mp4;
+        }
+        if name.contains("mpegts") {
+            return ContainerFormat::MpegTs;
+        }
+        if name.contains("hevc") {
+            return ContainerFormat::RawHevc;
+        }
+    }
+    ContainerFormat::Unknown
+}
+
+fn extract_chapters(ff: Option<&FfprobeOutput>) -> Vec<Chapter> {
+    let Some(ff) = ff else {
+        return Vec::new();
+    };
+    ff.chapters
+        .iter()
+        .enumerate()
+        .map(|(idx, ch)| {
+            let start_ms = ch
+                .start_time
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|s| (s * 1000.0).round() as u64)
+                .unwrap_or(0);
+            let end_ms = ch
+                .end_time
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|s| (s * 1000.0).round() as u64);
+            let title = ch
+                .tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| format!("Chapter {:02}", idx + 1));
+
+            Chapter {
+                start_ms,
+                end_ms,
+                title,
+                language: None,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tracks(
+    ff: Option<&FfprobeOutput>,
+    mi_videos: &[&MediaInfoTrack],
+    mi_audios: &[&MediaInfoTrack],
+    mi_texts: &[&MediaInfoTrack],
+    mi_text: Option<&MediaInfoTextSections>,
+    mkv_videos: &[&MkvTrack],
+    mkv_audios: &[&MkvTrack],
+    mkv_subs: &[&MkvTrack],
+) -> Vec<Track> {
+    let mut tracks = Vec::new();
+
+    if let Some(ff) = ff {
+        let mut vid_ord = 0usize;
+        let mut aud_ord = 0usize;
+        let mut sub_ord = 0usize;
+
+        for stream in &ff.streams {
+            if stream.disposition.attached_pic == 1 {
+                continue;
+            }
+            let kind = match stream.codec_type.as_deref() {
+                Some("video") => TrackKind::Video,
+                Some("audio") => TrackKind::Audio,
+                Some("subtitle") => TrackKind::Subtitle,
+                _ => continue,
+            };
+
+            let (mi_t, mi_txt, mkv_t) = match kind {
+                TrackKind::Video => {
+                    let pair = (
+                        mi_videos.get(vid_ord).copied(),
+                        mi_text.and_then(|t| t.videos.get(vid_ord).cloned()),
+                        mkv_videos.get(vid_ord).copied(),
+                    );
+                    vid_ord += 1;
+                    pair
+                }
+                TrackKind::Audio => {
+                    let pair = (
+                        mi_audios.get(aud_ord).copied(),
+                        mi_text.and_then(|t| t.audios.get(aud_ord).cloned()),
+                        mkv_audios.get(aud_ord).copied(),
+                    );
+                    aud_ord += 1;
+                    pair
+                }
+                TrackKind::Subtitle => {
+                    let pair = (
+                        mi_texts.get(sub_ord).copied(),
+                        mi_text.and_then(|t| t.texts.get(sub_ord).cloned()),
+                        mkv_subs.get(sub_ord).copied(),
+                    );
+                    sub_ord += 1;
+                    pair
+                }
+                TrackKind::Chapters => continue,
+            };
+
+            let index = tracks.len() as u32;
+            tracks.push(build_single_track(index, kind, Some(stream), mi_t, mi_txt, mkv_t));
+        }
+    } else {
+        // Pure MediaInfo fallback when ffprobe is unavailable or fails
+        for (i, &mi_t) in mi_videos.iter().enumerate() {
+            let idx = tracks.len() as u32;
+            tracks.push(build_single_track(
+                idx,
+                TrackKind::Video,
+                None,
+                Some(mi_t),
+                mi_text.and_then(|t| t.videos.get(i).cloned()),
+                mkv_videos.get(i).copied(),
+            ));
+        }
+        for (i, &mi_t) in mi_audios.iter().enumerate() {
+            let idx = tracks.len() as u32;
+            tracks.push(build_single_track(
+                idx,
+                TrackKind::Audio,
+                None,
+                Some(mi_t),
+                mi_text.and_then(|t| t.audios.get(i).cloned()),
+                mkv_audios.get(i).copied(),
+            ));
+        }
+        for (i, &mi_t) in mi_texts.iter().enumerate() {
+            let idx = tracks.len() as u32;
+            tracks.push(build_single_track(
+                idx,
+                TrackKind::Subtitle,
+                None,
+                Some(mi_t),
+                mi_text.and_then(|t| t.texts.get(i).cloned()),
+                mkv_subs.get(i).copied(),
+            ));
+        }
+    }
+
+    tracks
+}
+
+fn build_single_track(
+    index: u32,
+    kind: TrackKind,
+    ff: Option<&FfprobeStream>,
+    mi: Option<&MediaInfoTrack>,
+    mediainfo_text: Option<String>,
+    mkv: Option<&MkvTrack>,
+) -> Track {
+    let container_track_id = mkv
+        .map(|m| m.id)
+        .or_else(|| mi.and_then(|t| t.get_u64("ID")))
+        .or_else(|| ff.and_then(|s| parse_hex_or_dec_u64(s.id.as_deref()?)));
+
+    let ffprobe_stream_index = ff.map(|s| s.index);
+
+    let codec_id = mkv
+        .and_then(|m| m.properties.codec_id.clone())
+        .or_else(|| mi.and_then(|t| t.get_str("CodecID")))
+        .or_else(|| ff.and_then(|s| s.codec_tag_string.clone()))
+        .or_else(|| ff.and_then(|s| s.codec_name.clone()))
+        .unwrap_or_else(|| "unknown".into());
+
+    let codec_name = mi
+        .and_then(|t| t.get_str("Format_Commercial_IfAny").or_else(|| t.get_str("Format")))
+        .or_else(|| mkv.and_then(|m| m.codec.clone()))
+        .or_else(|| ff.and_then(|s| s.codec_name.clone()))
+        .unwrap_or_else(|| "unknown".into());
+
+    let language = mkv
+        .and_then(|m| {
+            m.properties
+                .language_ietf
+                .clone()
+                .or_else(|| m.properties.language.clone())
+        })
+        .or_else(|| mi.and_then(|t| t.get_str("Language")))
+        .or_else(|| ff.and_then(|s| s.tag_ci("language").map(ToString::to_string)));
+
+    let title = mkv
+        .and_then(|m| m.properties.track_name.clone())
+        .or_else(|| mi.and_then(|t| t.get_str("Title")))
+        .or_else(|| ff.and_then(|s| s.tag_ci("title").map(ToString::to_string)));
+
+    let is_default = mkv
+        .and_then(|m| m.properties.default_track)
+        .or_else(|| mi.and_then(|t| t.get_bool_yes("Default")))
+        .unwrap_or_else(|| ff.map(|s| s.disposition.default == 1).unwrap_or(false));
+
+    let is_forced = mkv
+        .and_then(|m| m.properties.forced_track)
+        .or_else(|| mi.and_then(|t| t.get_bool_yes("Forced")))
+        .unwrap_or_else(|| ff.map(|s| s.disposition.forced == 1).unwrap_or(false));
+
+    let delay_ms = mi
+        .and_then(|t| {
+            t.get_f64("Delay")
+                .or_else(|| t.get_f64("Video_Delay"))
+                .map(|s| (s * 1000.0).round() as i64)
+        })
+        .or_else(|| mkv.and_then(|m| m.properties.minimum_timestamp.map(|ns| ns / 1_000_000)))
+        .unwrap_or(0);
+
+    let bitrate_bps = mi
+        .and_then(|t| t.get_u64("BitRate"))
+        .or_else(|| ff.and_then(|s| s.bit_rate.as_deref()?.parse::<u64>().ok()));
+
+    let details = match kind {
+        TrackKind::Video => TrackDetails::Video(build_video_details(ff, mi)),
+        TrackKind::Audio => TrackDetails::Audio(build_audio_details(ff, mi, &codec_id, &codec_name)),
+        TrackKind::Subtitle => {
+            TrackDetails::Subtitle(build_subtitle_details(ff, mi, &codec_id, &codec_name))
+        }
+        TrackKind::Chapters => TrackDetails::Chapters(ChapterTrackDetails {
+            count: 0,
+            format: "Chapters".into(),
+        }),
+    };
+
+    Track {
+        index,
+        container_track_id,
+        ffprobe_stream_index,
+        kind,
+        codec_id,
+        codec_name,
+        language,
+        title,
+        is_default,
+        is_forced,
+        delay_ms,
+        bitrate_bps,
+        details,
+        mediainfo_text,
+    }
+}
+
+fn build_video_details(
+    ff: Option<&FfprobeStream>,
+    mi: Option<&MediaInfoTrack>,
+) -> VideoTrackDetails {
+    let width = mi
+        .and_then(|t| t.get_u32("Width"))
+        .or_else(|| ff.and_then(|s| s.width))
+        .unwrap_or(0);
+    let height = mi
+        .and_then(|t| t.get_u32("Height"))
+        .or_else(|| ff.and_then(|s| s.height))
+        .unwrap_or(0);
+
+    let frame_rate = mi
+        .and_then(|t| {
+            let num = t.get_u32("FrameRate_Num")?;
+            let den = t.get_u32("FrameRate_Den")?;
+            let r = Rational { num, den };
+            is_sane_video_fps(r).then_some(r)
+        })
+        .or_else(|| {
+            ff.and_then(|s| parse_rational(s.avg_frame_rate.as_deref()?))
+                .filter(|&r| is_sane_video_fps(r))
+        })
+        .or_else(|| {
+            mi.and_then(|t| fps_float_to_rational(t.get_f64("FrameRate")?))
+                .filter(|&r| is_sane_video_fps(r))
+        })
+        .or_else(|| {
+            ff.and_then(|s| parse_rational(s.r_frame_rate.as_deref()?))
+                .filter(|&r| is_sane_video_fps(r))
+        });
+
+    let bit_depth = mi
+        .and_then(|t| t.get_u32("BitDepth").map(|v| v as u8))
+        .or_else(|| {
+            ff.and_then(|s| {
+                s.bits_per_raw_sample
+                    .as_deref()
+                    .and_then(|b| b.parse::<u8>().ok())
+                    .or_else(|| infer_bit_depth_from_pix_fmt(s.pix_fmt.as_deref()?))
+            })
+        });
+
+    let color_primaries = mi
+        .and_then(|t| t.get_str("colour_primaries"))
+        .or_else(|| ff.and_then(|s| s.color_primaries.clone()));
+    let transfer_characteristics = mi
+        .and_then(|t| t.get_str("transfer_characteristics"))
+        .or_else(|| ff.and_then(|s| s.color_transfer.clone()));
+    let matrix_coefficients = mi
+        .and_then(|t| t.get_str("matrix_coefficients"))
+        .or_else(|| ff.and_then(|s| s.color_space.clone()));
+
+    let hdr = parse_hdr_info(ff, mi, transfer_characteristics.as_deref());
+
+    VideoTrackDetails {
+        width,
+        height,
+        frame_rate,
+        bit_depth,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        hdr,
+    }
+}
+
+fn parse_hdr_info(
+    ff: Option<&FfprobeStream>,
+    mi: Option<&MediaInfoTrack>,
+    transfer: Option<&str>,
+) -> HdrInfo {
+    let mut hdr = HdrInfo::default();
+
+    if let Some(t) = mi {
+        let hdr_fmt = t.get_str("HDR_Format").unwrap_or_default();
+        let hdr_profile = t.get_str("HDR_Format_Profile").unwrap_or_default();
+        let hdr_settings = t.get_str("HDR_Format_Settings").unwrap_or_default();
+        let hdr_compat = t.get_str("HDR_Format_Compatibility").unwrap_or_default();
+        let hdr_string = t.get_str("HDR_Format_String").unwrap_or_default();
+        let combined = format!("{hdr_fmt} {hdr_profile} {hdr_settings} {hdr_compat} {hdr_string}");
+        let low = combined.to_ascii_lowercase();
+
+        if low.contains("hdr10+") || low.contains("smpte st 2094 app 4") {
+            hdr.has_hdr10_plus = true;
+            hdr.is_hdr10 = true;
+        }
+        if low.contains("hdr10") || low.contains("smpte st 2086") {
+            hdr.is_hdr10 = true;
+        }
+        if low.contains("dolby vision") || low.contains("dvhe.") || low.contains("dvh1.") {
+            hdr.dolby_vision = Some(parse_dv_from_mediainfo(
+                &hdr_profile,
+                &hdr_settings,
+                &hdr_compat,
+                &combined,
+            ));
+        }
+
+        hdr.max_cll = t.get_str("MaxCLL").and_then(|s| parse_first_u32(&s));
+        hdr.max_fall = t.get_str("MaxFALL").and_then(|s| parse_first_u32(&s));
+
+        let md_prim = t.get_str("MasteringDisplay_ColorPrimaries");
+        let md_lum = t.get_str("MasteringDisplay_Luminance");
+        hdr.mastering_display = match (md_prim, md_lum) {
+            (Some(p), Some(l)) => Some(format!("{p}, {l}")),
+            (Some(p), None) => Some(p),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        };
+    }
+
+    if let Some(tr) = transfer {
+        let low = tr.to_ascii_lowercase();
+        if low.contains("hlg") || low.contains("arib-std-b67") {
+            hdr.is_hlg = true;
+        } else if (low.contains("pq") || low.contains("smpte2084")) && hdr.dolby_vision.is_none() {
+            hdr.is_hdr10 = true;
+        }
+    }
+
+    // Supplement / fallback from ffprobe side_data
+    if let Some(stream) = ff {
+        for sd in &stream.side_data_list {
+            let sd_type = sd
+                .get("side_data_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            if sd_type.contains("dovi") && hdr.dolby_vision.is_none() {
+                let profile_num = sd.get("dv_profile").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                let compat_id = sd
+                    .get("dv_bl_signal_compatibility_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u8);
+                let has_rpu = sd
+                    .get("rpu_present_flag")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v == 1)
+                    .unwrap_or(true);
+                let has_el = sd
+                    .get("el_present_flag")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v == 1)
+                    .unwrap_or(false);
+
+                let profile = map_dv_profile(profile_num, compat_id);
+                if compat_id == Some(1) {
+                    hdr.is_hdr10 = true;
+                }
+                hdr.dolby_vision = Some(DolbyVisionInfo {
+                    profile,
+                    codec_string: None,
+                    enhancement_layer: if has_el || profile == DolbyVisionProfile::Profile7 {
+                        Some(EnhancementLayerType::Unknown)
+                    } else {
+                        None
+                    },
+                    has_rpu,
+                    bl_signal_compatibility_id: compat_id,
+                });
+            } else if sd_type.contains("content light level") {
+                if hdr.max_cll.is_none() {
+                    hdr.max_cll = sd.get("max_content").and_then(|v| v.as_u64()).map(|v| v as u32);
+                }
+                if hdr.max_fall.is_none() {
+                    hdr.max_fall = sd.get("max_average").and_then(|v| v.as_u64()).map(|v| v as u32);
+                }
+            } else if sd_type.contains("mastering display") {
+                hdr.is_hdr10 = true;
+            }
+        }
+    }
+
+    hdr
+}
+
+fn parse_dv_from_mediainfo(
+    hdr_profile: &str,
+    hdr_settings: &str,
+    hdr_compat: &str,
+    combined: &str,
+) -> DolbyVisionInfo {
+    let low = combined.to_ascii_lowercase();
+
+    let codec_string = combined
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .find(|tok| {
+            let t = tok.to_ascii_lowercase();
+            t.starts_with("dvhe.") || t.starts_with("dvh1.") || t.starts_with("dav1.")
+        })
+        .map(ToString::to_string);
+
+    let profile = if low.contains("07.") || low.contains("profile 7") {
+        DolbyVisionProfile::Profile7
+    } else if low.contains("08.06") || low.contains("profile 8.1") || (low.contains("08.") && low.contains("hdr10")) {
+        DolbyVisionProfile::Profile8_1
+    } else if low.contains("profile 8.2") {
+        DolbyVisionProfile::Profile8_2
+    } else if low.contains("profile 8.4") || (low.contains("08.") && low.contains("hlg")) {
+        DolbyVisionProfile::Profile8_4
+    } else if low.contains("05.") || low.contains("profile 5") {
+        DolbyVisionProfile::Profile5
+    } else if low.contains("04.") || low.contains("profile 4") {
+        DolbyVisionProfile::Profile4
+    } else if low.contains("08.") || low.contains("profile 8") {
+        DolbyVisionProfile::Profile8_1
+    } else {
+        DolbyVisionProfile::Other(0)
+    };
+
+    let has_el = hdr_settings.to_ascii_uppercase().contains("EL")
+        || profile == DolbyVisionProfile::Profile7;
+
+    let enhancement_layer = if has_el {
+        if low.contains("fel") {
+            Some(EnhancementLayerType::Fel)
+        } else if low.contains("mel") {
+            Some(EnhancementLayerType::Mel)
+        } else {
+            Some(EnhancementLayerType::Unknown)
+        }
+    } else {
+        None
+    };
+
+    let bl_signal_compatibility_id = if hdr_compat.to_ascii_lowercase().contains("hdr10")
+        || hdr_compat.to_ascii_lowercase().contains("blu-ray")
+        || matches!(
+            profile,
+            DolbyVisionProfile::Profile7 | DolbyVisionProfile::Profile8_1
+        )
+    {
+        Some(1)
+    } else if profile == DolbyVisionProfile::Profile8_4 {
+        Some(4)
+    } else if profile == DolbyVisionProfile::Profile5 {
+        Some(0)
+    } else {
+        None
+    };
+
+    let has_rpu = !hdr_profile.is_empty() || low.contains("rpu") || codec_string.is_some();
+
+    DolbyVisionInfo {
+        profile,
+        codec_string,
+        enhancement_layer,
+        has_rpu,
+        bl_signal_compatibility_id,
+    }
+}
+
+fn map_dv_profile(profile_num: u8, compat_id: Option<u8>) -> DolbyVisionProfile {
+    match (profile_num, compat_id) {
+        (4, _) => DolbyVisionProfile::Profile4,
+        (5, _) => DolbyVisionProfile::Profile5,
+        (7, _) => DolbyVisionProfile::Profile7,
+        (8, Some(1)) => DolbyVisionProfile::Profile8_1,
+        (8, Some(2)) => DolbyVisionProfile::Profile8_2,
+        (8, Some(4)) => DolbyVisionProfile::Profile8_4,
+        (8, _) => DolbyVisionProfile::Profile8_1,
+        (n, _) => DolbyVisionProfile::Other(n),
+    }
+}
+
+fn build_audio_details(
+    ff: Option<&FfprobeStream>,
+    mi: Option<&MediaInfoTrack>,
+    codec_id: &str,
+    codec_name: &str,
+) -> AudioTrackDetails {
+    let channels = mi
+        .and_then(|t| t.get_u32("Channels").map(|c| c as u8))
+        .or_else(|| ff.and_then(|s| s.channels.map(|c| c as u8)))
+        .unwrap_or(2);
+
+    let channel_layout = mi
+        .and_then(|t| t.get_str("ChannelLayout"))
+        .or_else(|| ff.and_then(|s| s.channel_layout.clone()));
+
+    let sample_rate_hz = mi
+        .and_then(|t| t.get_u32("SamplingRate"))
+        .or_else(|| ff.and_then(|s| s.sample_rate.as_deref()?.parse::<u32>().ok()));
+
+    let combined = format!(
+        "{codec_id} {codec_name} {} {} {}",
+        mi.and_then(|t| t.get_str("Format_AdditionalFeatures")).unwrap_or_default(),
+        mi.and_then(|t| t.get_str("Compression_Mode")).unwrap_or_default(),
+        ff.and_then(|s| s.profile.clone()).unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+
+    let has_atmos = combined.contains("atmos") || combined.contains("joc");
+    let has_dts_x = combined.contains("dts:x") || combined.contains("xll x");
+    let is_lossless = combined.contains("lossless")
+        || combined.contains("truehd")
+        || combined.contains("mlp")
+        || combined.contains("dts-hd ma")
+        || combined.contains("xll")
+        || combined.contains("flac")
+        || combined.contains("alac")
+        || combined.contains("pcm");
+
+    let dialnorm_db = mi
+        .and_then(|t| t.get_str("dialnorm"))
+        .and_then(|s| s.trim().parse::<i8>().ok());
+
+    AudioTrackDetails {
+        channels,
+        channel_layout,
+        sample_rate_hz,
+        is_lossless,
+        has_atmos,
+        has_dts_x,
+        dialnorm_db,
+    }
+}
+
+fn build_subtitle_details(
+    ff: Option<&FfprobeStream>,
+    mi: Option<&MediaInfoTrack>,
+    codec_id: &str,
+    codec_name: &str,
+) -> SubtitleTrackDetails {
+    let combined = format!(
+        "{codec_id} {codec_name} {}",
+        ff.and_then(|s| s.codec_name.clone()).unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+
+    let mi_fmt = mi
+        .and_then(|t| t.get_str("Format"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let all = format!("{combined} {mi_fmt}");
+
+    let format = if all.contains("pgs") || all.contains("hdmv_pgs") {
+        SubtitleFormat::Pgs
+    } else if all.contains("vobsub") || all.contains("dvd_subtitle") {
+        SubtitleFormat::VobSub
+    } else if all.contains("ass") || all.contains("ssa") {
+        SubtitleFormat::Ass
+    } else if all.contains("subrip") || all.contains("srt") || all.contains("s_text/utf8") {
+        SubtitleFormat::Srt
+    } else if all.contains("webvtt") || all.contains("vtt") {
+        SubtitleFormat::WebVtt
+    } else if all.contains("tx3g") || all.contains("timed text") || all.contains("mov_text") {
+        SubtitleFormat::Ttxt
+    } else {
+        SubtitleFormat::Unknown
+    };
+
+    let is_graphical = matches!(format, SubtitleFormat::Pgs | SubtitleFormat::VobSub);
+
+    SubtitleTrackDetails {
+        is_graphical,
+        format,
+    }
+}
+
+/// Rejects bogus MPEG-TS timebase values reported as `r_frame_rate` (such as `90000/1`).
+pub(crate) fn is_sane_video_fps(r: Rational) -> bool {
+    if r.num == 0 || r.den == 0 {
+        return false;
+    }
+    let fps = r.num as f64 / r.den as f64;
+    fps.is_finite() && (0.5..=240.0).contains(&fps)
+}
+
+fn chapter_format_label(container: ContainerFormat) -> String {
+    match container {
+        ContainerFormat::Matroska | ContainerFormat::WebM => "Matroska XML".into(),
+        ContainerFormat::Mp4 | ContainerFormat::Mov => "MP4 / QuickTime".into(),
+        ContainerFormat::MpegTs | ContainerFormat::M2ts => "MPEG-TS".into(),
+        ContainerFormat::ChaptersFile => "Chapters File".into(),
+        _ => "Container Chapters".into(),
+    }
+}
+
+fn build_chapters_track(
+    index: u32,
+    container: ContainerFormat,
+    chapters: &[Chapter],
+    mediainfo_text: Option<String>,
+) -> Track {
+    let codec_id = match container {
+        ContainerFormat::Matroska | ContainerFormat::WebM => "C_MATROSKA",
+        ContainerFormat::Mp4 | ContainerFormat::Mov => "C_MP4",
+        _ => "C_CONTAINER",
+    };
+    Track {
+        index,
+        container_track_id: None,
+        ffprobe_stream_index: None,
+        kind: TrackKind::Chapters,
+        codec_id: codec_id.to_string(),
+        codec_name: "Chapters".to_string(),
+        language: chapters.first().and_then(|c| c.language.clone()),
+        title: None,
+        is_default: false,
+        is_forced: false,
+        delay_ms: 0,
+        bitrate_bps: None,
+        details: TrackDetails::Chapters(ChapterTrackDetails {
+            count: chapters.len() as u32,
+            format: chapter_format_label(container),
+        }),
+        mediainfo_text,
+    }
+}
+
+fn parse_hms_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (hms, frac_ms) = if let Some((l, r)) = trimmed.split_once('.') {
+        (l, r)
+    } else if let Some((l, r)) = trimmed.split_once(',') {
+        (l, r)
+    } else {
+        (trimmed, "0")
+    };
+    let mut parts = hms.split(':');
+    let h = parts.next()?.trim().parse::<u64>().ok()?;
+    let m = parts.next()?.trim().parse::<u64>().ok()?;
+    let s = parts.next()?.trim().parse::<u64>().ok()?;
+    let ms_digits: String = frac_ms.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let ms = if ms_digits.is_empty() {
+        0u64
+    } else {
+        let mut padded = ms_digits;
+        if padded.len() > 3 {
+            padded.truncate(3);
+        }
+        while padded.len() < 3 {
+            padded.push('0');
+        }
+        padded.parse::<u64>().unwrap_or(0)
+    };
+    Some(((h * 3600) + (m * 60) + s) * 1000 + ms)
+}
+
+fn extract_xml_tag_value<'a>(chunk: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = chunk.find(&open)? + open.len();
+    let end = chunk[start..].find(&close)? + start;
+    Some(chunk[start..end].trim())
+}
+
+fn parse_matroska_xml_chapters(raw: &str) -> Vec<Chapter> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    let mut idx = 0usize;
+    while let Some(pos) = rest.find("<ChapterAtom") {
+        let after_open = match rest[pos..].find('>') {
+            Some(off) => &rest[pos + off + 1..],
+            None => break,
+        };
+        let end = match after_open.find("</ChapterAtom>") {
+            Some(off) => off,
+            None => break,
+        };
+        let atom = &after_open[..end];
+        rest = &after_open[end + "</ChapterAtom>".len()..];
+
+        if let Some(ts) = extract_xml_tag_value(atom, "ChapterTimeStart") {
+            if let Some(start_ms) = parse_hms_ms(ts) {
+                idx += 1;
+                let end_ms = extract_xml_tag_value(atom, "ChapterTimeEnd").and_then(parse_hms_ms);
+                let title = extract_xml_tag_value(atom, "ChapterString")
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Chapter {idx:02}"));
+                let language = extract_xml_tag_value(atom, "ChapterLanguage")
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push(Chapter {
+                    start_ms,
+                    end_ms,
+                    title,
+                    language,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn contains_ogm_chapters(raw: &str) -> bool {
+    raw.lines()
+        .any(|l| l.trim_start().to_ascii_uppercase().starts_with("CHAPTER01="))
+}
+
+fn parse_ogm_chapters(raw: &str) -> Vec<Chapter> {
+    use std::collections::BTreeMap;
+    let mut times: BTreeMap<String, u64> = BTreeMap::new();
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let upper = k.trim().to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("CHAPTER") {
+            if let Some(num) = rest.strip_suffix("NAME") {
+                names.insert(num.to_string(), v.trim().to_string());
+            } else if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Some(ms) = parse_hms_ms(v) {
+                    times.insert(rest.to_string(), ms);
+                }
+            }
+        }
+    }
+
+    times
+        .into_iter()
+        .enumerate()
+        .map(|(i, (num, start_ms))| Chapter {
+            start_ms,
+            end_ms: None,
+            title: names
+                .remove(&num)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Chapter {:02}", i + 1)),
+            language: None,
+        })
+        .collect()
+}
+
+fn parse_mediainfo_menu_chapters(menu_block: &str) -> Vec<Chapter> {
+    let mut out = Vec::new();
+    for line in menu_block.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let ts_candidate = lhs.trim();
+        // MediaInfo menu timestamps look like "00:00:00.000 : en:Chapter 01" or "00:00:00.000 : Chapter 01".
+        if ts_candidate.len() >= 8
+            && ts_candidate.chars().take(2).all(|c| c.is_ascii_digit())
+            && ts_candidate.as_bytes().get(2) == Some(&b':')
+        {
+            if let Some(start_ms) = parse_hms_ms(ts_candidate) {
+                let raw_title = rhs.trim();
+                let (language, title) =
+                    if let Some((maybe_lang, rest)) = raw_title.split_once(':') {
+                        let lang = maybe_lang.trim();
+                        if (2..=3).contains(&lang.len())
+                            && lang.chars().all(|c| c.is_ascii_alphabetic())
+                        {
+                            (Some(lang.to_ascii_lowercase()), rest.trim().to_string())
+                        } else {
+                            (None, raw_title.to_string())
+                        }
+                    } else {
+                        (None, raw_title.to_string())
+                    };
+                let title = if title.is_empty() {
+                    format!("Chapter {:02}", out.len() + 1)
+                } else {
+                    title
+                };
+                out.push(Chapter {
+                    start_ms,
+                    end_ms: None,
+                    title,
+                    language,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_rational(raw: &str) -> Option<Rational> {
+    let (n, d) = raw.split_once('/')?;
+    let num = n.trim().parse::<u32>().ok()?;
+    let den = d.trim().parse::<u32>().ok()?;
+    if num > 0 && den > 0 {
+        Some(Rational { num, den })
+    } else {
+        None
+    }
+}
+
+fn fps_float_to_rational(fps: f64) -> Option<Rational> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    if (fps - 23.976).abs() < 0.01 {
+        return Some(Rational { num: 24000, den: 1001 });
+    }
+    if (fps - 29.97).abs() < 0.01 {
+        return Some(Rational { num: 30000, den: 1001 });
+    }
+    if (fps - 59.94).abs() < 0.02 {
+        return Some(Rational { num: 60000, den: 1001 });
+    }
+    if (fps - fps.round()).abs() < 0.005 {
+        return Some(Rational { num: fps.round() as u32, den: 1 });
+    }
+    Some(Rational {
+        num: (fps * 1000.0).round() as u32,
+        den: 1000,
+    })
+}
+
+fn parse_first_u32(text: &str) -> Option<u32> {
+    let digits: String = text
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn parse_hex_or_dec_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+fn infer_bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<u8> {
+    if pix_fmt.contains("12le") || pix_fmt.contains("12be") || pix_fmt.contains("p12") {
+        Some(12)
+    } else if pix_fmt.contains("10le") || pix_fmt.contains("10be") || pix_fmt.contains("p10") {
+        Some(10)
+    } else if pix_fmt.contains("yuv420p") || pix_fmt.contains("nv12") {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_graph_cache_hits_and_invalidates_on_change() {
+        let cache = MediaGraphCache::new();
+        let path = PathBuf::from("C:\\video\\demo.mkv");
+        let graph = MediaGraph {
+            path: path.clone(),
+            container: ContainerFormat::Matroska,
+            file_size_bytes: 1234,
+            duration_ms: Some(1000),
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: Vec::new(),
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        };
+
+        cache.insert(path.clone(), 1234, 999, graph);
+        assert!(cache.get(&path, 1234, 999).is_some());
+        assert!(cache.get(&path, 1235, 999).is_none());
+        assert!(cache.get(&path, 1234, 1000).is_none());
+    }
+
+    #[test]
+    fn sane_video_fps_rejects_mpegts_timebase() {
+        assert!(is_sane_video_fps(Rational { num: 24000, den: 1001 }));
+        assert!(is_sane_video_fps(Rational { num: 60, den: 1 }));
+        assert!(is_sane_video_fps(Rational { num: 25, den: 1 }));
+        assert!(is_sane_video_fps(Rational { num: 120, den: 1 }));
+        assert!(!is_sane_video_fps(Rational { num: 90000, den: 1 }));
+        assert!(!is_sane_video_fps(Rational { num: 1000, den: 1 }));
+        assert!(!is_sane_video_fps(Rational { num: 0, den: 1 }));
+        assert!(!is_sane_video_fps(Rational { num: 24, den: 0 }));
+    }
+
+    #[test]
+    fn merge_probe_exposes_chapters_as_track() {
+        let mut ff = FfprobeOutput::default();
+        ff.chapters = vec![
+            ffprobe::FfprobeChapter {
+                start_time: Some("0.000".into()),
+                end_time: Some("60.000".into()),
+                tags: [("title".into(), "Intro".into())].into_iter().collect(),
+            },
+            ffprobe::FfprobeChapter {
+                start_time: Some("60.000".into()),
+                end_time: Some("180.000".into()),
+                tags: [("title".into(), "Main".into())].into_iter().collect(),
+            },
+        ];
+        let graph = merge_probe_results(
+            Path::new("C:\\video\\movie.mkv"),
+            ContainerFormat::Matroska,
+            1000,
+            Some(&ff),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(graph.chapters.len(), 2);
+        let ch_track = graph.tracks.iter().find(|t| t.kind == TrackKind::Chapters).unwrap();
+        match &ch_track.details {
+            TrackDetails::Chapters(c) => {
+                assert_eq!(c.count, 2);
+                assert_eq!(c.format, "Matroska XML");
+            }
+            other => panic!("expected Chapters details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_xml_and_ogm_chapter_files() {
+        let xml = r#"<Chapters><EditionEntry>
+            <ChapterAtom><ChapterTimeStart>00:00:00.000</ChapterTimeStart><ChapterDisplay><ChapterString>Opening</ChapterString><ChapterLanguage>eng</ChapterLanguage></ChapterDisplay></ChapterAtom>
+            <ChapterAtom><ChapterTimeStart>00:02:15.500</ChapterTimeStart><ChapterDisplay><ChapterString>Scene 1</ChapterString></ChapterDisplay></ChapterAtom>
+        </EditionEntry></Chapters>"#;
+        let xml_ch = parse_matroska_xml_chapters(xml);
+        assert_eq!(xml_ch.len(), 2);
+        assert_eq!(xml_ch[0].title, "Opening");
+        assert_eq!(xml_ch[0].language.as_deref(), Some("eng"));
+        assert_eq!(xml_ch[1].start_ms, 135_500);
+
+        let ogm = "CHAPTER01=00:00:00.000\r\nCHAPTER01NAME=Start\r\nCHAPTER02=00:05:10.250\r\nCHAPTER02NAME=Middle\r\n";
+        assert!(contains_ogm_chapters(ogm));
+        let ogm_ch = parse_ogm_chapters(ogm);
+        assert_eq!(ogm_ch.len(), 2);
+        assert_eq!(ogm_ch[1].start_ms, 310_250);
+        assert_eq!(ogm_ch[1].title, "Middle");
+    }
+}

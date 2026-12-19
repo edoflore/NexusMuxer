@@ -1,0 +1,1453 @@
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  CheckCircle2,
+  Clipboard,
+  Copy,
+  FilePlus2,
+  GitBranch,
+  ListOrdered,
+  Plus,
+  RefreshCw,
+  Scissors,
+  X,
+} from "lucide-react";
+import { ipcApi } from "./api/ipcClient";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+  type ContextMenuState,
+} from "./components/ContextMenu";
+import { MenuBar } from "./components/MenuBar";
+import { MultiplexerView } from "./components/MultiplexerView";
+import type { LiveLogEntry, NodeLiveMetrics } from "./components/QueueView";
+import { Sidebar } from "./components/Sidebar";
+import { StatusBar } from "./components/StatusBar";
+
+const BatchView = lazy(() =>
+  import("./components/BatchView").then((m) => ({ default: m.BatchView }))
+);
+const InfoToolView = lazy(() =>
+  import("./components/InfoToolView").then((m) => ({ default: m.InfoToolView }))
+);
+const PresetEditorView = lazy(() =>
+  import("./components/PresetEditorView").then((m) => ({ default: m.PresetEditorView }))
+);
+const QueueView = lazy(() =>
+  import("./components/QueueView").then((m) => ({ default: m.QueueView }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const SystemView = lazy(() =>
+  import("./components/SystemView").then((m) => ({ default: m.SystemView }))
+);
+import { useI18n } from "./i18n";
+import {
+  buildJobSpecFromTab,
+  normalizeTrackAction,
+  type AppMeta,
+  type AppNavSection,
+  type AutoCropResult,
+  type DaemonConnectionInfo,
+  type HardwareCapabilities,
+  type JobEvent,
+  type JobSpec,
+  type JobSummary,
+  type MediaGraph,
+  type MuxTabState,
+  type PresetInfo,
+  type SourceEntry,
+  type ToolchainStatus,
+  type TrackRowState,
+} from "./types/ipc";
+import {
+  dirname,
+  extractErrorMessage,
+  formatJobDisplayName,
+  makeUid,
+  recommendedCpuParallelism,
+  replaceOutputExtension,
+  suggestDemuxTargetDir,
+  suggestMuxOutputPath,
+} from "./utils/format";
+
+interface ToastItem {
+  id: string;
+  kind: "info" | "success" | "error";
+  text: string;
+}
+
+function createEmptyMuxTab(): MuxTabState {
+  return {
+    id: makeUid("tab"),
+    activeSubTab: "source",
+    sources: [],
+    tracks: [],
+    selectedSourceUid: null,
+    selectedTrackUid: null,
+    outputMode: "mux",
+    outputPath: "",
+    demuxDir: "",
+    demuxCreateFolder: true,
+    demuxPrefix: "",
+    targetContainer: "matroska",
+    muxTitle: "",
+    keepChapters: true,
+    keepAttachments: false,
+    externalChaptersInput: null,
+    blurayAsIso: false,
+    extractChapters: true,
+    extractAttachments: false,
+    extractRpu: true,
+    extractHdr10Plus: true,
+    scratchDir: "",
+    cleanupPolicy: "delete_on_success_keep_on_error",
+    verifyOutput: true,
+    enableStreamingPipe: true,
+    maxParallelCpu: recommendedCpuParallelism(),
+    maxParallelGpu: null,
+    appliedPresetId: null,
+    presetDecisions: [],
+    presetWarnings: [],
+    validationReport: null,
+    dagPlan: null,
+    runAutoCropOnPlan: false,
+    isBusy: false,
+    busyLabel: null,
+  };
+}
+
+export const App: React.FC = () => {
+  const { t, localeMeta } = useI18n();
+  const tRef = useRef(t);
+  const bcp47Ref = useRef(localeMeta.bcp47);
+  tRef.current = t;
+  bcp47Ref.current = localeMeta.bcp47;
+
+  const [meta, setMeta] = useState<AppMeta | null>(null);
+  const [daemonInfo, setDaemonInfo] = useState<DaemonConnectionInfo | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
+  const [activeNav, setActiveNav] = useState<AppNavSection>("multiplexer");
+
+  const [toolchain, setToolchain] = useState<ToolchainStatus | null>(null);
+  const [hardware, setHardware] = useState<HardwareCapabilities | null>(null);
+  const [presets, setPresets] = useState<PresetInfo[]>([]);
+  const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const jobsRef = useRef<JobSummary[]>(jobs);
+  jobsRef.current = jobs;
+  const [logs, setLogs] = useState<LiveLogEntry[]>([]);
+  const [nodeMetrics, setNodeMetrics] = useState<Record<string, NodeLiveMetrics>>({});
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab()]);
+  const [activeTabId, setActiveTabId] = useState<string>(() => "");
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [pendingInfoPath, setPendingInfoPath] = useState<string | null>(null);
+
+  const effectiveTabId = tabs.some((t) => t.id === activeTabId)
+    ? activeTabId
+    : tabs[0]?.id ?? "";
+
+  const notify = useCallback((kind: ToastItem["kind"], text: string) => {
+    const id = makeUid("toast");
+    setToasts((prev) => [...prev.slice(-4), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5500);
+  }, []);
+
+  const refreshSystemAndData = useCallback(async () => {
+    const [tc, hw, pr, jb] = await Promise.all([
+      ipcApi.getToolchain(),
+      ipcApi.getHardware(),
+      ipcApi.listPresets(),
+      ipcApi.listJobs(),
+    ]);
+    setToolchain(tc);
+    setHardware(hw);
+    setPresets(pr);
+    setJobs(jb);
+  }, []);
+
+  const refreshJobs = useCallback(async () => {
+    try {
+      const list = await ipcApi.listJobs();
+      setJobs((prev) => {
+        const prevById = new Map(prev.map((j) => [j.job_id, j]));
+        return list.map((remote) => {
+          const local = prevById.get(remote.job_id);
+          if (local && remote.status === "running" && local.status === "running") {
+            return {
+              ...remote,
+              progress_percent: Math.max(remote.progress_percent, local.progress_percent),
+              started_at_unix_ms: remote.started_at_unix_ms ?? local.started_at_unix_ms ?? null,
+              eta_seconds: remote.eta_seconds ?? local.eta_seconds ?? null,
+              throughput_mb_s: remote.throughput_mb_s ?? local.throughput_mb_s ?? null,
+            };
+          }
+          return remote;
+        });
+      });
+    } catch {
+      // Ignore transient errors
+    }
+  }, []);
+
+  const refreshPresets = useCallback(async () => {
+    try {
+      const list = await ipcApi.listPresets();
+      setPresets(list);
+    } catch (err) {
+      notify("error", extractErrorMessage(err));
+    }
+  }, [notify]);
+
+  const connectAndBootstrap = useCallback(async () => {
+    try {
+      const info = await ipcApi.connectDaemon();
+      setDaemonInfo(info);
+      setDaemonError(null);
+      await refreshSystemAndData();
+    } catch (err) {
+      const msg = extractErrorMessage(err, tRef.current("common.unexpectedError"));
+      setDaemonError(msg);
+      notify("error", tRef.current("app.daemonUnreachable", { msg }));
+    }
+  }, [notify, refreshSystemAndData]);
+
+  const handleReconnect = useCallback(async () => {
+    try {
+      const info = await ipcApi.reconnectDaemon();
+      setDaemonInfo(info);
+      setDaemonError(null);
+      await refreshSystemAndData();
+      notify("success", tRef.current("app.daemonReconnected"));
+    } catch (err) {
+      const msg = extractErrorMessage(err, tRef.current("common.unexpectedError"));
+      setDaemonError(msg);
+      notify("error", msg);
+    }
+  }, [notify, refreshSystemAndData]);
+
+  useEffect(() => {
+    void ipcApi.getAppMeta().then(setMeta).catch(() => {});
+    void connectAndBootstrap();
+  }, [connectAndBootstrap]);
+
+  // Windows taskbar progress bar integration (like gMKVExtractGUI).
+  const lastTaskbarStateRef = useRef<{ status: string; progress: number | null }>({
+    status: "none",
+    progress: null,
+  });
+  useEffect(() => {
+    const running = jobs.filter((j) => j.status === "running");
+    let nextStatus: "none" | "normal" | "indeterminate" = "none";
+    let nextProgress: number | null = null;
+
+    if (running.length > 0) {
+      const avg = Math.round(
+        running.reduce((sum, j) => sum + Math.max(0, Math.min(100, j.progress_percent)), 0) /
+          running.length
+      );
+      const anyCompleted = running.some((j) => j.completed_nodes > 0);
+      if (avg <= 0 && !anyCompleted) {
+        nextStatus = "indeterminate";
+        nextProgress = null;
+      } else {
+        nextStatus = "normal";
+        nextProgress = Math.max(1, Math.min(100, avg));
+      }
+    } else if (jobs.some((j) => j.status === "queued")) {
+      nextStatus = "indeterminate";
+      nextProgress = null;
+    }
+
+    const prev = lastTaskbarStateRef.current;
+    if (prev.status !== nextStatus || prev.progress !== nextProgress) {
+      lastTaskbarStateRef.current = { status: nextStatus, progress: nextProgress };
+      void ipcApi.setTaskbarProgress(nextStatus, nextProgress ?? undefined).catch(() => {});
+    }
+  }, [jobs]);
+
+  useEffect(() => {
+    return () => {
+      void ipcApi.setTaskbarProgress("none").catch(() => {});
+    };
+  }, []);
+
+  interface JobProgressTracker {
+    nodePercents: Record<string, number>;
+    activeEtas: Record<string, number>;
+    completedIds: Set<string>;
+    startedAtMs: number;
+    lastNodeId?: string;
+    lastLabel?: string;
+    throughputMbS?: number | null;
+  }
+
+  const computeLinearJobMetrics = (
+    tracker: JobProgressTracker,
+    totalNodes: number,
+    prevProgress: number
+  ): { progress: number; etaSeconds: number | null } => {
+    if (totalNodes <= 0) {
+      const activeVals = Object.values(tracker.nodePercents);
+      const raw = activeVals.length > 0 ? Math.max(...activeVals) : 0;
+      const progress = Math.max(prevProgress, Math.min(99.9, raw));
+      const etaVals = Object.values(tracker.activeEtas);
+      const maxEta = etaVals.length > 0 ? Math.max(...etaVals) : null;
+      return { progress, etaSeconds: maxEta };
+    }
+
+    let sum = 0;
+    for (const val of Object.values(tracker.nodePercents)) {
+      sum += val;
+    }
+    const raw = Math.max(0, Math.min(99.9, sum / totalNodes));
+    const progress = Math.max(prevProgress, raw);
+
+    const etaVals = Object.values(tracker.activeEtas);
+    const maxActiveEta = etaVals.length > 0 ? Math.max(...etaVals) : null;
+    const activeCount = Math.max(0, Object.keys(tracker.nodePercents).length - tracker.completedIds.size);
+    const futureNodes = Math.max(0, totalNodes - tracker.completedIds.size - activeCount);
+
+    let etaSeconds: number | null = maxActiveEta;
+    if (futureNodes > 0) {
+      const elapsedSec = (Date.now() - tracker.startedAtMs) / 1000;
+      if (progress >= 1.5 && elapsedSec >= 2) {
+        const globalEta = Math.round((elapsedSec * (100 - progress)) / progress);
+        etaSeconds = Math.max(maxActiveEta ?? 0, globalEta);
+      }
+    }
+    return { progress, etaSeconds };
+  };
+
+  const jobProgressTrackerRef = useRef<Record<string, JobProgressTracker>>({});
+  const dirtyJobIdsRef = useRef<Set<string>>(new Set());
+  const pendingLogsRef = useRef<LiveLogEntry[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
+
+  const flushBatchedEvents = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+
+    if (dirtyJobIdsRef.current.size > 0) {
+      const dirtyIds = Array.from(dirtyJobIdsRef.current);
+      dirtyJobIdsRef.current.clear();
+
+      setJobs((prevJobs) => {
+        const computedByJob: Record<string, { progress: number; etaSeconds: number | null; tracker: JobProgressTracker }> = {};
+        const nextJobs = prevJobs.map((j) => {
+          if (!dirtyIds.includes(j.job_id)) return j;
+          const tracker = jobProgressTrackerRef.current[j.job_id];
+          if (!tracker) return j;
+          const { progress, etaSeconds } = computeLinearJobMetrics(
+            tracker,
+            j.total_nodes,
+            j.progress_percent
+          );
+          computedByJob[j.job_id] = { progress, etaSeconds, tracker };
+          return {
+            ...j,
+            status: "running" as const,
+            progress_percent: progress,
+            completed_nodes: Math.max(j.completed_nodes, tracker.completedIds.size),
+            eta_seconds: etaSeconds,
+            throughput_mb_s: tracker.throughputMbS ?? j.throughput_mb_s ?? null,
+          };
+        });
+
+        setNodeMetrics((prevMetrics) => {
+          const next = { ...prevMetrics };
+          for (const jobId of dirtyIds) {
+            const tracker = jobProgressTrackerRef.current[jobId];
+            if (!tracker) continue;
+            const comp = computedByJob[jobId];
+            next[jobId] = {
+              ...next[jobId],
+              nodeId: tracker.lastNodeId ?? next[jobId]?.nodeId ?? "",
+              label: tracker.lastLabel ?? next[jobId]?.label,
+              throughputMbS: tracker.throughputMbS ?? next[jobId]?.throughputMbS ?? null,
+              etaSeconds: comp ? comp.etaSeconds : next[jobId]?.etaSeconds ?? null,
+            };
+          }
+          return next;
+        });
+
+        return nextJobs;
+      });
+    }
+
+    if (pendingLogsRef.current.length > 0) {
+      const batch = pendingLogsRef.current;
+      pendingLogsRef.current = [];
+      setLogs((prev) => [...prev, ...batch].slice(-800));
+    }
+  }, []);
+
+  const scheduleBatchedFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) return;
+    flushTimerRef.current = window.setTimeout(() => {
+      flushBatchedEvents();
+    }, 150);
+  }, [flushBatchedEvents]);
+
+  useEffect(() => {
+    let unlistenEvents: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+
+    const getOrCreateTracker = (jobId: string): JobProgressTracker => {
+      let tr = jobProgressTrackerRef.current[jobId];
+      if (!tr) {
+        tr = {
+          nodePercents: {},
+          activeEtas: {},
+          completedIds: new Set<string>(),
+          startedAtMs: Date.now(),
+        };
+        jobProgressTrackerRef.current[jobId] = tr;
+      }
+      return tr;
+    };
+
+    const handleJobEvent = (ev: JobEvent) => {
+      const now = new Date().toLocaleTimeString(bcp47Ref.current);
+      switch (ev.event) {
+        case "job_started": {
+          flushBatchedEvents();
+          const startedNowMs = Date.now();
+          jobProgressTrackerRef.current[ev.job_id] = {
+            nodePercents: {},
+            activeEtas: {},
+            completedIds: new Set<string>(),
+            startedAtMs: startedNowMs,
+          };
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.job_id === ev.job_id
+                ? {
+                    ...j,
+                    status: "running",
+                    total_nodes: ev.total_nodes,
+                    completed_nodes: 0,
+                    progress_percent: 0,
+                    started_at_unix_ms: j.started_at_unix_ms ?? startedNowMs,
+                    elapsed_ms: null,
+                    eta_seconds: null,
+                    throughput_mb_s: null,
+                  }
+                : j
+            )
+          );
+          void refreshJobs();
+          break;
+        }
+        case "node_started": {
+          flushBatchedEvents();
+          const tr = getOrCreateTracker(ev.job_id);
+          tr.lastNodeId = ev.node_id;
+          tr.lastLabel = ev.label;
+          if (tr.nodePercents[ev.node_id] == null) {
+            tr.nodePercents[ev.node_id] = 0;
+          }
+          setNodeMetrics((prev) => ({
+            ...prev,
+            [ev.job_id]: {
+              ...prev[ev.job_id],
+              nodeId: ev.node_id,
+              label: ev.label,
+            },
+          }));
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.job_id === ev.job_id
+                ? { ...j, status: "running", current_node: ev.label }
+                : j
+            )
+          );
+          break;
+        }
+        case "node_progress": {
+          const tr = getOrCreateTracker(ev.job_id);
+          if (!tr.completedIds.has(ev.node_id)) {
+            const clamped = Math.max(0, Math.min(100, ev.percent));
+            const prevPct = tr.nodePercents[ev.node_id] ?? 0;
+            tr.nodePercents[ev.node_id] = Math.max(prevPct, clamped);
+            tr.lastNodeId = ev.node_id;
+            if (ev.eta_seconds != null) {
+              tr.activeEtas[ev.node_id] = ev.eta_seconds;
+            }
+            if (ev.throughput_mb_s != null) {
+              tr.throughputMbS = ev.throughput_mb_s;
+            }
+            dirtyJobIdsRef.current.add(ev.job_id);
+            scheduleBatchedFlush();
+          }
+          break;
+        }
+        case "node_completed": {
+          flushBatchedEvents();
+          const tr = getOrCreateTracker(ev.job_id);
+          tr.completedIds.add(ev.node_id);
+          tr.nodePercents[ev.node_id] = 100;
+          delete tr.activeEtas[ev.node_id];
+          setJobs((prev) =>
+            prev.map((j) => {
+              if (j.job_id !== ev.job_id) return j;
+              const { progress, etaSeconds } = computeLinearJobMetrics(
+                tr,
+                j.total_nodes,
+                j.progress_percent
+              );
+              setNodeMetrics((pm) => ({
+                ...pm,
+                [ev.job_id]: {
+                  ...pm[ev.job_id],
+                  nodeId: pm[ev.job_id]?.nodeId ?? ev.node_id,
+                  etaSeconds,
+                },
+              }));
+              return {
+                ...j,
+                completed_nodes: Math.min(j.total_nodes, tr.completedIds.size),
+                progress_percent: progress,
+                eta_seconds: etaSeconds,
+              };
+            })
+          );
+          break;
+        }
+        case "log_line":
+          pendingLogsRef.current.push({
+            id: makeUid("log"),
+            jobId: ev.job_id,
+            nodeId: ev.node_id,
+            level: ev.level,
+            message: ev.message,
+            time: now,
+          });
+          scheduleBatchedFlush();
+          break;
+        case "job_finished":
+          flushBatchedEvents();
+          delete jobProgressTrackerRef.current[ev.job_id];
+          dirtyJobIdsRef.current.delete(ev.job_id);
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.job_id === ev.job_id
+                ? {
+                    ...j,
+                    status: ev.status,
+                    output_path: ev.output_path ?? j.output_path,
+                    error: ev.error ?? j.error,
+                    progress_percent: ev.status === "succeeded" ? 100 : j.progress_percent,
+                    current_node: null,
+                    finished_at_unix_ms: Date.now(),
+                    elapsed_ms: ev.elapsed_ms,
+                    eta_seconds: null,
+                    throughput_mb_s: null,
+                  }
+                : j
+            )
+          );
+          const existingJob = jobsRef.current.find((j) => j.job_id === ev.job_id);
+          const finishedJobLabel = formatJobDisplayName(
+            ev.output_path ?? existingJob?.output_path,
+            ev.job_id,
+            existingJob?.display_name
+          );
+          if (ev.status === "succeeded") {
+            notify("success", tRef.current("app.jobSucceeded", { jobId: finishedJobLabel }));
+          } else if (ev.status === "failed") {
+            notify(
+              "error",
+              tRef.current("app.jobFailed", {
+                jobId: finishedJobLabel,
+                error: ev.error ?? tRef.current("common.unexpectedError"),
+              })
+            );
+          }
+          void refreshJobs();
+          break;
+      }
+    };
+
+    ipcApi
+      .onJobEvent(handleJobEvent)
+      .then((fn) => {
+        unlistenEvents = fn;
+      })
+      .catch(() => {});
+
+    ipcApi
+      .onDaemonStatus((st) => {
+        setDaemonInfo((prev) =>
+          prev ? { ...prev, connected: st.connected } : prev
+        );
+        if (!st.connected && st.message) {
+          setDaemonError(st.message);
+        }
+      })
+      .then((fn) => {
+        unlistenStatus = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+      }
+      if (unlistenEvents) unlistenEvents();
+      if (unlistenStatus) unlistenStatus();
+    };
+  }, [flushBatchedEvents, notify, refreshJobs, scheduleBatchedFlush]);
+
+  const updateTab = useCallback(
+    (tabId: string, updater: (tab: MuxTabState) => MuxTabState) => {
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+    },
+    []
+  );
+
+  const handleNewTab = useCallback(() => {
+    const t = createEmptyMuxTab();
+    setTabs((prev) => [...prev, t]);
+    setActiveTabId(t.id);
+    setActiveNav("multiplexer");
+  }, []);
+
+  const handleCloseTab = useCallback((id: string) => {
+    setTabs((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((t) => t.id !== id);
+      return next;
+    });
+  }, []);
+
+  const addFilesToTab = useCallback(
+    async (tabId: string, paths: string[]) => {
+      const unique = Array.from(new Set(paths.filter((p) => p.trim().length > 0)));
+      if (unique.length === 0) return;
+
+      updateTab(tabId, (tabItem) => ({
+        ...tabItem,
+        isBusy: true,
+        busyLabel: tRef.current("app.analyzingFiles", { count: unique.length }),
+      }));
+
+      try {
+        const probed: Array<{ path: string; graph: MediaGraph }> = [];
+        const CHUNK_SIZE = 4;
+        for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+          const slice = unique.slice(i, i + CHUNK_SIZE);
+          const batch = await Promise.all(
+            slice.map(async (p) => ({ path: p, graph: await ipcApi.probe(p) }))
+          );
+          probed.push(...batch);
+        }
+
+        updateTab(tabId, (t) => {
+          const existingPaths = new Set(t.sources.map((s) => s.path.toLowerCase()));
+          const nextSources: SourceEntry[] = [...t.sources];
+          const nextTracks: TrackRowState[] = [...t.tracks];
+
+          for (const item of probed) {
+            if (existingPaths.has(item.path.toLowerCase())) continue;
+            existingPaths.add(item.path.toLowerCase());
+
+            const sourceUid = makeUid("src");
+            const sourceInputIndex = nextSources.length;
+            nextSources.push({
+              uid: sourceUid,
+              path: item.path,
+              graph: item.graph,
+            });
+
+            for (const tr of item.graph.tracks) {
+              const rowUid = makeUid("trk");
+              nextTracks.push({
+                uid: rowUid,
+                sourceUid,
+                sourceInputIndex,
+                track: tr,
+                lastActiveAction: { op: "copy" },
+                operation: {
+                  source_input_index: sourceInputIndex,
+                  source_track_index: tr.index,
+                  action: { op: "copy" },
+                  override_language: null,
+                  override_title: null,
+                  set_default: null,
+                  set_forced: null,
+                  delay_ms_override: null,
+                  frame_rate_override: null,
+                  demux_filename_override: null,
+                },
+              });
+            }
+          }
+
+          const firstInput = nextSources[0]?.path;
+          const nextOutputPath =
+            t.outputPath.trim() ||
+            (firstInput ? suggestMuxOutputPath(firstInput, t.targetContainer) : "");
+          const nextDemuxDir =
+            t.demuxDir.trim() ||
+            (firstInput ? suggestDemuxTargetDir(firstInput, t.demuxCreateFolder) : "");
+
+          return {
+            ...t,
+            sources: nextSources,
+            tracks: nextTracks,
+            selectedSourceUid: t.selectedSourceUid ?? nextSources[0]?.uid ?? null,
+            selectedTrackUid: t.selectedTrackUid ?? nextTracks[0]?.uid ?? null,
+            outputPath: nextOutputPath,
+            demuxDir: nextDemuxDir,
+            validationReport: null,
+            dagPlan: null,
+            isBusy: false,
+            busyLabel: null,
+          };
+        });
+      } catch (err) {
+        updateTab(tabId, (t) => ({ ...t, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err));
+      }
+    },
+    [notify, updateTab]
+  );
+
+  const applyPresetToTab = useCallback(
+    async (tabId: string, presetId: string, preferredLanguages: string[]) => {
+      const current = tabs.find((tItem) => tItem.id === tabId);
+      if (!current || current.sources.length === 0) {
+        notify("error", tRef.current("app.addSourceBeforePreset"));
+        return;
+      }
+
+      const presetMeta = presets.find((p) => p.id === presetId);
+      const targetOut =
+        presetMeta?.is_demux
+          ? current.demuxDir.trim() ||
+            suggestDemuxTargetDir(current.sources[0].path, current.demuxCreateFolder)
+          : current.outputPath.trim() ||
+            suggestMuxOutputPath(current.sources[0].path, current.targetContainer);
+
+      updateTab(tabId, (tItem) => ({
+        ...tItem,
+        isBusy: true,
+        busyLabel: tRef.current("app.applyingPreset", { presetId }),
+      }));
+
+      try {
+        const res = await ipcApi.applyPreset({
+          preset_id: presetId,
+          inputs: current.sources.map((s) => s.path),
+          output_path: targetOut,
+          preferred_languages: preferredLanguages.length > 0 ? preferredLanguages : ["eng"],
+          scratch_dir: current.scratchDir.trim() ? current.scratchDir.trim() : null,
+        });
+
+        updateTab(tabId, (t) => {
+          const spec = res.job_spec;
+          const trackByKey = new Map<string, TrackRowState>();
+          t.tracks.forEach((row) => {
+            trackByKey.set(`${row.sourceInputIndex}:${row.track.index}`, row);
+          });
+
+          const updatedTracks: TrackRowState[] = [];
+          for (const op of spec.track_ops) {
+            const existing = trackByKey.get(`${op.source_input_index}:${op.source_track_index}`);
+            if (!existing) continue;
+            const normAction = normalizeTrackAction(op.action);
+            updatedTracks.push({
+              ...existing,
+              lastActiveAction:
+                normAction.op !== "drop" ? normAction : existing.lastActiveAction,
+              operation: {
+                ...op,
+                action: normAction,
+              },
+            });
+          }
+
+          // Preserve any tracks not included in track_ops as dropped
+          for (const row of t.tracks) {
+            if (
+              !updatedTracks.some(
+                (u) =>
+                  u.sourceInputIndex === row.sourceInputIndex &&
+                  u.track.index === row.track.index
+              )
+            ) {
+              updatedTracks.push({
+                ...row,
+                operation: { ...row.operation, action: { op: "drop" } },
+              });
+            }
+          }
+
+          let nextState: MuxTabState = {
+            ...t,
+            tracks: updatedTracks,
+            appliedPresetId: res.preset_id,
+            presetDecisions: res.decisions,
+            presetWarnings: res.warnings,
+            cleanupPolicy: spec.cleanup_policy,
+            verifyOutput: spec.verify_output,
+            validationReport: null,
+            dagPlan: null,
+            isBusy: false,
+            busyLabel: null,
+          };
+
+          if (spec.output.mode === "mux") {
+            const resolvedOut = spec.output.output_path.trim()
+              ? replaceOutputExtension(spec.output.output_path, spec.output.target_container)
+              : t.sources[0]
+                ? suggestMuxOutputPath(t.sources[0].path, spec.output.target_container)
+                : "";
+            nextState = {
+              ...nextState,
+              outputMode: "mux",
+              outputPath: resolvedOut,
+              targetContainer: spec.output.target_container,
+              muxTitle: spec.output.title ?? "",
+              keepChapters: spec.output.keep_chapters,
+              keepAttachments: spec.output.keep_attachments,
+              externalChaptersInput: spec.output.external_chapters_input ?? null,
+            };
+          } else if (spec.output.mode === "demux") {
+            const srcDir = t.sources[0]
+              ? dirname(t.sources[0].path).replace(/[\\/]+$/, "").toLowerCase()
+              : "";
+            const outDirNorm = spec.output.output_dir.replace(/[\\/]+$/, "").toLowerCase();
+            nextState = {
+              ...nextState,
+              outputMode: "demux",
+              demuxDir: spec.output.output_dir,
+              demuxCreateFolder: srcDir ? outDirNorm !== srcDir : true,
+              demuxPrefix: spec.output.filename_prefix ?? "",
+              extractChapters: spec.output.extract_chapters,
+              extractAttachments: spec.output.extract_attachments,
+              extractRpu: spec.output.extract_rpu,
+              extractHdr10Plus: spec.output.extract_hdr10_plus,
+            };
+          } else {
+            nextState = {
+              ...nextState,
+              outputMode: "bluray",
+              outputPath: spec.output.output_path,
+              blurayAsIso: spec.output.as_iso,
+            };
+          }
+
+          return nextState;
+        });
+
+        notify(
+          "success",
+          tRef.current("app.presetApplied", {
+            presetId,
+            count: res.decisions.length,
+          })
+        );
+      } catch (err) {
+        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify, presets, tabs, updateTab]
+  );
+
+  const validateTab = useCallback(
+    async (tabId: string) => {
+      const current = tabs.find((tItem) => tItem.id === tabId);
+      if (!current) return;
+      const spec = buildJobSpecFromTab(current, makeUid("val"));
+      updateTab(tabId, (tItem) => ({
+        ...tItem,
+        isBusy: true,
+        busyLabel: tRef.current("app.validating"),
+      }));
+      try {
+        const report = await ipcApi.validateJob(spec, current.enableStreamingPipe);
+        updateTab(tabId, (tItem) => ({
+          ...tItem,
+          validationReport: report,
+          activeSubTab: "preflight",
+          isBusy: false,
+          busyLabel: null,
+        }));
+        notify(
+          report.is_valid ? "success" : "error",
+          report.is_valid
+            ? tRef.current("app.validationPassed")
+            : tRef.current("app.validationFailed")
+        );
+      } catch (err) {
+        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify, tabs, updateTab]
+  );
+
+  const planTab = useCallback(
+    async (tabId: string) => {
+      const current = tabs.find((tItem) => tItem.id === tabId);
+      if (!current) return;
+      const spec = buildJobSpecFromTab(current, makeUid("plan"));
+      updateTab(tabId, (tItem) => ({
+        ...tItem,
+        isBusy: true,
+        busyLabel: tRef.current("app.planningDag"),
+      }));
+      try {
+        const report = await ipcApi.validateJob(spec, current.enableStreamingPipe);
+        if (!report.is_valid) {
+          updateTab(tabId, (tItem) => ({
+            ...tItem,
+            validationReport: report,
+            dagPlan: null,
+            activeSubTab: "preflight",
+            isBusy: false,
+            busyLabel: null,
+          }));
+          notify("error", tRef.current("app.validationFailedBeforeDag"));
+          return;
+        }
+        const plan = await ipcApi.planJob(
+          spec,
+          current.runAutoCropOnPlan,
+          current.enableStreamingPipe
+        );
+        updateTab(tabId, (tItem) => ({
+          ...tItem,
+          validationReport: report,
+          dagPlan: plan,
+          activeSubTab: "preflight",
+          isBusy: false,
+          busyLabel: null,
+        }));
+      } catch (err) {
+        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify, tabs, updateTab]
+  );
+
+  const submitTab = useCallback(
+    async (tabId: string, startImmediately: boolean) => {
+      const current = tabs.find((tItem) => tItem.id === tabId);
+      if (!current) return;
+      const jobId = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const spec = buildJobSpecFromTab(current, jobId);
+
+      updateTab(tabId, (tItem) => ({
+        ...tItem,
+        isBusy: true,
+        busyLabel: tRef.current("app.submittingJob"),
+      }));
+      try {
+        const summary = await ipcApi.submitJob({
+          spec,
+          max_parallel_cpu: current.maxParallelCpu,
+          max_parallel_gpu: current.maxParallelGpu,
+          enable_streaming_pipe: current.enableStreamingPipe,
+          start_immediately: startImmediately,
+        });
+        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        setJobs((prev) => [summary, ...prev.filter((j) => j.job_id !== summary.job_id)]);
+        const fallbackOutPath =
+          spec.output.mode === "demux" ? spec.output.output_dir : spec.output.output_path;
+        const submittedJobLabel = formatJobDisplayName(
+          summary.output_path ?? fallbackOutPath,
+          summary.job_id,
+          summary.display_name
+        );
+        notify(
+          "success",
+          startImmediately
+            ? tRef.current("app.jobStartedImmediately", { jobId: submittedJobLabel })
+            : tRef.current("app.jobQueued", { jobId: submittedJobLabel })
+        );
+      } catch (err) {
+        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify, tabs, updateTab]
+  );
+
+  const detectCropForPath = useCallback(
+    async (sourcePath: string): Promise<AutoCropResult | null> => {
+      try {
+        const res = await ipcApi.cropDetect(sourcePath);
+        return res;
+      } catch (err) {
+        notify("error", extractErrorMessage(err));
+        return null;
+      }
+    },
+    [notify]
+  );
+
+  const handleOpenJobSpec = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        title: t("app.openJobSpecTitle"),
+        filters: [{ name: "JSON JobSpec", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string" || !picked) return;
+      const spec: JobSpec = await ipcApi.loadJobSpecFile(picked);
+      const newTab = createEmptyMuxTab();
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(newTab.id);
+      setActiveNav("multiplexer");
+      await addFilesToTab(newTab.id, spec.inputs);
+      updateTab(newTab.id, (t) => {
+        const trackMap = new Map<string, TrackRowState>();
+        t.tracks.forEach((r) => trackMap.set(`${r.sourceInputIndex}:${r.track.index}`, r));
+        const nextTracks: TrackRowState[] = [];
+        for (const op of spec.track_ops) {
+          const row = trackMap.get(`${op.source_input_index}:${op.source_track_index}`);
+          if (!row) continue;
+          const act = normalizeTrackAction(op.action);
+          nextTracks.push({
+            ...row,
+            lastActiveAction: act.op !== "drop" ? act : row.lastActiveAction,
+            operation: { ...op, action: act },
+          });
+        }
+        return {
+          ...t,
+          tracks: nextTracks.length > 0 ? nextTracks : t.tracks,
+          scratchDir: spec.scratch_dir ?? "",
+          cleanupPolicy: spec.cleanup_policy,
+          verifyOutput: spec.verify_output,
+          ...(spec.output.mode === "mux"
+            ? {
+                outputMode: "mux" as const,
+                outputPath: spec.output.output_path,
+                targetContainer: spec.output.target_container,
+                muxTitle: spec.output.title ?? "",
+                keepChapters: spec.output.keep_chapters,
+                keepAttachments: spec.output.keep_attachments,
+                externalChaptersInput: spec.output.external_chapters_input ?? null,
+              }
+            : spec.output.mode === "demux"
+              ? {
+                  outputMode: "demux" as const,
+                  demuxDir: spec.output.output_dir,
+                  demuxCreateFolder: spec.inputs[0]
+                    ? spec.output.output_dir.replace(/[\\/]+$/, "").toLowerCase() !==
+                      dirname(spec.inputs[0]).replace(/[\\/]+$/, "").toLowerCase()
+                    : true,
+                  demuxPrefix: spec.output.filename_prefix ?? "",
+                  extractChapters: spec.output.extract_chapters,
+                  extractAttachments: spec.output.extract_attachments,
+                  extractRpu: spec.output.extract_rpu,
+                  extractHdr10Plus: spec.output.extract_hdr10_plus,
+                }
+              : {
+                  outputMode: "bluray" as const,
+                  outputPath: spec.output.output_path,
+                  blurayAsIso: spec.output.as_iso,
+                }),
+        };
+      });
+      notify("success", t("app.jobSpecLoaded"));
+    } catch (err) {
+      notify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    }
+  };
+
+  const handleSaveJobSpec = async () => {
+    const current = tabs.find((tItem) => tItem.id === effectiveTabId);
+    if (!current) return;
+    try {
+      const picked = await save({
+        title: t("app.saveJobSpecTitle"),
+        defaultPath: "nexusmuxer_job.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string" || !picked) return;
+      const spec = buildJobSpecFromTab(current, `saved_${Date.now().toString(36)}`);
+      await ipcApi.saveJobSpecFile(picked, spec);
+      notify("success", t("app.jobSpecSaved"));
+    } catch (err) {
+      notify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    }
+  };
+
+  const handleQuitApp = async () => {
+    try {
+      await ipcApi.shutdownOwnedDaemon(false);
+    } catch {
+      // Ignore
+    }
+    await getCurrentWindow().close();
+  };
+
+  const openContextMenu = useCallback(
+    (x: number, y: number, items: ContextMenuEntry[]) => {
+      setContextMenu({ x, y, items });
+    },
+    []
+  );
+
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  useEffect(() => {
+    const suppressNativeMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", suppressNativeMenu);
+    return () => window.removeEventListener("contextmenu", suppressNativeMenu);
+  }, []);
+
+  const currentTab = tabs.find((t) => t.id === effectiveTabId) ?? tabs[0];
+  const activeJobsCount = jobs.filter(
+    (j) => j.status === "queued" || j.status === "running"
+  ).length;
+  const warningCount =
+    currentTab?.validationReport?.issues.filter((i) => i.severity === "warning").length ?? 0;
+  const errorCount =
+    currentTab?.validationReport?.issues.filter((i) => i.severity === "error").length ?? 0;
+
+  const setControlledFieldValue = (
+    el: HTMLInputElement | HTMLTextAreaElement,
+    nextVal: string
+  ) => {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) {
+      setter.call(el, nextVal);
+    } else {
+      el.value = nextVal;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const handleGlobalContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const target = e.target as HTMLElement | null;
+
+    if (
+      target &&
+      (target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement &&
+          ["text", "number", "search", "url", "email", "tel", "password"].includes(
+            target.type
+          )))
+    ) {
+      const editable = target;
+      const start = editable.selectionStart ?? 0;
+      const end = editable.selectionEnd ?? 0;
+      const hasSel = end > start;
+      const selectedSlice = hasSel ? editable.value.slice(start, end) : "";
+      const isReadOnly = editable.readOnly || editable.disabled;
+
+      openContextMenu(e.clientX, e.clientY, [
+        {
+          id: "edit-cut",
+          label: t("common.cut"),
+          icon: <Scissors size={14} />,
+          shortcut: "Ctrl+X",
+          disabled: !hasSel || isReadOnly,
+          onSelect: () => {
+            void navigator.clipboard.writeText(selectedSlice).catch(() => {});
+            const next = editable.value.slice(0, start) + editable.value.slice(end);
+            setControlledFieldValue(editable, next);
+            editable.focus();
+            editable.setSelectionRange(start, start);
+          },
+        },
+        {
+          id: "edit-copy",
+          label: t("common.copy"),
+          icon: <Copy size={14} />,
+          shortcut: "Ctrl+C",
+          disabled: !hasSel,
+          onSelect: () => {
+            void navigator.clipboard.writeText(selectedSlice).catch(() => {});
+          },
+        },
+        {
+          id: "edit-paste",
+          label: t("common.paste"),
+          icon: <Clipboard size={14} />,
+          shortcut: "Ctrl+V",
+          disabled: isReadOnly,
+          onSelect: () => {
+            void navigator.clipboard
+              .readText()
+              .then((clip) => {
+                const next =
+                  editable.value.slice(0, start) + clip + editable.value.slice(end);
+                setControlledFieldValue(editable, next);
+                editable.focus();
+                const caret = start + clip.length;
+                editable.setSelectionRange(caret, caret);
+              })
+              .catch(() => notify("error", t("common.clipboardReadFailed")));
+          },
+        },
+        { type: "separator", id: "edit-sep-1" },
+        {
+          id: "edit-select-all",
+          label: t("common.selectAll"),
+          shortcut: "Ctrl+A",
+          disabled: editable.value.length === 0,
+          onSelect: () => {
+            editable.focus();
+            editable.select();
+          },
+        },
+      ]);
+      return;
+    }
+
+    const selectedText = window.getSelection()?.toString() ?? "";
+    const items: ContextMenuEntry[] = [];
+
+    if (selectedText.trim()) {
+      items.push(
+        {
+          id: "global-copy-sel",
+          label: t("common.copySelectedText"),
+          icon: <Copy size={14} />,
+          shortcut: "Ctrl+C",
+          onSelect: () => {
+            void navigator.clipboard
+              .writeText(selectedText)
+              .then(() => notify("info", t("common.selectedTextCopied")))
+              .catch(() => notify("error", t("common.clipboardCopyFailed")));
+          },
+        },
+        { type: "separator", id: "global-sep-sel" }
+      );
+    }
+
+    if (activeNav === "multiplexer" && currentTab) {
+      items.push(
+        {
+          id: "global-add-files",
+          label: t("menu.addSourceFiles"),
+          icon: <FilePlus2 size={14} />,
+          onSelect: () => {
+            void open({ multiple: true, title: t("app.selectSourcesTitle") }).then((sel) => {
+              if (!sel) return;
+              const arr = Array.isArray(sel) ? sel : [sel];
+              if (arr.length > 0) void addFilesToTab(currentTab.id, arr);
+            });
+          },
+        },
+        {
+          id: "global-new-tab",
+          label: t("menu.newMuxTab"),
+          icon: <Plus size={14} />,
+          onSelect: handleNewTab,
+        },
+        {
+          id: "global-validate",
+          label: t("menu.preflightValidation"),
+          icon: <CheckCircle2 size={14} />,
+          disabled: currentTab.sources.length === 0 || currentTab.isBusy,
+          onSelect: () => void validateTab(currentTab.id),
+        },
+        {
+          id: "global-plan",
+          label: t("menu.dagPreview"),
+          icon: <GitBranch size={14} />,
+          disabled: currentTab.sources.length === 0 || currentTab.isBusy,
+          onSelect: () => void planTab(currentTab.id),
+        },
+        { type: "separator", id: "global-sep-nav" }
+      );
+    }
+
+    items.push(
+      {
+        id: "global-nav-queue",
+        label: t("app.goToQueue"),
+        icon: <ListOrdered size={14} />,
+        disabled: activeNav === "queue",
+        onSelect: () => setActiveNav("queue"),
+      },
+      {
+        id: "global-reconnect",
+        label: t("menu.reconnectDaemon"),
+        icon: <RefreshCw size={14} />,
+        onSelect: () => void handleReconnect(),
+      }
+    );
+
+    openContextMenu(e.clientX, e.clientY, items);
+  };
+
+  return (
+    <div className="app-shell" onContextMenu={handleGlobalContextMenu}>
+      <MenuBar
+        meta={meta}
+        daemonInfo={daemonInfo}
+        activeNav={activeNav}
+        onNavigate={setActiveNav}
+        onNewMuxTab={handleNewTab}
+        onAddSourceFiles={() => {
+          if (!currentTab) return;
+          void open({ multiple: true, title: t("app.selectSourcesTitle") }).then((sel) => {
+            if (!sel) return;
+            const arr = Array.isArray(sel) ? sel : [sel];
+            if (arr.length > 0) void addFilesToTab(currentTab.id, arr);
+          });
+        }}
+        onOpenJobSpec={() => void handleOpenJobSpec()}
+        onSaveJobSpec={() => void handleSaveJobSpec()}
+        onValidateCurrent={() => currentTab && void validateTab(currentTab.id)}
+        onPlanCurrent={() => currentTab && void planTab(currentTab.id)}
+        onStartMuxCurrent={() => currentTab && void submitTab(currentTab.id, true)}
+        onReconnectDaemon={() => void handleReconnect()}
+        onQuitApp={() => void handleQuitApp()}
+      />
+
+      <div className="app-body">
+        <Sidebar
+          active={activeNav}
+          onSelect={setActiveNav}
+          activeJobsCount={activeJobsCount}
+          toolchainReady={toolchain?.core_ready ?? false}
+        />
+
+        <main className="main-workspace">
+          {activeNav === "multiplexer" && (
+            <MultiplexerView
+              tabs={tabs}
+              activeTabId={effectiveTabId}
+              presets={presets}
+              hardware={hardware}
+              onSelectTab={setActiveTabId}
+              onNewTab={handleNewTab}
+              onCloseTab={handleCloseTab}
+              onUpdateTab={updateTab}
+              onAddFilesToTab={addFilesToTab}
+              onApplyPresetToTab={applyPresetToTab}
+              onValidateTab={validateTab}
+              onPlanTab={planTab}
+              onSubmitTab={submitTab}
+              onDetectCrop={detectCropForPath}
+              onOpenContextMenu={openContextMenu}
+              onInspectSourcePath={(path) => {
+                setPendingInfoPath(path);
+                setActiveNav("info");
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          <Suspense
+            fallback={
+              <div className="empty-drop-hint">{t("common.loadingView")}</div>
+            }
+          >
+            {activeNav === "batch" && (
+              <BatchView
+                presets={presets}
+                onBatchSubmitted={() => {
+                  void refreshJobs();
+                  setActiveNav("queue");
+                }}
+                onNotify={notify}
+              />
+            )}
+
+            {activeNav === "info" && (
+              <InfoToolView
+                initialPath={pendingInfoPath}
+                onInitialPathConsumed={() => setPendingInfoPath(null)}
+                onNotify={notify}
+              />
+            )}
+
+            {activeNav === "presets" && (
+              <PresetEditorView
+                presets={presets}
+                hardware={hardware}
+                onPresetsChanged={refreshPresets}
+                onNotify={notify}
+              />
+            )}
+
+            {activeNav === "queue" && (
+              <QueueView
+                jobs={jobs}
+                logs={logs}
+                nodeMetrics={nodeMetrics}
+                onRefresh={refreshJobs}
+                onClearLogs={() => setLogs([])}
+                onOpenContextMenu={openContextMenu}
+                onNotify={notify}
+              />
+            )}
+
+            {activeNav === "system" && (
+              <SystemView
+                daemonInfo={daemonInfo}
+                toolchain={toolchain}
+                hardware={hardware}
+                onRefresh={refreshSystemAndData}
+                onReconnect={handleReconnect}
+              />
+            )}
+
+            {activeNav === "settings" && (
+              <SettingsView onNotify={notify} />
+            )}
+          </Suspense>
+        </main>
+      </div>
+
+      <StatusBar
+        daemonInfo={daemonInfo}
+        daemonError={daemonError}
+        hardware={hardware}
+        jobs={jobs}
+        nodeMetrics={nodeMetrics}
+        warningCount={warningCount}
+        errorCount={errorCount}
+        onReconnect={() => void handleReconnect()}
+        onOpenQueue={() => setActiveNav("queue")}
+      />
+
+      {toasts.length > 0 && (
+        <div className="toast-stack">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast-item ${t.kind}`}>
+              <span>{t.text}</span>
+              <button
+                className="btn btn-sm btn-icon"
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <ContextMenu state={contextMenu} onClose={closeContextMenu} />
+    </div>
+  );
+};

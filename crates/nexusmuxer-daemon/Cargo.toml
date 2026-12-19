@@ -1,0 +1,20 @@
+[package]
+name = "nexusmuxer-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+nexusmuxer-adapters.workspace = true
+nexusmuxer-core.workspace = true
+nexusmuxer-protocol.workspace = true
+nexusmuxer-win32.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

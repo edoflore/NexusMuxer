@@ -1,0 +1,37 @@
+[workspace]
+
+[package]
+name = "nexusmuxer-gui"
+version = "1.0.0"
+description = "NexusMuxer Desktop GUI"
+authors = ["Edoardo Flore"]
+edition = "2021"
+
+[lib]
+name = "nexusmuxer_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+nexusmuxer-protocol = { path = "../../crates/nexusmuxer-protocol", default-features = false }
+nexusmuxer-win32 = { path = "../../crates/nexusmuxer-win32" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process"] }
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+opt-level = "z"
+panic = "abort"

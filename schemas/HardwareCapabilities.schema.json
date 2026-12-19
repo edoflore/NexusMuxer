@@ -1,0 +1,172 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HardwareCapabilities",
+  "description": "Hardware capabilities detected on the system (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA).",
+  "type": "object",
+  "required": [
+    "cuda_available",
+    "ffmpeg_cuda_hwaccel",
+    "gpus",
+    "nvdec_available",
+    "nvenc_available",
+    "nvencc_available",
+    "recommended_max_gpu_jobs",
+    "warnings"
+  ],
+  "properties": {
+    "amd_driver_version": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "amf_available": {
+      "default": false,
+      "type": "boolean"
+    },
+    "cuda_available": {
+      "type": "boolean"
+    },
+    "driver_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ffmpeg_amf_hwaccel": {
+      "default": false,
+      "type": "boolean"
+    },
+    "ffmpeg_cuda_hwaccel": {
+      "type": "boolean"
+    },
+    "ffmpeg_d3d11va_hwaccel": {
+      "default": false,
+      "type": "boolean"
+    },
+    "ffmpeg_qsv_hwaccel": {
+      "default": false,
+      "type": "boolean"
+    },
+    "gpus": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/GpuDeviceInfo"
+      }
+    },
+    "intel_driver_version": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nvdec_available": {
+      "type": "boolean"
+    },
+    "nvenc_available": {
+      "type": "boolean"
+    },
+    "nvencc_available": {
+      "type": "boolean"
+    },
+    "qsv_available": {
+      "default": false,
+      "type": "boolean"
+    },
+    "qsvencc_available": {
+      "default": false,
+      "type": "boolean"
+    },
+    "recommended_max_gpu_jobs": {
+      "description": "Recommended number of concurrent GPU jobs to avoid hardware encoder session / VRAM limits.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "vceencc_available": {
+      "default": false,
+      "type": "boolean"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "GpuDeviceInfo": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "name",
+        "supports_av1",
+        "supports_dynamic_hdr_encode",
+        "supports_h264",
+        "supports_hevc",
+        "supports_hevc_10bit"
+      ],
+      "properties": {
+        "device_id": {
+          "description": "Vendor-native `-d` device index (0-based for NVIDIA & AMD, 1-based for Intel QSVEncC).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "driver_version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "supports_av1": {
+          "type": "boolean"
+        },
+        "supports_dynamic_hdr_encode": {
+          "description": "True when the native encoder (NVEncC / QSVEncC / VCEEncC) can inject/preserve Dolby Vision RPU and HDR10+ metadata during GPU encoding.",
+          "type": "boolean"
+        },
+        "supports_h264": {
+          "type": "boolean"
+        },
+        "supports_hevc": {
+          "type": "boolean"
+        },
+        "supports_hevc_10bit": {
+          "type": "boolean"
+        },
+        "vendor": {
+          "default": "nvidia",
+          "allOf": [
+            {
+              "$ref": "#/definitions/GpuVendor"
+            }
+          ]
+        },
+        "vram_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GpuVendor": {
+      "description": "GPU hardware vendor supported for accelerated encoding and decoding.",
+      "type": "string",
+      "enum": [
+        "nvidia",
+        "intel",
+        "amd"
+      ]
+    }
+  }
+}

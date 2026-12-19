@@ -1,0 +1,388 @@
+use crate::hardware::CropBox;
+use crate::media::{ContainerFormat, Rational};
+#[cfg(feature = "schema")]
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Declarative specification sent by the GUI (or CLI) to the engine to plan
+/// and execute a muxing, demuxing, or track-processing job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct JobSpec {
+    pub job_id: String,
+    /// One or more source files: containers (.mkv, .mp4, .ts) and/or standalone components
+    /// (.hevc, .ac3, .eac3, .wav, .srt, .sup, RPU.bin, hdr10plus.json, chapters.xml).
+    pub inputs: Vec<PathBuf>,
+    pub output: JobOutputMode,
+    /// Optional scratch directory (uses the default from settings if None).
+    pub scratch_dir: Option<PathBuf>,
+    pub track_ops: Vec<TrackOperation>,
+    pub cleanup_policy: CleanupPolicy,
+    /// If true, runs an automatic MediaInfo verification on the final output file (Mux mode).
+    pub verify_output: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum JobOutputMode {
+    /// Packaging into a final container (.mkv, .mp4, .ts, .m2ts, .webm, .mov).
+    Mux {
+        output_path: PathBuf,
+        target_container: ContainerFormat,
+        title: Option<String>,
+        keep_chapters: bool,
+        keep_attachments: bool,
+        /// Optional index into `inputs` for an external chapters file (.xml / .txt).
+        external_chapters_input: Option<usize>,
+    },
+    /// Blu-ray structure export (BDMV folder or .iso image via tsMuxeR).
+    Bluray {
+        output_path: PathBuf,
+        as_iso: bool,
+    },
+    /// Pure Demux mode: extracts the selected individual components into a folder
+    /// (.hevc/.h264, raw or converted audio tracks, subtitles, chapters, RPU, HDR10+).
+    Demux {
+        output_dir: PathBuf,
+        /// Optional filename prefix for extracted files (defaults to the first input's stem if None).
+        filename_prefix: Option<String>,
+        extract_chapters: bool,
+        extract_attachments: bool,
+        /// Extracts Dolby Vision RPU (.bin) if present in the video stream.
+        extract_rpu: bool,
+        /// Extracts HDR10+ dynamic metadata (.json) if present in the video stream.
+        extract_hdr10_plus: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TrackOperation {
+    pub source_input_index: usize,
+    pub source_track_index: u32,
+    pub action: TrackAction,
+    pub override_language: Option<String>,
+    pub override_title: Option<String>,
+    pub set_default: Option<bool>,
+    pub set_forced: Option<bool>,
+    pub delay_ms_override: Option<i64>,
+    /// Primarily useful when muxing raw video bitstreams (.hevc/.h264) without timestamps.
+    pub frame_rate_override: Option<Rational>,
+    /// Custom filename for this individual track in Demux mode.
+    pub demux_filename_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TrackAction {
+    /// In Mux: bit-exact copy. In Demux: extracts the original elementary stream to disk.
+    Copy,
+    /// Excludes the track from the output.
+    Drop,
+    /// Dolby Vision / HDR10+ metadata processing without video re-encoding.
+    ProcessHdr(HdrProcessingOp),
+    /// Hardware-accelerated video transcoding on NVIDIA, Intel Arc/QuickSync, or AMD GPU.
+    TranscodeVideo(VideoTranscodeSpec),
+    /// Selective audio conversion (works in both Mux and audio-only Demux modes).
+    TranscodeAudio(AudioTranscodeSpec),
+    /// Lossless-to-lossy core extraction (e.g. AC3 from TrueHD or DTS core from DTS-HD).
+    ExtractAudioCore,
+    /// OCR conversion of graphical subtitles (PGS/VobSub) to text (SRT/ASS) via SubtitleEdit.
+    OcrSubtitle(SubtitleOcrSpec),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum HdrProcessingOp {
+    /// Converts Dolby Vision Profile 7 (MEL/FEL) -> Profile 8.1 while preserving the Base Layer.
+    ConvertDv7To81 {
+        crop_rpu: bool,
+        /// If Some, manually sets L5 borders; if None with `crop_rpu: true`, uses NVDEC auto-crop.
+        explicit_crop: Option<CropBox>,
+    },
+    /// Completely strips EL + RPU leaving pure HDR10 (DDVT Remover equivalent).
+    StripDolbyVisionToHdr10,
+    /// Strips HDR10+ dynamic metadata.
+    StripHdr10Plus,
+    /// Converts HDR10+ into Dolby Vision Profile 8.1 RPU and injects it.
+    ConvertHdr10PlusToDv81,
+    /// Injects an external RPU.bin file (listed in `JobSpec.inputs`) into the HEVC bitstream.
+    InjectRpu {
+        rpu_input_index: usize,
+        crop_rpu: bool,
+        explicit_crop: Option<CropBox>,
+    },
+    /// Injects an external HDR10+ JSON file (listed in `JobSpec.inputs`) into the HEVC bitstream.
+    InjectHdr10Plus {
+        json_input_index: usize,
+    },
+    /// Extracts only the RPU (.bin) file from the video stream.
+    ExtractRpuOnly {
+        convert_to_81: bool,
+        crop_rpu: bool,
+    },
+    /// Demuxes separate Dolby Vision layers (BL.hevc + EL.hevc / RPU.bin).
+    DemuxDvLayers {
+        include_el: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct VideoTranscodeSpec {
+    pub backend: VideoEncoderBackend,
+    pub codec: TargetVideoCodec,
+    /// GPU device index (vendor-native: 0-based for NVIDIA/AMD, 1-based for Intel QSVEncC; None = auto/default).
+    pub gpu_device_id: Option<u32>,
+    /// Constant quality (QVBR/ICQ/CQP, e.g. 18..24) or target bitrate in kbps.
+    pub rate_control: VideoRateControl,
+    /// Encoder quality preset (e.g. "P6" for NVENC, "higher" for QSVEncC, "slow" for VCEEncC).
+    pub preset: Option<String>,
+    /// 10-bit is recommended for HDR/DV and efficient compression.
+    pub bit_depth: u8,
+    pub hdr_mode: VideoHdrEncodeMode,
+    pub crop: VideoCropMode,
+    /// Optional GPU scaling (width, height), e.g. 1920x1080.
+    pub resize: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEncoderBackend {
+    /// Preferred for NVIDIA: uses NVEncC64 with native DV RPU + HDR10+ + CUDA filter support.
+    NvEncC,
+    /// NVIDIA alternative via FFmpeg (`-hwaccel cuda` + `hevc_nvenc`/`av1_nvenc`/`h264_nvenc`).
+    FfmpegNvenc,
+    /// Preferred for Intel Arc / QuickSync: uses QSVEncC64 with native DV RPU + HDR10+ support.
+    QsvEncC,
+    /// Intel alternative via FFmpeg (`hevc_qsv`/`av1_qsv`/`h264_qsv`).
+    FfmpegQsv,
+    /// Preferred for AMD Radeon / VCN: uses VCEEncC64 with native DV RPU + HDR10+ support.
+    VceEncC,
+    /// AMD alternative via FFmpeg (`hevc_amf`/`av1_amf`/`h264_amf`).
+    FfmpegAmf,
+}
+
+impl VideoEncoderBackend {
+    pub fn vendor(self) -> crate::hardware::GpuVendor {
+        match self {
+            VideoEncoderBackend::NvEncC | VideoEncoderBackend::FfmpegNvenc => {
+                crate::hardware::GpuVendor::Nvidia
+            }
+            VideoEncoderBackend::QsvEncC | VideoEncoderBackend::FfmpegQsv => {
+                crate::hardware::GpuVendor::Intel
+            }
+            VideoEncoderBackend::VceEncC | VideoEncoderBackend::FfmpegAmf => {
+                crate::hardware::GpuVendor::Amd
+            }
+        }
+    }
+
+    pub fn supports_dynamic_hdr(self) -> bool {
+        matches!(
+            self,
+            VideoEncoderBackend::NvEncC
+                | VideoEncoderBackend::QsvEncC
+                | VideoEncoderBackend::VceEncC
+        )
+    }
+
+    pub fn default_preset(self) -> &'static str {
+        match self {
+            VideoEncoderBackend::NvEncC => "P6",
+            VideoEncoderBackend::FfmpegNvenc => "p6",
+            VideoEncoderBackend::QsvEncC => "higher",
+            VideoEncoderBackend::FfmpegQsv => "slow",
+            VideoEncoderBackend::VceEncC => "slow",
+            VideoEncoderBackend::FfmpegAmf => "quality",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TargetVideoCodec {
+    Hevc,
+    Av1,
+    H264,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VideoRateControl {
+    /// Constant quality (e.g. QVBR/CQ 18–22).
+    ConstantQuality { value: f32 },
+    /// Target average bitrate in kbps (e.g. 18000 for 18 Mbps).
+    AverageBitrate { kbps: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VideoHdrEncodeMode {
+    /// Preserves Dolby Vision (Profile 8.1) and/or HDR10+ via NVEncC / QSVEncC / VCEEncC.
+    PreserveDynamicHdr,
+    /// Keeps static HDR10 only (strips DV/HDR10+).
+    Hdr10Only,
+    /// Standard SDR stream.
+    Sdr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum VideoCropMode {
+    None,
+    /// Automatically detects black bars via hardware decoding (CUDA/D3D11VA/QSV) before encoding.
+    AutoHw,
+    /// Legacy alias kept for backward compatibility (automatically detects black bars via GPU hwaccel).
+    AutoCuda,
+    Manual(CropBox),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct AudioTranscodeSpec {
+    pub target_codec: TargetAudioCodec,
+    pub bitrate_kbps: Option<u32>,
+    pub channels: Option<u8>,
+    pub sample_rate_hz: Option<u32>,
+    /// High-precision speed/FPS conversion via FFmpeg (`libsoxr` / `rubberband`, e.g. 25 fps PAL <-> 23.976 fps Film).
+    #[serde(default)]
+    pub speed_conversion: Option<AudioSpeedConversion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct AudioSpeedConversion {
+    pub mode: SpeedConversionPreset,
+    /// If true, preserves original pitch using the FFmpeg `rubberband` filter;
+    /// if false, uses `asetrate` + `aresample=resampler=soxr`.
+    pub preserve_pitch: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "preset", rename_all = "snake_case")]
+pub enum SpeedConversionPreset {
+    /// 25.000 fps (PAL/DVD/TV) -> 23.976 fps (UHD Blu-ray).
+    Pal25ToFilm23976,
+    /// 23.976 fps -> 25.000 fps.
+    Film23976ToPal25,
+    /// 25.000 fps -> 24.000 fps.
+    Pal25ToFilm24,
+    /// 24.000 fps -> 23.976 fps.
+    Film24ToFilm23976,
+    /// Custom speed factor (e.g. 0.95904).
+    CustomFactor { factor: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TargetAudioCodec {
+    Eac3,
+    Ac3,
+    Aac,
+    Flac,
+    Alac,
+    PcmS24le,
+    PcmS16le,
+    WavS24le,
+    WavS16le,
+    Opus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SubtitleOcrSpec {
+    pub target_format: TargetSubtitleFormat,
+    /// Language code for OCR / spell checking (e.g. "eng", "ita").
+    pub language: Option<String>,
+    pub fix_common_errors: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSubtitleFormat {
+    Srt,
+    Ass,
+    WebVtt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupPolicy {
+    DeleteOnSuccessKeepOnError,
+    KeepAllIntermediates,
+    AlwaysDelete,
+}
+
+/// Pre-flight validation result before executing the DAG.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ValidationReport {
+    pub is_valid: bool,
+    pub estimated_peak_scratch_bytes: u64,
+    pub estimated_output_bytes: u64,
+    pub issues: Vec<ValidationIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub code: String,
+    pub message: String,
+    pub suggested_fix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// Resource class used by a DAG node (enables dedicated GPU vs CPU/I/O semaphores).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NodeResource {
+    #[default]
+    CpuIo,
+    Gpu,
+}
+
+/// Execution plan (DAG) exposed to the GUI, including in dry-run mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DagPlan {
+    pub job_id: String,
+    pub scratch_workspace: PathBuf,
+    pub nodes: Vec<DagNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DagNode {
+    pub id: String,
+    pub label: String,
+    pub tool: String,
+    #[serde(default)]
+    pub resource: NodeResource,
+    pub depends_on: Vec<String>,
+    pub command_preview: Vec<String>,
+    pub expected_outputs: Vec<PathBuf>,
+}

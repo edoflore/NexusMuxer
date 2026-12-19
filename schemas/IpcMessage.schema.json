@@ -1,0 +1,3550 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "IpcMessage",
+  "description": "NDJSON message emitted by the daemon to the GUI: either a response to a request or an asynchronous progress/log event.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "result"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "response"
+          ]
+        },
+        "result": {
+          "$ref": "#/definitions/IpcResult"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "code",
+        "id",
+        "kind",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "details": {
+          "default": null
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "error"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "kind"
+      ],
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/JobEvent"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "event"
+          ]
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "AudioSpeedConversion": {
+      "type": "object",
+      "required": [
+        "mode",
+        "preserve_pitch"
+      ],
+      "properties": {
+        "mode": {
+          "$ref": "#/definitions/SpeedConversionPreset"
+        },
+        "preserve_pitch": {
+          "description": "If true, preserves original pitch using the FFmpeg `rubberband` filter; if false, uses `asetrate` + `aresample=resampler=soxr`.",
+          "type": "boolean"
+        }
+      }
+    },
+    "AutoCropResult": {
+      "description": "Result of automatic black-bar detection (via GPU hwaccel or CPU fallback).",
+      "type": "object",
+      "required": [
+        "active_height",
+        "active_width",
+        "crop",
+        "samples_analyzed",
+        "source_height",
+        "source_width",
+        "used_cuda",
+        "warnings"
+      ],
+      "properties": {
+        "active_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "active_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "crop": {
+          "$ref": "#/definitions/CropBox"
+        },
+        "hwaccel_used": {
+          "description": "Hardware acceleration method actually used (e.g. \"cuda\", \"d3d11va\", \"qsv\"), or None for CPU.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "samples_analyzed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "source_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "source_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "used_cuda": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "BatchFileEntry": {
+      "type": "object",
+      "required": [
+        "file_size_bytes",
+        "input_path",
+        "relative_path",
+        "suggested_output_path"
+      ],
+      "properties": {
+        "file_size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "input_path": {
+          "type": "string"
+        },
+        "relative_path": {
+          "type": "string"
+        },
+        "suggested_output_path": {
+          "type": "string"
+        }
+      }
+    },
+    "BatchScanResult": {
+      "description": "Result of scanning a folder in batch mode before queueing jobs.",
+      "type": "object",
+      "required": [
+        "input_dir",
+        "items",
+        "output_dir",
+        "preset_id",
+        "recursive",
+        "total_size_bytes"
+      ],
+      "properties": {
+        "input_dir": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BatchFileEntry"
+          }
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "preset_id": {
+          "type": "string"
+        },
+        "recursive": {
+          "type": "boolean"
+        },
+        "total_size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "BatchSkippedFile": {
+      "type": "object",
+      "required": [
+        "input_path",
+        "reason"
+      ],
+      "properties": {
+        "input_path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "BatchSubmitResult": {
+      "description": "Result of submitting a folder batch to the JobManager.",
+      "type": "object",
+      "required": [
+        "preset_id",
+        "skipped_files",
+        "submitted_jobs"
+      ],
+      "properties": {
+        "preset_id": {
+          "type": "string"
+        },
+        "skipped_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BatchSkippedFile"
+          }
+        },
+        "submitted_jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/JobSummary"
+          }
+        }
+      }
+    },
+    "Chapter": {
+      "type": "object",
+      "required": [
+        "start_ms",
+        "title"
+      ],
+      "properties": {
+        "end_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "CleanupPolicy": {
+      "type": "string",
+      "enum": [
+        "delete_on_success_keep_on_error",
+        "keep_all_intermediates",
+        "always_delete"
+      ]
+    },
+    "ContainerFormat": {
+      "type": "string",
+      "enum": [
+        "matroska",
+        "web_m",
+        "mp4",
+        "mov",
+        "mpeg_ts",
+        "m2ts",
+        "avi",
+        "mpeg_ps",
+        "bluray_playlist",
+        "raw_hevc",
+        "raw_avc",
+        "raw_av1",
+        "raw_audio",
+        "subtitle_file",
+        "dolby_vision_rpu",
+        "hdr10_plus_json",
+        "chapters_file",
+        "unknown"
+      ]
+    },
+    "CropBox": {
+      "description": "Crop box in pixels from the 4 edges (compatible with Dolby Vision RPU L5 and NVEncC / QSVEncC / VCEEncC hardware crop filters).",
+      "type": "object",
+      "required": [
+        "bottom",
+        "left",
+        "right",
+        "top"
+      ],
+      "properties": {
+        "bottom": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "left": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "right": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "top": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "CustomAudioRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_copy_only"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_codec"
+          ],
+          "properties": {
+            "bitrate_kbps": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_convert_dts"
+              ]
+            },
+            "target_codec": {
+              "$ref": "#/definitions/TargetAudioCodec"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_codec"
+          ],
+          "properties": {
+            "bitrate_kbps": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_convert_all"
+              ]
+            },
+            "target_codec": {
+              "$ref": "#/definitions/TargetAudioCodec"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop_all"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CustomPresetSpec": {
+      "description": "Declarative definition of a custom Smart Preset saved by the user in `%AppData%\\NexusMuxer\\presets\\<id>.json`.",
+      "type": "object",
+      "required": [
+        "audio_rule",
+        "description",
+        "id",
+        "name",
+        "subtitle_rule",
+        "video_rule"
+      ],
+      "properties": {
+        "audio_rule": {
+          "$ref": "#/definitions/CustomAudioRule"
+        },
+        "description": {
+          "type": "string"
+        },
+        "drop_commentary": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Unique lowercase identifier (allowed characters: `a-z`, `0-9`, `_`, `-`).",
+          "type": "string"
+        },
+        "is_demux": {
+          "description": "If true, generates a `JobOutputMode::Demux` targeting the output directory.",
+          "default": false,
+          "type": "boolean"
+        },
+        "keep_attachments": {
+          "default": false,
+          "type": "boolean"
+        },
+        "keep_chapters": {
+          "default": true,
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "preferred_languages": {
+          "description": "Default languages for this preset (used when the request does not specify others).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subtitle_rule": {
+          "$ref": "#/definitions/CustomSubtitleRule"
+        },
+        "target_container": {
+          "description": "Final container in Mux mode (e.g. `matroska`, `mp4`, `mpeg_ts`); ignored if `is_demux: true`.",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContainerFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_hint": {
+          "default": "",
+          "type": "string"
+        },
+        "verify_output": {
+          "default": true,
+          "type": "boolean"
+        },
+        "video_rule": {
+          "$ref": "#/definitions/CustomVideoRule"
+        }
+      }
+    },
+    "CustomSubtitleRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_text_only"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_format"
+          ],
+          "properties": {
+            "fix_common_errors": {
+              "default": true,
+              "type": "boolean"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_ocr_graphical"
+              ]
+            },
+            "target_format": {
+              "$ref": "#/definitions/TargetSubtitleFormat"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop_all"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CustomVideoRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "convert_dv7_to81"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "strip_dv_to_hdr10"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "strip_hdr10_plus"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "convert_hdr10_plus_to_dv81"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "codec",
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "bit_depth": {
+              "default": 10,
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "codec": {
+              "$ref": "#/definitions/TargetVideoCodec"
+            },
+            "preserve_dynamic_hdr": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "qvbr": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "transcode_nv_enc_c"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Vendor-agnostic GPU transcode rule (supports NVIDIA NVEncC, Intel QSVEncC, AMD VCEEncC, and FFmpeg).",
+          "type": "object",
+          "required": [
+            "codec",
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "description": "None = auto-select best detected GPU encoder (NVEncC / QSVEncC / VCEEncC).",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/VideoEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bit_depth": {
+              "default": 10,
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "codec": {
+              "$ref": "#/definitions/TargetVideoCodec"
+            },
+            "preserve_dynamic_hdr": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "transcode_gpu"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DagNode": {
+      "type": "object",
+      "required": [
+        "command_preview",
+        "depends_on",
+        "expected_outputs",
+        "id",
+        "label",
+        "tool"
+      ],
+      "properties": {
+        "command_preview": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expected_outputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "resource": {
+          "default": "cpu_io",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NodeResource"
+            }
+          ]
+        },
+        "tool": {
+          "type": "string"
+        }
+      }
+    },
+    "DagPlan": {
+      "description": "Execution plan (DAG) exposed to the GUI, including in dry-run mode.",
+      "type": "object",
+      "required": [
+        "job_id",
+        "nodes",
+        "scratch_workspace"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DagNode"
+          }
+        },
+        "scratch_workspace": {
+          "type": "string"
+        }
+      }
+    },
+    "DolbyVisionInfo": {
+      "type": "object",
+      "required": [
+        "has_rpu",
+        "profile"
+      ],
+      "properties": {
+        "bl_signal_compatibility_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "codec_string": {
+          "description": "E.g. \"dvhe.07.06\", \"dvhe.08.06\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enhancement_layer": {
+          "description": "Distinguishes MEL vs FEL for UHD Blu-ray Profile 7.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnhancementLayerType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_rpu": {
+          "type": "boolean"
+        },
+        "profile": {
+          "$ref": "#/definitions/DolbyVisionProfile"
+        }
+      }
+    },
+    "DolbyVisionProfile": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "profile4",
+            "profile5",
+            "profile7",
+            "profile8_1",
+            "profile8_2",
+            "profile8_4"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "other"
+          ],
+          "properties": {
+            "other": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EnhancementLayerType": {
+      "type": "string",
+      "enum": [
+        "mel",
+        "fel",
+        "unknown"
+      ]
+    },
+    "GpuDeviceInfo": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "name",
+        "supports_av1",
+        "supports_dynamic_hdr_encode",
+        "supports_h264",
+        "supports_hevc",
+        "supports_hevc_10bit"
+      ],
+      "properties": {
+        "device_id": {
+          "description": "Vendor-native `-d` device index (0-based for NVIDIA & AMD, 1-based for Intel QSVEncC).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "driver_version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "supports_av1": {
+          "type": "boolean"
+        },
+        "supports_dynamic_hdr_encode": {
+          "description": "True when the native encoder (NVEncC / QSVEncC / VCEEncC) can inject/preserve Dolby Vision RPU and HDR10+ metadata during GPU encoding.",
+          "type": "boolean"
+        },
+        "supports_h264": {
+          "type": "boolean"
+        },
+        "supports_hevc": {
+          "type": "boolean"
+        },
+        "supports_hevc_10bit": {
+          "type": "boolean"
+        },
+        "vendor": {
+          "default": "nvidia",
+          "allOf": [
+            {
+              "$ref": "#/definitions/GpuVendor"
+            }
+          ]
+        },
+        "vram_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GpuVendor": {
+      "description": "GPU hardware vendor supported for accelerated encoding and decoding.",
+      "type": "string",
+      "enum": [
+        "nvidia",
+        "intel",
+        "amd"
+      ]
+    },
+    "HardwareCapabilities": {
+      "description": "Hardware capabilities detected on the system (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA).",
+      "type": "object",
+      "required": [
+        "cuda_available",
+        "ffmpeg_cuda_hwaccel",
+        "gpus",
+        "nvdec_available",
+        "nvenc_available",
+        "nvencc_available",
+        "recommended_max_gpu_jobs",
+        "warnings"
+      ],
+      "properties": {
+        "amd_driver_version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "amf_available": {
+          "default": false,
+          "type": "boolean"
+        },
+        "cuda_available": {
+          "type": "boolean"
+        },
+        "driver_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ffmpeg_amf_hwaccel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ffmpeg_cuda_hwaccel": {
+          "type": "boolean"
+        },
+        "ffmpeg_d3d11va_hwaccel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ffmpeg_qsv_hwaccel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "gpus": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GpuDeviceInfo"
+          }
+        },
+        "intel_driver_version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nvdec_available": {
+          "type": "boolean"
+        },
+        "nvenc_available": {
+          "type": "boolean"
+        },
+        "nvencc_available": {
+          "type": "boolean"
+        },
+        "qsv_available": {
+          "default": false,
+          "type": "boolean"
+        },
+        "qsvencc_available": {
+          "default": false,
+          "type": "boolean"
+        },
+        "recommended_max_gpu_jobs": {
+          "description": "Recommended number of concurrent GPU jobs to avoid hardware encoder session / VRAM limits.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "vceencc_available": {
+          "default": false,
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "HdrInfo": {
+      "type": "object",
+      "required": [
+        "has_hdr10_plus",
+        "is_hdr10",
+        "is_hlg"
+      ],
+      "properties": {
+        "dolby_vision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DolbyVisionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_hdr10_plus": {
+          "type": "boolean"
+        },
+        "is_hdr10": {
+          "type": "boolean"
+        },
+        "is_hlg": {
+          "type": "boolean"
+        },
+        "mastering_display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_cll": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_fall": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "IpcResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "daemon_version",
+                "pipe_name",
+                "protocol_version"
+              ],
+              "properties": {
+                "daemon_version": {
+                  "type": "string"
+                },
+                "pipe_name": {
+                  "type": "string"
+                },
+                "protocol_version": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "pong"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/ToolchainStatus"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "toolchain"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/HardwareCapabilities"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hardware"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/MediaGraph"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "media_graph"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/AutoCropResult"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "auto_crop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PresetInfo"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "presets"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CustomPresetSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "custom_preset"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/PresetInfo"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "custom_preset_saved"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "deleted",
+                "preset_id"
+              ],
+              "properties": {
+                "deleted": {
+                  "type": "boolean"
+                },
+                "preset_id": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "custom_preset_deleted"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/PresetApplyResult"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "preset_applied"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BatchScanResult"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "batch_scanned"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BatchSubmitResult"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "batch_submitted"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/ValidationReport"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "validation"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/DagPlan"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "plan"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/JobSummary"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "job_submitted"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "job_id",
+                "started"
+              ],
+              "properties": {
+                "job_id": {
+                  "type": "string"
+                },
+                "started": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "job_force_started"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "cancelled",
+                "job_id"
+              ],
+              "properties": {
+                "cancelled": {
+                  "type": "boolean"
+                },
+                "job_id": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "job_cancelled"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/JobSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "job_status"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/JobSummary"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "jobs_list"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "removed_count"
+              ],
+              "properties": {
+                "removed_count": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0.0
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "jobs_cleared"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "IssueSeverity": {
+      "type": "string",
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ]
+    },
+    "JobEvent": {
+      "description": "Real-time events emitted by the back-end to the GUI during a job.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "job_id",
+            "total_nodes"
+          ],
+          "properties": {
+            "event": {
+              "type": "string",
+              "enum": [
+                "job_started"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "total_nodes": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "job_id",
+            "label",
+            "node_id",
+            "reused_from_cache"
+          ],
+          "properties": {
+            "event": {
+              "type": "string",
+              "enum": [
+                "node_started"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "reused_from_cache": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "job_id",
+            "node_id",
+            "percent"
+          ],
+          "properties": {
+            "eta_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "event": {
+              "type": "string",
+              "enum": [
+                "node_progress"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "percent": {
+              "type": "number",
+              "format": "float"
+            },
+            "throughput_mb_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "elapsed_ms",
+            "event",
+            "job_id",
+            "node_id"
+          ],
+          "properties": {
+            "elapsed_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "event": {
+              "type": "string",
+              "enum": [
+                "node_completed"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "job_id",
+            "level",
+            "message"
+          ],
+          "properties": {
+            "event": {
+              "type": "string",
+              "enum": [
+                "log_line"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/definitions/LogLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "elapsed_ms",
+            "event",
+            "job_id",
+            "status"
+          ],
+          "properties": {
+            "elapsed_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "enum": [
+                "job_finished"
+              ]
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "output_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/definitions/JobTerminalStatus"
+            }
+          }
+        }
+      ]
+    },
+    "JobOutputMode": {
+      "oneOf": [
+        {
+          "description": "Packaging into a final container (.mkv, .mp4, .ts, .m2ts, .webm, .mov).",
+          "type": "object",
+          "required": [
+            "keep_attachments",
+            "keep_chapters",
+            "mode",
+            "output_path",
+            "target_container"
+          ],
+          "properties": {
+            "external_chapters_input": {
+              "description": "Optional index into `inputs` for an external chapters file (.xml / .txt).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "keep_attachments": {
+              "type": "boolean"
+            },
+            "keep_chapters": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "mux"
+              ]
+            },
+            "output_path": {
+              "type": "string"
+            },
+            "target_container": {
+              "$ref": "#/definitions/ContainerFormat"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Blu-ray structure export (BDMV folder or .iso image via tsMuxeR).",
+          "type": "object",
+          "required": [
+            "as_iso",
+            "mode",
+            "output_path"
+          ],
+          "properties": {
+            "as_iso": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "bluray"
+              ]
+            },
+            "output_path": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "Pure Demux mode: extracts the selected individual components into a folder (.hevc/.h264, raw or converted audio tracks, subtitles, chapters, RPU, HDR10+).",
+          "type": "object",
+          "required": [
+            "extract_attachments",
+            "extract_chapters",
+            "extract_hdr10_plus",
+            "extract_rpu",
+            "mode",
+            "output_dir"
+          ],
+          "properties": {
+            "extract_attachments": {
+              "type": "boolean"
+            },
+            "extract_chapters": {
+              "type": "boolean"
+            },
+            "extract_hdr10_plus": {
+              "description": "Extracts HDR10+ dynamic metadata (.json) if present in the video stream.",
+              "type": "boolean"
+            },
+            "extract_rpu": {
+              "description": "Extracts Dolby Vision RPU (.bin) if present in the video stream.",
+              "type": "boolean"
+            },
+            "filename_prefix": {
+              "description": "Optional filename prefix for extracted files (defaults to the first input's stem if None).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "demux"
+              ]
+            },
+            "output_dir": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "JobQueueStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "JobSpec": {
+      "description": "Declarative specification sent by the GUI (or CLI) to the engine to plan and execute a muxing, demuxing, or track-processing job.",
+      "type": "object",
+      "required": [
+        "cleanup_policy",
+        "inputs",
+        "job_id",
+        "output",
+        "track_ops",
+        "verify_output"
+      ],
+      "properties": {
+        "cleanup_policy": {
+          "$ref": "#/definitions/CleanupPolicy"
+        },
+        "inputs": {
+          "description": "One or more source files: containers (.mkv, .mp4, .ts) and/or standalone components (.hevc, .ac3, .eac3, .wav, .srt, .sup, RPU.bin, hdr10plus.json, chapters.xml).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/definitions/JobOutputMode"
+        },
+        "scratch_dir": {
+          "description": "Optional scratch directory (uses the default from settings if None).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "track_ops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TrackOperation"
+          }
+        },
+        "verify_output": {
+          "description": "If true, runs an automatic MediaInfo verification on the final output file (Mux mode).",
+          "type": "boolean"
+        }
+      }
+    },
+    "JobSummary": {
+      "description": "Summary state of a job in the daemon-managed queue.",
+      "type": "object",
+      "required": [
+        "completed_nodes",
+        "created_at_unix_ms",
+        "job_id",
+        "progress_percent",
+        "status",
+        "total_nodes"
+      ],
+      "properties": {
+        "completed_nodes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "created_at_unix_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "current_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "eta_seconds": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "finished_at_unix_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "output_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "progress_percent": {
+          "type": "number",
+          "format": "float"
+        },
+        "started_at_unix_ms": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status": {
+          "$ref": "#/definitions/JobQueueStatus"
+        },
+        "throughput_mb_s": {
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "total_nodes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "JobTerminalStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "LogLevel": {
+      "type": "string",
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error"
+      ]
+    },
+    "MediaGraph": {
+      "description": "Unified representation of a media file (container or standalone component) built by combining MediaInfo, ffprobe, and mkvmerge -J.",
+      "type": "object",
+      "required": [
+        "attachments_count",
+        "chapters",
+        "container",
+        "file_size_bytes",
+        "path",
+        "probe_warnings",
+        "tracks"
+      ],
+      "properties": {
+        "attachments_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "chapters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Chapter"
+          }
+        },
+        "container": {
+          "$ref": "#/definitions/ContainerFormat"
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "file_size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "mediainfo_general_text": {
+          "description": "\"General\" text section produced by MediaInfo (standard text format).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overall_bitrate_bps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "probe_warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tracks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Track"
+          }
+        }
+      }
+    },
+    "NodeResource": {
+      "description": "Resource class used by a DAG node (enables dedicated GPU vs CPU/I/O semaphores).",
+      "type": "string",
+      "enum": [
+        "cpu_io",
+        "gpu"
+      ]
+    },
+    "PresetApplyResult": {
+      "description": "Result of applying a Smart Preset to actual media files.",
+      "type": "object",
+      "required": [
+        "decisions",
+        "job_spec",
+        "preset_id",
+        "warnings"
+      ],
+      "properties": {
+        "decisions": {
+          "description": "Human-readable explanation of per-track decisions (useful in the GUI).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "job_spec": {
+          "$ref": "#/definitions/JobSpec"
+        },
+        "preset_id": {
+          "type": "string"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PresetCategory": {
+      "type": "string",
+      "enum": [
+        "smart_tv",
+        "web_upload",
+        "universal",
+        "gpu_encode",
+        "audio_only",
+        "demux",
+        "custom"
+      ]
+    },
+    "PresetInfo": {
+      "description": "Summary descriptor of a Rule Engine Smart Preset (built-in or custom user preset).",
+      "type": "object",
+      "required": [
+        "category",
+        "description",
+        "id",
+        "is_demux",
+        "name",
+        "requires_gpu",
+        "target_hint"
+      ],
+      "properties": {
+        "category": {
+          "$ref": "#/definitions/PresetCategory"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "is_custom": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_demux": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "requires_gpu": {
+          "type": "boolean"
+        },
+        "target_hint": {
+          "type": "string"
+        }
+      }
+    },
+    "Rational": {
+      "description": "Exact rational fraction to avoid rounding errors (e.g. 24000/1001).",
+      "type": "object",
+      "required": [
+        "den",
+        "num"
+      ],
+      "properties": {
+        "den": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "num": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SpeedConversionPreset": {
+      "oneOf": [
+        {
+          "description": "25.000 fps (PAL/DVD/TV) -> 23.976 fps (UHD Blu-ray).",
+          "type": "object",
+          "required": [
+            "preset"
+          ],
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "pal25_to_film23976"
+              ]
+            }
+          }
+        },
+        {
+          "description": "23.976 fps -> 25.000 fps.",
+          "type": "object",
+          "required": [
+            "preset"
+          ],
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "film23976_to_pal25"
+              ]
+            }
+          }
+        },
+        {
+          "description": "25.000 fps -> 24.000 fps.",
+          "type": "object",
+          "required": [
+            "preset"
+          ],
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "pal25_to_film24"
+              ]
+            }
+          }
+        },
+        {
+          "description": "24.000 fps -> 23.976 fps.",
+          "type": "object",
+          "required": [
+            "preset"
+          ],
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "film24_to_film23976"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Custom speed factor (e.g. 0.95904).",
+          "type": "object",
+          "required": [
+            "factor",
+            "preset"
+          ],
+          "properties": {
+            "factor": {
+              "type": "number",
+              "format": "double"
+            },
+            "preset": {
+              "type": "string",
+              "enum": [
+                "custom_factor"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SubtitleFormat": {
+      "type": "string",
+      "enum": [
+        "srt",
+        "ass",
+        "pgs",
+        "vob_sub",
+        "web_vtt",
+        "ttxt",
+        "unknown"
+      ]
+    },
+    "TargetAudioCodec": {
+      "type": "string",
+      "enum": [
+        "eac3",
+        "ac3",
+        "aac",
+        "flac",
+        "alac",
+        "pcm_s24le",
+        "pcm_s16le",
+        "wav_s24le",
+        "wav_s16le",
+        "opus"
+      ]
+    },
+    "TargetSubtitleFormat": {
+      "type": "string",
+      "enum": [
+        "srt",
+        "ass",
+        "web_vtt"
+      ]
+    },
+    "TargetVideoCodec": {
+      "type": "string",
+      "enum": [
+        "hevc",
+        "av1",
+        "h264"
+      ]
+    },
+    "ToolBinaryInfo": {
+      "type": "object",
+      "required": [
+        "available",
+        "filename",
+        "kind",
+        "required_core",
+        "source"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filename": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ToolKind"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_core": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/ToolSource"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ToolKind": {
+      "type": "string",
+      "enum": [
+        "ffmpeg",
+        "ffprobe",
+        "mkv_merge",
+        "mkv_extract",
+        "mkv_prop_edit",
+        "mp4_box",
+        "ts_muxer",
+        "dovi_tool",
+        "hdr10_plus_tool",
+        "media_info_cli",
+        "media_info_dll",
+        "nv_enc_c",
+        "qsv_enc_c",
+        "vce_enc_c",
+        "subtitle_edit"
+      ]
+    },
+    "ToolSource": {
+      "type": "string",
+      "enum": [
+        "override",
+        "portable_dir",
+        "local_app_data",
+        "system_path",
+        "missing"
+      ]
+    },
+    "ToolchainStatus": {
+      "type": "object",
+      "required": [
+        "core_ready",
+        "search_dirs",
+        "tools"
+      ],
+      "properties": {
+        "core_ready": {
+          "type": "boolean"
+        },
+        "search_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ToolBinaryInfo"
+          }
+        }
+      }
+    },
+    "Track": {
+      "type": "object",
+      "required": [
+        "codec_id",
+        "codec_name",
+        "delay_ms",
+        "details",
+        "index",
+        "is_default",
+        "is_forced",
+        "kind"
+      ],
+      "properties": {
+        "bitrate_bps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "codec_id": {
+          "type": "string"
+        },
+        "codec_name": {
+          "type": "string"
+        },
+        "container_track_id": {
+          "description": "Container-specific track ID (e.g. mkvmerge track ID or TS PID).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "delay_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "details": {
+          "$ref": "#/definitions/TrackDetails"
+        },
+        "ffprobe_stream_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "index": {
+          "description": "Normalized internal NexusMuxer index (0-based).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "is_default": {
+          "type": "boolean"
+        },
+        "is_forced": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/definitions/TrackKind"
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mediainfo_text": {
+          "description": "Expanded technical details for this track in MediaInfo text format.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TrackAction": {
+      "oneOf": [
+        {
+          "description": "In Mux: bit-exact copy. In Demux: extracts the original elementary stream to disk.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "copy"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Excludes the track from the output.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "drop"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Dolby Vision / HDR10+ metadata processing without video re-encoding.",
+          "type": "object",
+          "oneOf": [
+            {
+              "description": "Converts Dolby Vision Profile 7 (MEL/FEL) -> Profile 8.1 while preserving the Base Layer.",
+              "type": "object",
+              "required": [
+                "crop_rpu",
+                "mode"
+              ],
+              "properties": {
+                "crop_rpu": {
+                  "type": "boolean"
+                },
+                "explicit_crop": {
+                  "description": "If Some, manually sets L5 borders; if None with `crop_rpu: true`, uses NVDEC auto-crop.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/CropBox"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "convert_dv7_to81"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Completely strips EL + RPU leaving pure HDR10 (DDVT Remover equivalent).",
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "strip_dolby_vision_to_hdr10"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Strips HDR10+ dynamic metadata.",
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "strip_hdr10_plus"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Converts HDR10+ into Dolby Vision Profile 8.1 RPU and injects it.",
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "convert_hdr10_plus_to_dv81"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Injects an external RPU.bin file (listed in `JobSpec.inputs`) into the HEVC bitstream.",
+              "type": "object",
+              "required": [
+                "crop_rpu",
+                "mode",
+                "rpu_input_index"
+              ],
+              "properties": {
+                "crop_rpu": {
+                  "type": "boolean"
+                },
+                "explicit_crop": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/CropBox"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "inject_rpu"
+                  ]
+                },
+                "rpu_input_index": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0.0
+                }
+              }
+            },
+            {
+              "description": "Injects an external HDR10+ JSON file (listed in `JobSpec.inputs`) into the HEVC bitstream.",
+              "type": "object",
+              "required": [
+                "json_input_index",
+                "mode"
+              ],
+              "properties": {
+                "json_input_index": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0.0
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "inject_hdr10_plus"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Extracts only the RPU (.bin) file from the video stream.",
+              "type": "object",
+              "required": [
+                "convert_to_81",
+                "crop_rpu",
+                "mode"
+              ],
+              "properties": {
+                "convert_to_81": {
+                  "type": "boolean"
+                },
+                "crop_rpu": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "extract_rpu_only"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Demuxes separate Dolby Vision layers (BL.hevc + EL.hevc / RPU.bin).",
+              "type": "object",
+              "required": [
+                "include_el",
+                "mode"
+              ],
+              "properties": {
+                "include_el": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "demux_dv_layers"
+                  ]
+                }
+              }
+            }
+          ],
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "process_hdr"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Hardware-accelerated video transcoding on NVIDIA, Intel Arc/QuickSync, or AMD GPU.",
+          "type": "object",
+          "required": [
+            "backend",
+            "bit_depth",
+            "codec",
+            "crop",
+            "hdr_mode",
+            "op",
+            "rate_control"
+          ],
+          "properties": {
+            "backend": {
+              "$ref": "#/definitions/VideoEncoderBackend"
+            },
+            "bit_depth": {
+              "description": "10-bit is recommended for HDR/DV and efficient compression.",
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "codec": {
+              "$ref": "#/definitions/TargetVideoCodec"
+            },
+            "crop": {
+              "$ref": "#/definitions/VideoCropMode"
+            },
+            "gpu_device_id": {
+              "description": "GPU device index (vendor-native: 0-based for NVIDIA/AMD, 1-based for Intel QSVEncC; None = auto/default).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "hdr_mode": {
+              "$ref": "#/definitions/VideoHdrEncodeMode"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "transcode_video"
+              ]
+            },
+            "preset": {
+              "description": "Encoder quality preset (e.g. \"P6\" for NVENC, \"higher\" for QSVEncC, \"slow\" for VCEEncC).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rate_control": {
+              "description": "Constant quality (QVBR/ICQ/CQP, e.g. 18..24) or target bitrate in kbps.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/VideoRateControl"
+                }
+              ]
+            },
+            "resize": {
+              "description": "Optional GPU scaling (width, height), e.g. 1920x1080.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": [
+                {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0.0
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2
+            }
+          }
+        },
+        {
+          "description": "Selective audio conversion (works in both Mux and audio-only Demux modes).",
+          "type": "object",
+          "required": [
+            "op",
+            "target_codec"
+          ],
+          "properties": {
+            "bitrate_kbps": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "channels": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "transcode_audio"
+              ]
+            },
+            "sample_rate_hz": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "speed_conversion": {
+              "description": "High-precision speed/FPS conversion via FFmpeg (`libsoxr` / `rubberband`, e.g. 25 fps PAL <-> 23.976 fps Film).",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AudioSpeedConversion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_codec": {
+              "$ref": "#/definitions/TargetAudioCodec"
+            }
+          }
+        },
+        {
+          "description": "Lossless-to-lossy core extraction (e.g. AC3 from TrueHD or DTS core from DTS-HD).",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "extract_audio_core"
+              ]
+            }
+          }
+        },
+        {
+          "description": "OCR conversion of graphical subtitles (PGS/VobSub) to text (SRT/ASS) via SubtitleEdit.",
+          "type": "object",
+          "required": [
+            "fix_common_errors",
+            "op",
+            "target_format"
+          ],
+          "properties": {
+            "fix_common_errors": {
+              "type": "boolean"
+            },
+            "language": {
+              "description": "Language code for OCR / spell checking (e.g. \"eng\", \"ita\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "ocr_subtitle"
+              ]
+            },
+            "target_format": {
+              "$ref": "#/definitions/TargetSubtitleFormat"
+            }
+          }
+        }
+      ]
+    },
+    "TrackDetails": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "hdr",
+            "height",
+            "type",
+            "width"
+          ],
+          "properties": {
+            "bit_depth": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "color_primaries": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "frame_rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Rational"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hdr": {
+              "$ref": "#/definitions/HdrInfo"
+            },
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "matrix_coefficients": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "transfer_characteristics": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "video"
+              ]
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "channels",
+            "has_atmos",
+            "has_dts_x",
+            "is_lossless",
+            "type"
+          ],
+          "properties": {
+            "channel_layout": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channels": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "dialnorm_db": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int8"
+            },
+            "has_atmos": {
+              "type": "boolean"
+            },
+            "has_dts_x": {
+              "type": "boolean"
+            },
+            "is_lossless": {
+              "type": "boolean"
+            },
+            "sample_rate_hz": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "format",
+            "is_graphical",
+            "type"
+          ],
+          "properties": {
+            "format": {
+              "$ref": "#/definitions/SubtitleFormat"
+            },
+            "is_graphical": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "subtitle"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "count",
+            "format",
+            "type"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "format": {
+              "description": "E.g. \"Matroska XML\", \"OGM Text\", \"MP4 / QuickTime\", \"FFmpeg Metadata\".",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "chapters"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "TrackKind": {
+      "type": "string",
+      "enum": [
+        "video",
+        "audio",
+        "subtitle",
+        "chapters"
+      ]
+    },
+    "TrackOperation": {
+      "type": "object",
+      "required": [
+        "action",
+        "source_input_index",
+        "source_track_index"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/TrackAction"
+        },
+        "delay_ms_override": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "demux_filename_override": {
+          "description": "Custom filename for this individual track in Demux mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frame_rate_override": {
+          "description": "Primarily useful when muxing raw video bitstreams (.hevc/.h264) without timestamps.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Rational"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "override_language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "override_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "set_default": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "set_forced": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "source_input_index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "source_track_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ValidationIssue": {
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "severity"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/definitions/IssueSeverity"
+        },
+        "suggested_fix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ValidationReport": {
+      "description": "Pre-flight validation result before executing the DAG.",
+      "type": "object",
+      "required": [
+        "estimated_output_bytes",
+        "estimated_peak_scratch_bytes",
+        "is_valid",
+        "issues"
+      ],
+      "properties": {
+        "estimated_output_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "estimated_peak_scratch_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "is_valid": {
+          "type": "boolean"
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ValidationIssue"
+          }
+        }
+      }
+    },
+    "VideoCropMode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Automatically detects black bars via hardware decoding (CUDA/D3D11VA/QSV) before encoding.",
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "auto_hw"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Legacy alias kept for backward compatibility (automatically detects black bars via GPU hwaccel).",
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "auto_cuda"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Crop box in pixels from the 4 edges (compatible with Dolby Vision RPU L5 and NVEncC / QSVEncC / VCEEncC hardware crop filters).",
+          "type": "object",
+          "required": [
+            "bottom",
+            "left",
+            "mode",
+            "right",
+            "top"
+          ],
+          "properties": {
+            "bottom": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "left": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "manual"
+              ]
+            },
+            "right": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "top": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "VideoEncoderBackend": {
+      "oneOf": [
+        {
+          "description": "Preferred for NVIDIA: uses NVEncC64 with native DV RPU + HDR10+ + CUDA filter support.",
+          "type": "string",
+          "enum": [
+            "nv_enc_c"
+          ]
+        },
+        {
+          "description": "NVIDIA alternative via FFmpeg (`-hwaccel cuda` + `hevc_nvenc`/`av1_nvenc`/`h264_nvenc`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_nvenc"
+          ]
+        },
+        {
+          "description": "Preferred for Intel Arc / QuickSync: uses QSVEncC64 with native DV RPU + HDR10+ support.",
+          "type": "string",
+          "enum": [
+            "qsv_enc_c"
+          ]
+        },
+        {
+          "description": "Intel alternative via FFmpeg (`hevc_qsv`/`av1_qsv`/`h264_qsv`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_qsv"
+          ]
+        },
+        {
+          "description": "Preferred for AMD Radeon / VCN: uses VCEEncC64 with native DV RPU + HDR10+ support.",
+          "type": "string",
+          "enum": [
+            "vce_enc_c"
+          ]
+        },
+        {
+          "description": "AMD alternative via FFmpeg (`hevc_amf`/`av1_amf`/`h264_amf`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_amf"
+          ]
+        }
+      ]
+    },
+    "VideoHdrEncodeMode": {
+      "oneOf": [
+        {
+          "description": "Preserves Dolby Vision (Profile 8.1) and/or HDR10+ via NVEncC / QSVEncC / VCEEncC.",
+          "type": "string",
+          "enum": [
+            "preserve_dynamic_hdr"
+          ]
+        },
+        {
+          "description": "Keeps static HDR10 only (strips DV/HDR10+).",
+          "type": "string",
+          "enum": [
+            "hdr10_only"
+          ]
+        },
+        {
+          "description": "Standard SDR stream.",
+          "type": "string",
+          "enum": [
+            "sdr"
+          ]
+        }
+      ]
+    },
+    "VideoRateControl": {
+      "oneOf": [
+        {
+          "description": "Constant quality (e.g. QVBR/CQ 18–22).",
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "constant_quality"
+              ]
+            },
+            "value": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        },
+        {
+          "description": "Target average bitrate in kbps (e.g. 18000 for 18 Mbps).",
+          "type": "object",
+          "required": [
+            "kbps",
+            "type"
+          ],
+          "properties": {
+            "kbps": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "average_bitrate"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

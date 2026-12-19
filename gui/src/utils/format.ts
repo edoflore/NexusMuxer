@@ -1,0 +1,488 @@
+import type { TranslateFn, TranslationKey } from "../i18n";
+import type {
+  AutoCropResult,
+  ContainerFormat,
+  DolbyVisionProfile,
+  GpuVendor,
+  HardwareCapabilities,
+  NormalizedTrackAction,
+  Rational,
+  Track,
+  VideoEncoderBackend,
+} from "../types/ipc";
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes)) return "-";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx++;
+  }
+  return `${value.toFixed(value >= 100 ? 1 : 2)} ${units[unitIdx]}`;
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms == null || ms <= 0) return "-";
+  const totalSec = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatElapsedMs(ms: number | null | undefined, isRunning = false): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "-";
+  if (!isRunning && ms < 1000) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  const totalSec = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || seconds < 0) return "-";
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+export function formatBitrate(bps: number | null | undefined): string {
+  if (bps == null || bps <= 0) return "-";
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
+export function formatRational(r: Rational | null | undefined): string {
+  if (!r || r.den === 0) return "-";
+  const fps = r.num / r.den;
+  return `${fps.toFixed(3).replace(/\.000$/, "")} (${r.num}/${r.den})`;
+}
+
+export function formatContainerLabel(c: ContainerFormat, t?: TranslateFn): string {
+  if (t) {
+    const key = `container.${c}` as TranslationKey;
+    const translated = t(key);
+    if (translated !== key) return translated;
+  }
+  const map: Record<ContainerFormat, string> = {
+    matroska: "Matroska (.mkv)",
+    web_m: "WebM (.webm)",
+    mp4: "MP4 (.mp4)",
+    mov: "QuickTime (.mov)",
+    mpeg_ts: "MPEG-TS (.ts)",
+    m2ts: "Blu-ray M2TS (.m2ts)",
+    avi: "AVI (.avi)",
+    mpeg_ps: "MPEG-PS (.mpg)",
+    bluray_playlist: "Blu-ray MPLS",
+    raw_hevc: "Raw HEVC (.hevc)",
+    raw_avc: "Raw H.264 (.h264)",
+    raw_av1: "Raw AV1 (.ivf)",
+    raw_audio: "Raw Audio",
+    subtitle_file: "Subtitles",
+    dolby_vision_rpu: "Dolby Vision RPU (.bin)",
+    hdr10_plus_json: "HDR10+ JSON",
+    chapters_file: "Chapters",
+    unknown: "Unknown",
+  };
+  return map[c] ?? c;
+}
+
+export function containerExtension(c: ContainerFormat): string {
+  switch (c) {
+    case "matroska":
+      return ".mkv";
+    case "web_m":
+      return ".webm";
+    case "mp4":
+      return ".mp4";
+    case "mov":
+      return ".mov";
+    case "mpeg_ts":
+      return ".ts";
+    case "m2ts":
+      return ".m2ts";
+    default:
+      return ".mkv";
+  }
+}
+
+export function basename(fullPath: string): string {
+  const normalized = fullPath.replace(/\//g, "\\");
+  const idx = normalized.lastIndexOf("\\");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+export function dirname(fullPath: string): string {
+  const normalized = fullPath.replace(/\//g, "\\");
+  const idx = normalized.lastIndexOf("\\");
+  return idx >= 0 ? normalized.slice(0, idx) : "";
+}
+
+export function formatJobDisplayName(
+  outputPath: string | null | undefined,
+  fallbackJobId: string,
+  displayName?: string | null
+): string {
+  if (displayName && displayName.trim()) {
+    return displayName.trim();
+  }
+  const trimmed = outputPath?.trim().replace(/[\\/]+$/, "");
+  if (trimmed) {
+    const name = basename(trimmed);
+    if (name) return name;
+  }
+  return fallbackJobId;
+}
+
+export function suggestMuxOutputPath(
+  firstInputPath: string,
+  container: ContainerFormat
+): string {
+  const dir = dirname(firstInputPath);
+  const file = basename(firstInputPath);
+  const dot = file.lastIndexOf(".");
+  const stem = dot > 0 ? file.slice(0, dot) : file;
+  const ext = containerExtension(container);
+  const suffix = stem.endsWith("_muxed") ? "" : "_muxed";
+  return dir ? `${dir}\\${stem}${suffix}${ext}` : `${stem}${suffix}${ext}`;
+}
+
+const KNOWN_CONTAINER_EXTENSIONS = new Set([
+  ".mkv",
+  ".mp4",
+  ".m4v",
+  ".mov",
+  ".ts",
+  ".m2ts",
+  ".mts",
+  ".webm",
+  ".avi",
+  ".mpg",
+  ".mpeg",
+  ".iso",
+  ".flv",
+  ".wmv",
+  ".ogv",
+  ".mka",
+  ".m4a",
+]);
+
+export function replaceOutputExtension(
+  currentPath: string,
+  container: ContainerFormat
+): string {
+  if (!currentPath.trim()) return currentPath;
+  const ext = containerExtension(container);
+  const lastSlash = Math.max(currentPath.lastIndexOf("\\"), currentPath.lastIndexOf("/"));
+  const lastDot = currentPath.lastIndexOf(".");
+  if (lastDot > lastSlash) {
+    const existingExt = currentPath.slice(lastDot).toLowerCase();
+    if (KNOWN_CONTAINER_EXTENSIONS.has(existingExt)) {
+      return `${currentPath.slice(0, lastDot)}${ext}`;
+    }
+  }
+  return `${currentPath}${ext}`;
+}
+
+export function suggestDemuxDir(firstInputPath: string): string {
+  const dir = dirname(firstInputPath);
+  const file = basename(firstInputPath);
+  const dot = file.lastIndexOf(".");
+  const stem = dot > 0 ? file.slice(0, dot) : file;
+  return dir ? `${dir}\\${stem}_demux` : `${stem}_demux`;
+}
+
+export function suggestDemuxTargetDir(firstInputPath: string, createFolder: boolean): string {
+  return createFolder ? suggestDemuxDir(firstInputPath) : dirname(firstInputPath);
+}
+
+export function formatDvProfile(p: DolbyVisionProfile): string {
+  if (typeof p === "string") {
+    switch (p) {
+      case "profile4":
+        return "DV P4";
+      case "profile5":
+        return "DV P5";
+      case "profile7":
+        return "DV P7";
+      case "profile8_1":
+        return "DV P8.1";
+      case "profile8_2":
+        return "DV P8.2";
+      case "profile8_4":
+        return "DV P8.4";
+    }
+  }
+  return `DV P${p.other}`;
+}
+
+export interface TrackBadge {
+  label: string;
+  tone: "dv" | "hdr10plus" | "hdr" | "atmos" | "dts" | "warn" | "info";
+}
+
+export function getTrackBadges(track: Track, t?: TranslateFn): TrackBadge[] {
+  const badges: TrackBadge[] = [];
+  if (track.details.type === "video") {
+    const { width, height, bit_depth, hdr } = track.details;
+    if (width && height) {
+      badges.push({ label: `${width}x${height}`, tone: "info" });
+    }
+    if (bit_depth) {
+      badges.push({ label: `${bit_depth}-bit`, tone: "info" });
+    }
+    if (hdr.dolby_vision) {
+      const dv = hdr.dolby_vision;
+      const el =
+        dv.enhancement_layer && dv.enhancement_layer !== "unknown"
+          ? ` ${dv.enhancement_layer.toUpperCase()}`
+          : "";
+      badges.push({
+        label: `${formatDvProfile(dv.profile)}${el}`,
+        tone: dv.profile === "profile7" ? "warn" : "dv",
+      });
+    }
+    if (hdr.has_hdr10_plus) {
+      badges.push({ label: "HDR10+", tone: "hdr10plus" });
+    } else if (hdr.is_hdr10) {
+      badges.push({ label: "HDR10", tone: "hdr" });
+    } else if (hdr.is_hlg) {
+      badges.push({ label: "HLG", tone: "hdr" });
+    }
+  } else if (track.details.type === "audio") {
+    const a = track.details;
+    const ch =
+      a.channels === 8
+        ? "7.1"
+        : a.channels === 6
+          ? "5.1"
+          : a.channels === 2
+            ? "2.0"
+            : `${a.channels}ch`;
+    badges.push({ label: ch, tone: "info" });
+    if (a.has_atmos) badges.push({ label: "Atmos", tone: "atmos" });
+    if (a.has_dts_x) badges.push({ label: "DTS:X", tone: "dts" });
+    if (a.is_lossless) badges.push({ label: "Lossless", tone: "hdr" });
+  } else if (track.details.type === "subtitle") {
+    badges.push({
+      label: track.details.is_graphical
+        ? (t ? t("badge.graphical") : "Graphical")
+        : (t ? t("badge.text") : "Text"),
+      tone: track.details.is_graphical ? "warn" : "info",
+    });
+  } else if (track.details.type === "chapters") {
+    badges.push({
+      label: t
+        ? t("chapters.countBadge", { count: track.details.count })
+        : `${track.details.count} chapters`,
+      tone: "hdr",
+    });
+    if (track.details.format) {
+      badges.push({ label: track.details.format, tone: "info" });
+    }
+  }
+  return badges;
+}
+
+export function formatActionSummary(action: NormalizedTrackAction, t?: TranslateFn): string {
+  switch (action.op) {
+    case "copy":
+      return t ? t("action.copy") : "Copy";
+    case "drop":
+      return t ? t("action.drop") : "Drop";
+    case "extract_audio_core":
+      return t ? t("action.extractAudioCore") : "Extract Core";
+    case "ocr_subtitle":
+      return `OCR -> ${action.target_format.toUpperCase()}`;
+    case "transcode_audio": {
+      const codec = action.target_codec.toUpperCase();
+      const br = action.bitrate_kbps ? ` ${action.bitrate_kbps}k` : "";
+      const sox = action.speed_conversion ? " + libsoxr" : "";
+      return `Audio -> ${codec}${br}${sox}`;
+    }
+    case "transcode_video": {
+      const be = formatBackendShortLabel(action.backend);
+      const rcTag =
+        action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
+          ? "ICQ"
+          : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
+            ? "CQP"
+            : "QVBR";
+      const rc =
+        action.rate_control.type === "constant_quality"
+          ? `${rcTag} ${action.rate_control.value}`
+          : `${action.rate_control.kbps}k`;
+      return `${be} ${action.codec.toUpperCase()} (${rc})`;
+    }
+    case "process_hdr":
+      switch (action.mode) {
+        case "convert_dv7_to81":
+          return action.crop_rpu
+            ? (t ? t("action.convertDv7To81Crop") : "DV P7 -> 8.1 (Crop L5)")
+            : (t ? t("action.convertDv7To81") : "DV P7 -> 8.1");
+        case "strip_dolby_vision_to_hdr10":
+          return t ? t("action.stripDvToHdr10") : "Strip DV -> HDR10";
+        case "strip_hdr10_plus":
+          return t ? t("action.stripHdr10Plus") : "Strip HDR10+";
+        case "convert_hdr10_plus_to_dv81":
+          return t ? t("action.convertHdr10PlusToDv81") : "HDR10+ -> DV 8.1";
+        case "inject_rpu":
+          return t
+            ? t("action.injectRpu", { index: action.rpu_input_index })
+            : `Inject RPU (#${action.rpu_input_index})`;
+        case "inject_hdr10_plus":
+          return t
+            ? t("action.injectHdr10Plus", { index: action.json_input_index })
+            : `Inject HDR10+ (#${action.json_input_index})`;
+        case "extract_rpu_only":
+          return action.convert_to_81
+            ? (t ? t("action.extractRpu81") : "Extract RPU 8.1")
+            : (t ? t("action.extractRpu") : "Extract RPU");
+        case "demux_dv_layers":
+          return action.include_el
+            ? (t ? t("action.demuxDvFull") : "Demux DV (BL+EL+RPU)")
+            : (t ? t("action.demuxDvNoEl") : "Demux DV (BL+RPU)");
+      }
+  }
+}
+
+export function extractErrorMessage(err: unknown, fallback = "Unexpected error"): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string") return rec.message;
+  }
+  return fallback;
+}
+
+export function getVendorForBackend(backend: VideoEncoderBackend): GpuVendor {
+  switch (backend) {
+    case "nv_enc_c":
+    case "ffmpeg_nvenc":
+      return "nvidia";
+    case "qsv_enc_c":
+    case "ffmpeg_qsv":
+      return "intel";
+    case "vce_enc_c":
+    case "ffmpeg_amf":
+      return "amd";
+  }
+}
+
+export function getDefaultPresetForBackend(backend: VideoEncoderBackend): string {
+  switch (backend) {
+    case "nv_enc_c":
+      return "P6";
+    case "ffmpeg_nvenc":
+      return "p6";
+    case "qsv_enc_c":
+      return "higher";
+    case "ffmpeg_qsv":
+      return "slow";
+    case "vce_enc_c":
+      return "slow";
+    case "ffmpeg_amf":
+      return "quality";
+  }
+}
+
+export function getPresetsForBackend(backend: VideoEncoderBackend): string[] {
+  switch (backend) {
+    case "nv_enc_c":
+      return ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+    case "ffmpeg_nvenc":
+      return ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+    case "qsv_enc_c":
+      return ["fastest", "faster", "fast", "balanced", "high", "higher", "best"];
+    case "ffmpeg_qsv":
+      return ["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+    case "vce_enc_c":
+      return ["fast", "balanced", "slow", "slower"];
+    case "ffmpeg_amf":
+      return ["speed", "balanced", "quality", "high_quality"];
+  }
+}
+
+export function getPreferredEncoderBackend(
+  hw: HardwareCapabilities | null | undefined
+): VideoEncoderBackend {
+  if (hw) {
+    for (const gpu of hw.gpus ?? []) {
+      const v = gpu.vendor ?? "nvidia";
+      if (v === "nvidia") {
+        if (hw.nvencc_available) return "nv_enc_c";
+        if (hw.nvenc_available) return "ffmpeg_nvenc";
+      } else if (v === "intel") {
+        if (hw.qsvencc_available) return "qsv_enc_c";
+        if (hw.qsv_available) return "ffmpeg_qsv";
+      } else if (v === "amd") {
+        if (hw.vceencc_available) return "vce_enc_c";
+        if (hw.amf_available) return "ffmpeg_amf";
+      }
+    }
+    if (hw.nvencc_available) return "nv_enc_c";
+    if (hw.qsvencc_available) return "qsv_enc_c";
+    if (hw.vceencc_available) return "vce_enc_c";
+    if (hw.nvenc_available) return "ffmpeg_nvenc";
+    if (hw.qsv_available) return "ffmpeg_qsv";
+    if (hw.amf_available) return "ffmpeg_amf";
+  }
+  return "nv_enc_c";
+}
+
+export function formatBackendShortLabel(backend: VideoEncoderBackend): string {
+  switch (backend) {
+    case "nv_enc_c":
+      return "NVEncC";
+    case "ffmpeg_nvenc":
+      return "FFmpeg NVENC";
+    case "qsv_enc_c":
+      return "QSVEncC";
+    case "ffmpeg_qsv":
+      return "FFmpeg QSV";
+    case "vce_enc_c":
+      return "VCEEncC";
+    case "ffmpeg_amf":
+      return "FFmpeg AMF";
+  }
+}
+
+export function formatCropHwaccelLabel(crop: AutoCropResult): string {
+  switch ((crop.hwaccel_used ?? "").toLowerCase()) {
+    case "cuda":
+      return "NVIDIA NVDEC (CUDA)";
+    case "d3d11va":
+      return "GPU Hardware (D3D11VA)";
+    case "qsv":
+      return "Intel QuickSync (QSV)";
+    case "":
+      return crop.used_cuda ? "NVIDIA NVDEC (CUDA)" : "CPU";
+    default:
+      return crop.hwaccel_used ?? "CPU";
+  }
+}
+
+export function isExplorerPathUnreachable(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    return (err as Record<string, unknown>).code === "PATH_UNREACHABLE";
+  }
+  return false;
+}
+
+export function makeUid(prefix = "id"): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`;
+}
+
+export function recommendedCpuParallelism(): number {
+  const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+  return Math.max(2, Math.min(4, Math.floor(cores / 2)));
+}

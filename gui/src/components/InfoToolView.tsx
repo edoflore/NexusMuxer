@@ -1,0 +1,518 @@
+import React, { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { ChevronDown, ChevronRight, Copy, FileSearch, FolderOpen, Scan } from "lucide-react";
+import { ipcApi } from "../api/ipcClient";
+import { useI18n } from "../i18n";
+import type { AutoCropResult, MediaGraph, Track } from "../types/ipc";
+import {
+  extractErrorMessage,
+  formatBitrate,
+  formatBytes,
+  formatContainerLabel,
+  formatCropHwaccelLabel,
+  formatDurationMs,
+  formatRational,
+  getTrackBadges,
+} from "../utils/format";
+
+interface InfoToolViewProps {
+  initialPath?: string | null;
+  onInitialPathConsumed?: () => void;
+  onNotify: (kind: "info" | "success" | "error", text: string) => void;
+}
+
+function padMiKey(key: string): string {
+  return key.padEnd(41, " ");
+}
+
+function formatFallbackTrackText(tr: Track, graph?: MediaGraph): string {
+  const lines: string[] = [];
+  const header =
+    tr.details.type === "video"
+      ? "Video"
+      : tr.details.type === "audio"
+        ? "Audio"
+        : tr.details.type === "chapters"
+          ? "Menu"
+          : "Text";
+  lines.push(header);
+  if (tr.container_track_id != null) {
+    lines.push(`${padMiKey("ID")}: ${tr.container_track_id}`);
+  }
+  lines.push(`${padMiKey("Format")}: ${tr.codec_name}`);
+  lines.push(`${padMiKey("Codec ID")}: ${tr.codec_id}`);
+  if (tr.bitrate_bps != null) {
+    lines.push(`${padMiKey("Bit rate")}: ${formatBitrate(tr.bitrate_bps)}`);
+  }
+  if (tr.details.type === "video") {
+    lines.push(`${padMiKey("Width")}: ${tr.details.width} pixels`);
+    lines.push(`${padMiKey("Height")}: ${tr.details.height} pixels`);
+    if (tr.details.frame_rate) {
+      lines.push(`${padMiKey("Frame rate")}: ${formatRational(tr.details.frame_rate)} FPS`);
+    }
+    if (tr.details.bit_depth != null) {
+      lines.push(`${padMiKey("Bit depth")}: ${tr.details.bit_depth} bits`);
+    }
+    if (tr.details.color_primaries) {
+      lines.push(`${padMiKey("Color primaries")}: ${tr.details.color_primaries}`);
+    }
+    if (tr.details.transfer_characteristics) {
+      lines.push(`${padMiKey("Transfer characteristics")}: ${tr.details.transfer_characteristics}`);
+    }
+    if (tr.details.matrix_coefficients) {
+      lines.push(`${padMiKey("Matrix coefficients")}: ${tr.details.matrix_coefficients}`);
+    }
+  } else if (tr.details.type === "audio") {
+    lines.push(`${padMiKey("Channel(s)")}: ${tr.details.channels} channels`);
+    if (tr.details.channel_layout) {
+      lines.push(`${padMiKey("Channel layout")}: ${tr.details.channel_layout}`);
+    }
+    if (tr.details.sample_rate_hz != null) {
+      lines.push(`${padMiKey("Sampling rate")}: ${(tr.details.sample_rate_hz / 1000).toFixed(1)} kHz`);
+    }
+  } else if (tr.details.type === "chapters") {
+    lines.push(`${padMiKey("Chapter count")}: ${tr.details.count}`);
+    lines.push(`${padMiKey("Chapter format")}: ${tr.details.format}`);
+    if (graph?.chapters?.length) {
+      for (const ch of graph.chapters) {
+        const totalSec = Math.floor(ch.start_ms / 1000);
+        const ms = ch.start_ms % 1000;
+        const h = Math.floor(totalSec / 3600);
+        const m = Math.floor((totalSec % 3600) / 60);
+        const s = totalSec % 60;
+        const ts = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+        lines.push(`${padMiKey(ts)}: ${ch.language ? `${ch.language}:` : ""}${ch.title}`);
+      }
+    }
+  }
+  if (tr.language) {
+    lines.push(`${padMiKey("Language")}: ${tr.language}`);
+  }
+  if (tr.title) {
+    lines.push(`${padMiKey("Title")}: ${tr.title}`);
+  }
+  if (tr.details.type !== "chapters") {
+    lines.push(`${padMiKey("Default")}: ${tr.is_default ? "Yes" : "No"}`);
+    lines.push(`${padMiKey("Forced")}: ${tr.is_forced ? "Yes" : "No"}`);
+  }
+  return lines.join("\n");
+}
+
+function buildFullMediaInfoReport(g: MediaGraph): string {
+  const parts: string[] = [];
+  if (g.mediainfo_general_text) {
+    parts.push(g.mediainfo_general_text);
+  }
+  for (const tr of g.tracks) {
+    parts.push(tr.mediainfo_text ?? formatFallbackTrackText(tr, g));
+  }
+  return parts.join("\n\n");
+}
+
+function renderMediaInfoBlock(text: string): React.ReactNode {
+  const lines = text.split("\n");
+  return (
+    <pre className="mediainfo-pre">
+      {lines.map((line, idx) => {
+        const sepIdx = line.indexOf(" : ");
+        if (idx === 0 && sepIdx < 0) {
+          return (
+            <React.Fragment key={idx}>
+              <span className="mi-section-title">{line}</span>
+              {idx < lines.length - 1 ? "\n" : null}
+            </React.Fragment>
+          );
+        }
+        if (sepIdx >= 0) {
+          const k = line.slice(0, sepIdx);
+          const v = line.slice(sepIdx + 3);
+          return (
+            <React.Fragment key={idx}>
+              <span className="mi-key">{k}</span>
+              <span className="mi-sep"> : </span>
+              <span className="mi-val">{v}</span>
+              {idx < lines.length - 1 ? "\n" : null}
+            </React.Fragment>
+          );
+        }
+        return (
+          <React.Fragment key={idx}>
+            {line}
+            {idx < lines.length - 1 ? "\n" : null}
+          </React.Fragment>
+        );
+      })}
+    </pre>
+  );
+}
+
+export const InfoToolView: React.FC<InfoToolViewProps> = ({
+  initialPath,
+  onInitialPathConsumed,
+  onNotify,
+}) => {
+  const { t, formatTrackKind } = useI18n();
+  const [targetPath, setTargetPath] = useState("");
+  const [graph, setGraph] = useState<MediaGraph | null>(null);
+  const [cropResult, setCropResult] = useState<AutoCropResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [expandedTracks, setExpandedTracks] = useState<Set<number>>(() => new Set());
+  const [showGeneralDetails, setShowGeneralDetails] = useState(false);
+
+  const inspectFile = async (path: string) => {
+    if (!path.trim()) return;
+    setTargetPath(path);
+    setCropResult(null);
+    setExpandedTracks(new Set());
+    setShowGeneralDetails(false);
+    setBusy(true);
+    try {
+      const res = await ipcApi.probe(path);
+      setGraph(res);
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initialPath) {
+      void inspectFile(initialPath);
+      onInitialPathConsumed?.();
+    }
+  }, [initialPath, onInitialPathConsumed]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "drop" && event.payload.paths?.[0]) {
+          void inspectFile(event.payload.paths[0]);
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const browseFile = async () => {
+    const picked = await open({
+      multiple: false,
+      title: t("info.selectFileTitle"),
+    });
+    if (typeof picked === "string" && picked) {
+      await inspectFile(picked);
+    }
+  };
+
+  const runCropDetect = async () => {
+    if (!targetPath.trim()) return;
+    setBusy(true);
+    try {
+      const res = await ipcApi.cropDetect(targetPath);
+      setCropResult(res);
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleTrack = (index: number) => {
+    setExpandedTracks((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) {
+        next.delete(index);
+      } else {
+        next.add(index);
+      }
+      return next;
+    });
+  };
+
+  const expandAllTracks = () => {
+    if (!graph) return;
+    setExpandedTracks(new Set(graph.tracks.map((tr) => tr.index)));
+  };
+
+  const collapseAllTracks = () => {
+    setExpandedTracks(new Set());
+  };
+
+  return (
+    <div className="view-page">
+      <div className="view-toolbar">
+        <div className="prop-inline" style={{ flex: 1 }}>
+          <FileSearch size={16} />
+          <input
+            type="text"
+            className="mono"
+            style={{ flex: 1 }}
+            value={targetPath}
+            placeholder={t("info.inputPlaceholder")}
+            onChange={(e) => setTargetPath(e.target.value)}
+          />
+        </div>
+        <div className="prop-inline">
+          <button className="btn" disabled={busy} onClick={browseFile}>
+            <FolderOpen size={14} />
+            <span>{t("common.browse")}</span>
+          </button>
+          <button
+            className="btn btn-primary"
+            disabled={busy || !targetPath.trim()}
+            onClick={() => void inspectFile(targetPath)}
+          >
+            <span>{t("info.analyze")}</span>
+          </button>
+          <button
+            className="btn"
+            disabled={busy || !targetPath.trim()}
+            onClick={runCropDetect}
+          >
+            <Scan size={14} />
+            <span>{t("info.autoCropCuda")}</span>
+          </button>
+        </div>
+      </div>
+
+      {cropResult && (
+        <div className="alert-box ok">
+          <strong>Auto-Crop ({formatCropHwaccelLabel(cropResult)}):</strong>{" "}
+          {t("info.cropResultSummary", {
+            sw: cropResult.source_width,
+            sh: cropResult.source_height,
+            aw: cropResult.active_width,
+            ah: cropResult.active_height,
+            top: cropResult.crop.top,
+            bottom: cropResult.crop.bottom,
+            left: cropResult.crop.left,
+            right: cropResult.crop.right,
+            samples: cropResult.samples_analyzed,
+          })}
+        </div>
+      )}
+
+      {!graph ? (
+        <div className="panel-box" style={{ flex: 1 }}>
+          <div className="empty-drop-hint">
+            <FileSearch size={30} />
+            <div>{t("info.emptyHint")}</div>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0, flex: 1 }}>
+          <div className="panel-box">
+            <div className="panel-header">
+              <span>
+                {t("info.containerSummary", {
+                  container: formatContainerLabel(graph.container, t),
+                })}
+              </span>
+              <div className="panel-header-actions">
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    const txt = buildFullMediaInfoReport(graph);
+                    void navigator.clipboard.writeText(txt);
+                    onNotify("info", t("common.copiedToClipboard", { label: "MediaInfo (.txt)" }));
+                  }}
+                >
+                  <Copy size={13} />
+                  <span>{t("info.copyFullMediaInfo")}</span>
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(JSON.stringify(graph, null, 2));
+                    onNotify("info", t("common.copiedToClipboard", { label: "MediaGraph JSON" }));
+                  }}
+                >
+                  <Copy size={13} />
+                  <span>{t("info.copyMediaGraph")}</span>
+                </button>
+              </div>
+            </div>
+            <div className="prop-section-body">
+              <div className="prop-grid-4">
+                <div>
+                  <div className="prop-label">{t("info.size")}</div>
+                  <div className="mono">{formatBytes(graph.file_size_bytes)}</div>
+                </div>
+                <div>
+                  <div className="prop-label">{t("info.duration")}</div>
+                  <div className="mono">{formatDurationMs(graph.duration_ms)}</div>
+                </div>
+                <div>
+                  <div className="prop-label">{t("info.totalBitrate")}</div>
+                  <div className="mono">{formatBitrate(graph.overall_bitrate_bps)}</div>
+                </div>
+                <div>
+                  <div className="prop-label">{t("info.chaptersAttachments")}</div>
+                  <div className="mono">
+                    {t("info.chaptersAttachmentsValue", {
+                      chapters: graph.chapters.length,
+                      attachments: graph.attachments_count,
+                    })}
+                  </div>
+                </div>
+              </div>
+              {graph.mediainfo_general_text && (
+                <div>
+                  <button
+                    className="btn btn-sm"
+                    style={{ marginTop: 4 }}
+                    onClick={() => setShowGeneralDetails((prev) => !prev)}
+                  >
+                    {showGeneralDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>{t("info.generalDetailsToggle")}</span>
+                  </button>
+                  {showGeneralDetails && (
+                    <div className="track-mediainfo-drawer" style={{ marginTop: 8 }}>
+                      {renderMediaInfoBlock(graph.mediainfo_general_text)}
+                    </div>
+                  )}
+                </div>
+              )}
+              {graph.probe_warnings.length > 0 && (
+                <div className="alert-box warn">
+                  {graph.probe_warnings.join(" | ")}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="panel-box" style={{ flex: 1 }}>
+            <div className="panel-header">
+              <div className="prop-inline">
+                <span>{t("info.detectedTracks", { count: graph.tracks.length })}</span>
+                <span style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)" }}>
+                  — {t("info.clickTrackHint")}
+                </span>
+              </div>
+              <div className="panel-header-actions">
+                <button
+                  className="btn btn-sm"
+                  disabled={graph.tracks.length === 0}
+                  onClick={expandAllTracks}
+                >
+                  <span>{t("info.expandAll")}</span>
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={expandedTracks.size === 0}
+                  onClick={collapseAllTracks}
+                >
+                  <span>{t("info.collapseAll")}</span>
+                </button>
+              </div>
+            </div>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 26 }} />
+                    <th>#</th>
+                    <th>{t("info.col.type")}</th>
+                    <th>{t("info.col.codec")}</th>
+                    <th>{t("info.col.language")}</th>
+                    <th>{t("info.col.bitrate")}</th>
+                    <th>{t("info.col.fpsDetails")}</th>
+                    <th>{t("info.col.flags")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {graph.tracks.map((tr) => {
+                    const isExpanded = expandedTracks.has(tr.index);
+                    const detailText = tr.mediainfo_text ?? formatFallbackTrackText(tr, graph);
+                    return (
+                      <React.Fragment key={tr.index}>
+                        <tr
+                          className={`track-expand-row ${isExpanded ? "expanded" : ""}`}
+                          onClick={() => toggleTrack(tr.index)}
+                        >
+                          <td style={{ textAlign: "center", color: "var(--text-secondary)" }}>
+                            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          </td>
+                          <td className="mono">{tr.index}</td>
+                          <td>{formatTrackKind(tr.kind)}</td>
+                          <td>
+                            <div>{tr.codec_name}</div>
+                            <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {tr.codec_id}
+                            </div>
+                          </td>
+                          <td className="mono">{tr.language ?? "und"}</td>
+                          <td className="mono">{formatBitrate(tr.bitrate_bps)}</td>
+                          <td>
+                            <div className="badge-row">
+                              {getTrackBadges(tr, t).map((b, i) => (
+                                <span key={i} className={`badge badge-${b.tone}`}>
+                                  {b.label}
+                                </span>
+                              ))}
+                              {tr.details.type === "video" && tr.details.frame_rate && (
+                                <span className="badge badge-info">
+                                  {formatRational(tr.details.frame_rate)}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="mono">
+                            {[
+                              tr.is_default ? "default" : null,
+                              tr.is_forced ? "forced" : null,
+                              tr.delay_ms !== 0 ? `delay:${tr.delay_ms}ms` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(", ") || "-"}
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="track-detail-row">
+                            <td colSpan={8}>
+                              <div className="track-mediainfo-drawer">
+                                <div className="track-mediainfo-drawer-header">
+                                  <span className="mono">
+                                    MediaInfo — {formatTrackKind(tr.kind)} #{tr.index}
+                                  </span>
+                                  <button
+                                    className="btn btn-sm"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void navigator.clipboard.writeText(detailText);
+                                      onNotify(
+                                        "info",
+                                        t("common.copiedToClipboard", {
+                                          label: `MediaInfo #${tr.index}`,
+                                        })
+                                      );
+                                    }}
+                                  >
+                                    <Copy size={12} />
+                                    <span>{t("info.copyTrackMediaInfo")}</span>
+                                  </button>
+                                </div>
+                                {renderMediaInfoBlock(detailText)}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

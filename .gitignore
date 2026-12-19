@@ -1,0 +1,20 @@
+/target/
+/tools/
+/dist/
+*.part.*
+/gui/node_modules/
+/gui/dist/
+/gui/src-tauri/target/
+/gui/src-tauri/gen/
+/packaging/redist/
+
+# Local code signing private keys and certificates (never commit!)
+/certs/
+*.pfx
+*.p12
+*.key
+
+# Local AI assistant instructions & internal bootstrap prompts
+/GEMINI.md
+/.agents/
+/docs/ANTIGRAVITY_*.md

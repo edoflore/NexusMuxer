@@ -1,0 +1,703 @@
+<#
+.SYNOPSIS
+    Downloads, compiles (minimal GPAC MP4Box), and SHA-256 verifies all external
+    Windows x64 binaries for NexusMuxer (NexMux) into .\tools and vc_redist.x64.exe
+    into .\packaging\redist.
+#>
+[CmdletBinding()]
+param(
+    [string]$ToolsDir = "",
+    [string]$RedistDir = "",
+    [switch]$Force,
+    [switch]$VerifyOnly,
+    [switch]$IncludeExtras
+)
+
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"
+
+$ScriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    $PSScriptRoot
+} else {
+    Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+$BaseDir = Split-Path -Parent $ScriptDir
+$LockPath = Join-Path $ScriptDir "tools-lock.json"
+
+if (-not (Test-Path $LockPath)) {
+    throw "Toolchain lock file not found: $LockPath"
+}
+$Lock = Get-Content -Path $LockPath -Raw | ConvertFrom-Json
+
+if ([string]::IsNullOrWhiteSpace($ToolsDir)) {
+    $ToolsDir = Join-Path $BaseDir "tools"
+}
+if ([string]::IsNullOrWhiteSpace($RedistDir)) {
+    $RedistDir = Join-Path $BaseDir "packaging\redist"
+}
+
+function Write-Step([string]$msg) {
+    Write-Host "`n==> $msg" -ForegroundColor Cyan
+}
+
+function Get-Sha256Lower([string]$Path) {
+    return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Assert-FileSha256([string]$Path, [string]$ExpectedSha256, [string]$Label) {
+    if (-not (Test-Path $Path)) {
+        throw "Missing file for SHA-256 verification ($Label): $Path"
+    }
+    $actual = Get-Sha256Lower $Path
+    $expected = $ExpectedSha256.Trim().ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $Label ($Path): expected=$expected, actual=$actual"
+    }
+    Write-Host "    SHA-256 OK ($Label): $actual" -ForegroundColor DarkGreen
+}
+
+function Get-PeImports([string]$Path) {
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+    $isPe32Plus = ($magic -eq 0x20B)
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $ddOffset = if ($isPe32Plus) { $peOffset + 24 + 112 } else { $peOffset + 24 + 96 }
+    $importRva = [BitConverter]::ToUInt32($bytes, $ddOffset + 8)
+    if ($importRva -eq 0) { return @() }
+    $secStart = $peOffset + 24 + $optSize
+    $sections = @()
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $off = $secStart + ($i * 40)
+        $sections += [PSCustomObject]@{
+            VA = [BitConverter]::ToUInt32($bytes, $off + 12)
+            VSize = [BitConverter]::ToUInt32($bytes, $off + 8)
+            RawSize = [BitConverter]::ToUInt32($bytes, $off + 16)
+            RawPtr = [BitConverter]::ToUInt32($bytes, $off + 20)
+        }
+    }
+    $dlls = @()
+    $impOff = -1
+    foreach ($s in $sections) {
+        $sz = [Math]::Max($s.VSize, $s.RawSize)
+        if ($importRva -ge $s.VA -and $importRva -lt ($s.VA + $sz)) {
+            $impOff = ($importRva - $s.VA) + $s.RawPtr
+            break
+        }
+    }
+    if ($impOff -lt 0) { return @() }
+    while ($true) {
+        $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
+        if ($nameRva -eq 0) { break }
+        $nameOff = -1
+        foreach ($s in $sections) {
+            $sz = [Math]::Max($s.VSize, $s.RawSize)
+            if ($nameRva -ge $s.VA -and $nameRva -lt ($s.VA + $sz)) {
+                $nameOff = ($nameRva - $s.VA) + $s.RawPtr
+                break
+            }
+        }
+        if ($nameOff -ge 0) {
+            $sb = New-Object System.Text.StringBuilder
+            while ($nameOff -lt $bytes.Length -and $bytes[$nameOff] -ne 0) {
+                [void]$sb.Append([char]$bytes[$nameOff])
+                $nameOff++
+            }
+            $dlls += $sb.ToString()
+        }
+        $impOff += 20
+    }
+    return $dlls
+}
+
+function Invoke-VerifyOnly {
+    Write-Step "Verifying toolchain integrity (SHA-256 + security audit)"
+    $manifestPath = Join-Path $ToolsDir "tools-manifest.json"
+    if (-not (Test-Path $manifestPath)) {
+        throw "Missing manifest: $manifestPath. Run fetch-tools.ps1."
+    }
+    $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
+
+    foreach ($prop in $Lock.tools.PSObject.Properties) {
+        $key = $prop.Name
+        $spec = $prop.Value
+        $entry = $manifest.tools.$key
+        if (-not $entry) {
+            throw "Tool '$key' missing from tools-manifest.json."
+        }
+        if ($entry.version -ne $spec.version) {
+            throw "Version mismatch for '$key': manifest=$($entry.version), lock=$($spec.version)"
+        }
+        if ($entry.archive_sha256 -ne $spec.sha256) {
+            throw "Archive SHA-256 mismatch for '$key': manifest=$($entry.archive_sha256), lock=$($spec.sha256)"
+        }
+        if (-not $entry.files -or $entry.files.Count -eq 0) {
+            throw "No files recorded in manifest for '$key'."
+        }
+        foreach ($f in $entry.files) {
+            $rel = $f.path -replace '/', '\'
+            $full = Join-Path $ToolsDir $rel
+            Assert-FileSha256 $full $f.sha256 "$key/$($f.path)"
+        }
+    }
+
+    $vcPath = Join-Path $RedistDir "vc_redist.x64.exe"
+    Assert-FileSha256 $vcPath $Lock.redist.vc_redist_x64.sha256 "vc_redist.x64.exe"
+
+    # Security audit: no SoX, no OpenSSL 1.1.0f, no duplicate FFmpeg DLLs
+    if (Test-Path (Join-Path $ToolsDir "sox")) {
+        throw "Audit failed: found legacy tools\sox directory"
+    }
+    $soxExe = Get-ChildItem -Path $ToolsDir -Recurse -Filter "sox.exe" -ErrorAction SilentlyContinue
+    if ($soxExe) {
+        throw "Audit failed: found sox.exe at $($soxExe.FullName)"
+    }
+    $badSsl = Get-ChildItem -Path $ToolsDir -Recurse -File | Where-Object {
+        $_.Name -ieq "libsslMD.dll" -or $_.Name -ieq "libcryptoMD.dll"
+    }
+    if ($badSsl) {
+        throw "Audit failed: found legacy OpenSSL DLL at $($badSsl[0].FullName)"
+    }
+    $ffmpegDir = (Join-Path $ToolsDir "ffmpeg").ToLowerInvariant()
+    $dupAv = Get-ChildItem -Path $ToolsDir -Recurse -File | Where-Object {
+        ($_.Name -match '^(avcodec|avformat|avfilter|avdevice|avutil|swresample|swscale)-\d+\.dll$') -and
+        ($_.DirectoryName.ToLowerInvariant() -ne $ffmpegDir)
+    }
+    if ($dupAv) {
+        throw "Audit failed: duplicate FFmpeg DLL outside tools\ffmpeg\: $($dupAv[0].FullName)"
+    }
+
+    Write-Host "`nSHA-256 verification and security audit passed for all 9 tools + vc_redist.x64.exe!" -ForegroundColor Green
+}
+
+if ($VerifyOnly) {
+    Invoke-VerifyOnly
+    exit 0
+}
+
+function Find-7Zip {
+    $cmd = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        "$env:ProgramFiles\7-Zip\7z.exe",
+        "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { return $c }
+    }
+    return $null
+}
+
+function Find-MSBuild {
+    $cmd = Get-Command "MSBuild.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $found = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" 2>$null | Select-Object -First 1
+        if ($found -and (Test-Path $found)) { return $found }
+    }
+    return $null
+}
+
+function Download-Verified([string]$Url, [string]$OutFile, [string]$ExpectedSha256, [string]$Label) {
+    Write-Host "    Download: $Url" -ForegroundColor DarkGray
+    & curl.exe -fL --retry 3 --progress-bar -o $OutFile $Url
+    if ($LASTEXITCODE -ne 0) {
+        throw "Download failed (curl exit $LASTEXITCODE): $Url"
+    }
+    Assert-FileSha256 $OutFile $ExpectedSha256 $Label
+}
+
+function Extract-Zip([string]$ZipPath, [string]$DestDir) {
+    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
+}
+
+function Extract-7z([string]$SevenZipExe, [string]$ArchivePath, [string]$DestDir) {
+    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    & $SevenZipExe x $ArchivePath "-o$DestDir" -y | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "7-Zip extraction failed on $ArchivePath (exit $LASTEXITCODE)"
+    }
+}
+
+function New-ManifestEntry([string]$Key, $Spec, [string[]]$RelPaths) {
+    $filesArr = @()
+    foreach ($rel in ($RelPaths | Sort-Object -Unique)) {
+        $full = Join-Path $ToolsDir ($rel -replace '/', '\')
+        if (-not (Test-Path $full)) {
+            throw "Expected file missing for manifest ($Key): $full"
+        }
+        $filesArr += [ordered]@{
+            path   = ($rel -replace '\\', '/')
+            sha256 = (Get-Sha256Lower $full)
+            bytes  = (Get-Item $full).Length
+        }
+    }
+    return [ordered]@{
+        version         = $Spec.version
+        license         = $Spec.license
+        source          = $Spec.url
+        source_code_url = $Spec.source_code_url
+        archive_sha256  = $Spec.sha256
+        subdir          = $Spec.subdir
+        files           = $filesArr
+    }
+}
+
+$TempDir = Join-Path $env:TEMP ("nexmux_fetch_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $ToolsDir -Force | Out-Null
+New-Item -ItemType Directory -Path $RedistDir -Force | Out-Null
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+
+$Manifest = [ordered]@{
+    generated_at_utc = (Get-Date).ToUniversalTime().ToString("o")
+    architecture     = $Lock.architecture
+    tools            = [ordered]@{}
+}
+
+$SevenZip = Find-7Zip
+if (-not $SevenZip) {
+    Write-Warning "7z.exe not found. MKVToolNix (.7z) and GPU encoders (.7z) require 7-Zip."
+    Write-Warning "Install it with: winget install --id 7zip.7zip"
+}
+
+try {
+    # Preemptive cleanup of any obsolete remnants (SoX, GPAC OpenSSL, legacy root ffmpeg)
+    $legacySoxDir = Join-Path $ToolsDir "sox"
+    if (Test-Path $legacySoxDir) {
+        Write-Step "Removing legacy SoX (replaced by FFmpeg libsoxr/rubberband)"
+        Remove-Item -Path $legacySoxDir -Recurse -Force
+    }
+    foreach ($legacy in @("ffmpeg.exe", "ffprobe.exe")) {
+        $legacyPath = Join-Path $ToolsDir $legacy
+        if (Test-Path $legacyPath) { Remove-Item -Path $legacyPath -Force }
+    }
+
+    # ------------------------------------------------------------------
+    # 1. FFmpeg + FFprobe (pinned 9.1 win64-gpl-shared)
+    # ------------------------------------------------------------------
+    $ffSpec = $Lock.tools.ffmpeg
+    Write-Step "FFmpeg & FFprobe ($($ffSpec.version))"
+    $FfmpegDir = Join-Path $ToolsDir "ffmpeg"
+    if ($Force -or -not (Test-Path (Join-Path $FfmpegDir "ffmpeg.exe")) -or -not (Test-Path (Join-Path $FfmpegDir "ffprobe.exe"))) {
+        $zip = Join-Path $TempDir "ffmpeg_shared.zip"
+        $ext = Join-Path $TempDir "ffmpeg_shared"
+        Download-Verified $ffSpec.url $zip $ffSpec.sha256 "ffmpeg"
+        Extract-Zip $zip $ext
+        if (Test-Path $FfmpegDir) { Remove-Item -Path $FfmpegDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $FfmpegDir -Force | Out-Null
+        Get-ChildItem -Path $ext -Recurse -File | Where-Object {
+            $_.Name -eq "ffmpeg.exe" -or $_.Name -eq "ffprobe.exe" -or $_.Extension -eq ".dll"
+        } | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path $FfmpegDir $_.Name) -Force
+        }
+    } else {
+        Write-Host "    Already present in tools\ffmpeg (use -Force to re-download)." -ForegroundColor Green
+    }
+    $ffFiles = Get-ChildItem -Path $FfmpegDir -File | ForEach-Object { "ffmpeg/$($_.Name)" }
+    $Manifest.tools["ffmpeg"] = New-ManifestEntry "ffmpeg" $ffSpec $ffFiles
+
+    # ------------------------------------------------------------------
+    # 2. dovi_tool (pinned)
+    # ------------------------------------------------------------------
+    $dvSpec = $Lock.tools.dovi_tool
+    Write-Step "dovi_tool ($($dvSpec.version))"
+    if ($Force -or -not (Test-Path (Join-Path $ToolsDir "dovi_tool.exe"))) {
+        $zip = Join-Path $TempDir "dovi_tool.zip"
+        $ext = Join-Path $TempDir "dovi_tool"
+        Download-Verified $dvSpec.url $zip $dvSpec.sha256 "dovi_tool"
+        Extract-Zip $zip $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "dovi_tool.exe" | Select-Object -First 1
+        Copy-Item $exe.FullName -Destination (Join-Path $ToolsDir "dovi_tool.exe") -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $Manifest.tools["dovi_tool"] = New-ManifestEntry "dovi_tool" $dvSpec @("dovi_tool.exe")
+
+    # ------------------------------------------------------------------
+    # 3. hdr10plus_tool (pinned)
+    # ------------------------------------------------------------------
+    $h10Spec = $Lock.tools.hdr10plus_tool
+    Write-Step "hdr10plus_tool ($($h10Spec.version))"
+    if ($Force -or -not (Test-Path (Join-Path $ToolsDir "hdr10plus_tool.exe"))) {
+        $zip = Join-Path $TempDir "hdr10plus_tool.zip"
+        $ext = Join-Path $TempDir "hdr10plus_tool"
+        Download-Verified $h10Spec.url $zip $h10Spec.sha256 "hdr10plus_tool"
+        Extract-Zip $zip $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "hdr10plus_tool.exe" | Select-Object -First 1
+        Copy-Item $exe.FullName -Destination (Join-Path $ToolsDir "hdr10plus_tool.exe") -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $Manifest.tools["hdr10plus_tool"] = New-ManifestEntry "hdr10plus_tool" $h10Spec @("hdr10plus_tool.exe")
+
+    # ------------------------------------------------------------------
+    # 4. tsMuxeR (pinned)
+    # ------------------------------------------------------------------
+    $tsSpec = $Lock.tools.tsmuxer
+    Write-Step "tsMuxeR ($($tsSpec.version))"
+    if ($Force -or -not (Test-Path (Join-Path $ToolsDir "tsMuxeR.exe"))) {
+        $zip = Join-Path $TempDir "tsmuxer.zip"
+        $ext = Join-Path $TempDir "tsmuxer"
+        Download-Verified $tsSpec.url $zip $tsSpec.sha256 "tsmuxer"
+        Extract-Zip $zip $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "tsMuxeR.exe" | Select-Object -First 1
+        Copy-Item $exe.FullName -Destination (Join-Path $ToolsDir "tsMuxeR.exe") -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $Manifest.tools["tsmuxer"] = New-ManifestEntry "tsmuxer" $tsSpec @("tsMuxeR.exe")
+
+    # ------------------------------------------------------------------
+    # 5. MediaInfo CLI (pinned)
+    # ------------------------------------------------------------------
+    $miSpec = $Lock.tools.mediainfo_cli
+    Write-Step "MediaInfo CLI ($($miSpec.version))"
+    if ($Force -or -not (Test-Path (Join-Path $ToolsDir "MediaInfo.exe"))) {
+        $zip = Join-Path $TempDir "mediainfo_cli.zip"
+        $ext = Join-Path $TempDir "mediainfo_cli"
+        Download-Verified $miSpec.url $zip $miSpec.sha256 "mediainfo_cli"
+        Extract-Zip $zip $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "MediaInfo.exe" | Select-Object -First 1
+        Copy-Item $exe.FullName -Destination (Join-Path $ToolsDir "MediaInfo.exe") -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $miDllPath = Join-Path $ToolsDir "MediaInfo.dll"
+    if (-not $IncludeExtras -and (Test-Path $miDllPath)) {
+        Remove-Item -Path $miDllPath -Force
+    }
+    $Manifest.tools["mediainfo_cli"] = New-ManifestEntry "mediainfo_cli" $miSpec @("MediaInfo.exe")
+
+    # ------------------------------------------------------------------
+    # 6. MKVToolNix (pinned)
+    # ------------------------------------------------------------------
+    $mkvSpec = $Lock.tools.mkvtoolnix
+    Write-Step "MKVToolNix Portable 64-bit ($($mkvSpec.version))"
+    $needMkv = $Force -or -not (Test-Path (Join-Path $ToolsDir "mkvmerge.exe")) -or -not (Test-Path (Join-Path $ToolsDir "mkvextract.exe")) -or -not (Test-Path (Join-Path $ToolsDir "mkvpropedit.exe"))
+    if ($needMkv) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract MKVToolNix (.7z). Install it with: winget install --id 7zip.7zip"
+        }
+        $arch = Join-Path $TempDir "mkvtoolnix.7z"
+        $ext = Join-Path $TempDir "mkvtoolnix"
+        Download-Verified $mkvSpec.url $arch $mkvSpec.sha256 "mkvtoolnix"
+        Extract-7z $SevenZip $arch $ext
+        foreach ($bin in @("mkvmerge.exe", "mkvextract.exe", "mkvpropedit.exe")) {
+            $f = Get-ChildItem -Path $ext -Recurse -Filter $bin | Select-Object -First 1
+            if (-not $f) { throw "$bin not found in MKVToolNix archive" }
+            Copy-Item $f.FullName -Destination (Join-Path $ToolsDir $bin) -Force
+        }
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $Manifest.tools["mkvtoolnix"] = New-ManifestEntry "mkvtoolnix" $mkvSpec @("mkvmerge.exe", "mkvextract.exe", "mkvpropedit.exe")
+
+    # ------------------------------------------------------------------
+    # 7. GPAC / MP4Box minimal (built from v26.07.0 MP4Box_only|x64, zero OpenSSL & zero FFmpeg)
+    # ------------------------------------------------------------------
+    $gpacSpec = $Lock.tools.gpac
+    Write-Step "GPAC / MP4Box minimal ($($gpacSpec.version) - zero OpenSSL)"
+    $GpacDir = Join-Path $ToolsDir "gpac"
+    $Mp4BoxExe = Join-Path $GpacDir "MP4Box.exe"
+    $hasLegacyGpacDlls = (Test-Path $GpacDir) -and ((Get-ChildItem -Path $GpacDir -Filter "*.dll" -ErrorAction SilentlyContinue).Count -gt 0)
+    if ($Force -or $hasLegacyGpacDlls -or -not (Test-Path $Mp4BoxExe)) {
+        $msbuild = Find-MSBuild
+        if (-not $msbuild) {
+            throw "MSBuild.exe (Visual Studio 2022 Build Tools) not found to compile minimal GPAC MP4Box."
+        }
+        $tgz = Join-Path $TempDir "gpac.tar.gz"
+        $srcRoot = Join-Path $TempDir "gpac_src"
+        Download-Verified $gpacSpec.url $tgz $gpacSpec.sha256 "gpac"
+        New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
+        & tar.exe -xzf $tgz -C $srcRoot
+        if ($LASTEXITCODE -ne 0) { throw "tar.gz extraction failed for GPAC" }
+
+        $sln = Get-ChildItem -Path $srcRoot -Recurse -Filter "gpac_mp4box_mini.sln" | Select-Object -First 1
+        if (-not $sln) { throw "gpac_mp4box_mini.sln not found in GPAC sources" }
+
+        Write-Host "    Building with MSBuild (Release - MP4Box_only | x64)..." -ForegroundColor DarkGray
+        & $msbuild $sln.FullName "/p:Configuration=Release - MP4Box_only" "/p:Platform=x64" "/p:PlatformToolset=v143" "/p:WindowsTargetPlatformVersion=10.0" "/m" "/v:minimal" "/nologo"
+        if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild compilation of GPAC MP4Box_only failed (exit $LASTEXITCODE)"
+        }
+
+        $gpacRepoDir = Split-Path -Parent (Split-Path -Parent $sln.DirectoryName)
+        $builtExe = Get-ChildItem -Path (Join-Path $gpacRepoDir "bin") -Recurse -Filter "mp4box.exe" | Where-Object {
+            $_.FullName -match 'x64' -and $_.FullName -match 'MP4Box_only'
+        } | Select-Object -First 1
+        if (-not $builtExe) {
+            $builtExe = Get-ChildItem -Path $gpacRepoDir -Recurse -Filter "mp4box.exe" | Select-Object -First 1
+        }
+        if (-not $builtExe) { throw "Compiled MP4Box.exe not found." }
+
+        if (Test-Path $GpacDir) { Remove-Item -Path $GpacDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $GpacDir -Force | Out-Null
+        Copy-Item $builtExe.FullName -Destination $Mp4BoxExe -Force
+
+        # Smoke test & verify zero OpenSSL/FFmpeg PE imports
+        $imports = Get-PeImports $Mp4BoxExe
+        $badImports = $imports | Where-Object { $_ -match 'ssl|crypto|avcodec|avformat|avutil|gpac' }
+        if ($badImports) {
+            throw "Minimal MP4Box contains unwanted imports: $($badImports -join ', ')"
+        }
+        & $Mp4BoxExe -version | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Smoke check MP4Box.exe -version failed (exit $LASTEXITCODE)" }
+        Write-Host "    Minimal MP4Box.exe ready (size=$([math]::Round((Get-Item $Mp4BoxExe).Length / 1MB, 2)) MB, imports=$($imports -join ', '))" -ForegroundColor Green
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $Manifest.tools["gpac"] = New-ManifestEntry "gpac" $gpacSpec @("gpac/MP4Box.exe")
+
+    # ------------------------------------------------------------------
+    # 8. NVEncC 64-bit (pinned 9.44, shares FFmpeg DLLs from tools\ffmpeg)
+    # ------------------------------------------------------------------
+    $nvSpec = $Lock.tools.nvencc
+    Write-Step "NVEncC 64-bit ($($nvSpec.version) - shares FFmpeg DLLs)"
+    $NvenccDir = Join-Path $ToolsDir "nvencc"
+    if ($Force -or -not (Test-Path (Join-Path $NvenccDir "NVEncC64.exe"))) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract NVEncC (.7z)."
+        }
+        $arch = Join-Path $TempDir "nvencc.7z"
+        $ext = Join-Path $TempDir "nvencc"
+        Download-Verified $nvSpec.url $arch $nvSpec.sha256 "nvencc"
+        Extract-7z $SevenZip $arch $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "NVEncC64.exe" | Select-Object -First 1
+        if (-not $exe) { throw "NVEncC64.exe not found in archive." }
+        if (Test-Path $NvenccDir) { Remove-Item -Path $NvenccDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $NvenccDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $exe.DirectoryName "*") -Destination $NvenccDir -Recurse -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+
+    if (-not $IncludeExtras) {
+        $extraNvenccFiles = @(
+            "HWEncVppPreview.exe",
+            "nvVFXVideoFrameGeneration.dll",
+            "nvngx_vsr.dll",
+            "nvrtc64_112_0.dll",
+            "nvrtc-builtins64_118.dll",
+            "libvship.dll",
+            "libplacebo-387.dll",
+            "nnedi3_weights.bin",
+            "libvmaf.dll",
+            "libass-9.dll",
+            "nvngx_truehdr.dll",
+            "NVCVImage.dll",
+            "NvOFFRUC.dll",
+            "NVEncNVSDKNGX.dll",
+            "NVEncNVOFFRUC.dll",
+            "NVVideoEffects.dll"
+        )
+        foreach ($f in $extraNvenccFiles) {
+            $p = Join-Path $NvenccDir $f
+            if (Test-Path $p) { Remove-Item -Path $p -Force }
+        }
+    }
+    # Always remove duplicate FFmpeg DLLs (kept in tools\ffmpeg) and redundant VC++ DLLs (installed via vc_redist)
+    Get-ChildItem -Path $NvenccDir -File | Where-Object {
+        $_.Name -match '^(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)-\d+\.dll$' -or
+        $_.Name -in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    } | Remove-Item -Force
+
+    # Smoke test NVEncC64 with tools\ffmpeg on PATH
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$FfmpegDir;$oldPath"
+        & (Join-Path $NvenccDir "NVEncC64.exe") --check-avversion | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check NVEncC64 --check-avversion with shared FFmpeg DLLs failed (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    $nvFiles = Get-ChildItem -Path $NvenccDir -File | ForEach-Object { "nvencc/$($_.Name)" }
+    $Manifest.tools["nvencc"] = New-ManifestEntry "nvencc" $nvSpec $nvFiles
+
+    # ------------------------------------------------------------------
+    # 8b. QSVEncC 64-bit (Intel Arc / QuickSync, pinned 8.40, shares FFmpeg DLLs)
+    # ------------------------------------------------------------------
+    $qsvSpec = $Lock.tools.qsvencc
+    Write-Step "QSVEncC 64-bit ($($qsvSpec.version) - Intel Arc / QuickSync, shares FFmpeg DLLs)"
+    $QsvenccDir = Join-Path $ToolsDir "qsvencc"
+    if ($Force -or -not (Test-Path (Join-Path $QsvenccDir "QSVEncC64.exe"))) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract QSVEncC (.7z)."
+        }
+        $arch = Join-Path $TempDir "qsvencc.7z"
+        $ext = Join-Path $TempDir "qsvencc"
+        Download-Verified $qsvSpec.url $arch $qsvSpec.sha256 "qsvencc"
+        Extract-7z $SevenZip $arch $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "QSVEncC64.exe" | Select-Object -First 1
+        if (-not $exe) { throw "QSVEncC64.exe not found in archive." }
+        if (Test-Path $QsvenccDir) { Remove-Item -Path $QsvenccDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $QsvenccDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $exe.DirectoryName "*") -Destination $QsvenccDir -Recurse -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+
+    if (-not $IncludeExtras) {
+        # Keep Intel oneVPL / MediaSDK runtime DLLs intact; remove optional VPP/AI/preview extras.
+        $extraQsvenccFiles = @(
+            "HWEncVppPreview.exe",
+            "libvship.dll",
+            "libplacebo-387.dll",
+            "nnedi3_weights.bin",
+            "libvmaf.dll",
+            "libass-9.dll"
+        )
+        foreach ($f in $extraQsvenccFiles) {
+            $p = Join-Path $QsvenccDir $f
+            if (Test-Path $p) { Remove-Item -Path $p -Force }
+        }
+        # OpenVINO & TBB DLLs (~194 MB) are optional AI VPP filter runtimes not used by NexusMuxer.
+        Get-ChildItem -Path $QsvenccDir -File | Where-Object {
+            $_.Name -like "openvino*.dll" -or $_.Name -ieq "tbb12.dll"
+        } | Remove-Item -Force
+    }
+    # Always remove duplicate FFmpeg DLLs (kept in tools\ffmpeg) and redundant VC++ DLLs (installed via vc_redist)
+    Get-ChildItem -Path $QsvenccDir -File | Where-Object {
+        $_.Name -match '^(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)-\d+\.dll$' -or
+        $_.Name -in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    } | Remove-Item -Force
+
+    # Smoke test QSVEncC64 with tools\ffmpeg on PATH
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$FfmpegDir;$oldPath"
+        & (Join-Path $QsvenccDir "QSVEncC64.exe") --check-avversion | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check QSVEncC64 --check-avversion with shared FFmpeg DLLs failed (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    $qsvFiles = Get-ChildItem -Path $QsvenccDir -File | ForEach-Object { "qsvencc/$($_.Name)" }
+    $Manifest.tools["qsvencc"] = New-ManifestEntry "qsvencc" $qsvSpec $qsvFiles
+
+    # ------------------------------------------------------------------
+    # 8c. VCEEncC 64-bit (AMD Radeon / VCN / AMF, pinned 9.25, shares FFmpeg DLLs)
+    # ------------------------------------------------------------------
+    $vceSpec = $Lock.tools.vceencc
+    Write-Step "VCEEncC 64-bit ($($vceSpec.version) - AMD Radeon / VCN, shares FFmpeg DLLs)"
+    $VceenccDir = Join-Path $ToolsDir "vceencc"
+    if ($Force -or -not (Test-Path (Join-Path $VceenccDir "VCEEncC64.exe"))) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract VCEEncC (.7z)."
+        }
+        $arch = Join-Path $TempDir "vceencc.7z"
+        $ext = Join-Path $TempDir "vceencc"
+        Download-Verified $vceSpec.url $arch $vceSpec.sha256 "vceencc"
+        Extract-7z $SevenZip $arch $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "VCEEncC64.exe" | Select-Object -First 1
+        if (-not $exe) { throw "VCEEncC64.exe not found in archive." }
+        if (Test-Path $VceenccDir) { Remove-Item -Path $VceenccDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $VceenccDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $exe.DirectoryName "*") -Destination $VceenccDir -Recurse -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+
+    if (-not $IncludeExtras) {
+        # Keep AMD AMF runtime DLLs intact; remove optional VPP/AI/preview extras.
+        $extraVceenccFiles = @(
+            "HWEncVppPreview.exe",
+            "libvship.dll",
+            "libplacebo-387.dll",
+            "nnedi3_weights.bin",
+            "libvmaf.dll",
+            "libass-9.dll"
+        )
+        foreach ($f in $extraVceenccFiles) {
+            $p = Join-Path $VceenccDir $f
+            if (Test-Path $p) { Remove-Item -Path $p -Force }
+        }
+        # ONNX Runtime DLLs (~16 MB) are optional AI VPP filter runtimes not used by NexusMuxer.
+        Get-ChildItem -Path $VceenccDir -File | Where-Object {
+            $_.Name -like "onnxruntime*.dll"
+        } | Remove-Item -Force
+    }
+    # Always remove duplicate FFmpeg DLLs (kept in tools\ffmpeg) and redundant VC++ DLLs (installed via vc_redist)
+    Get-ChildItem -Path $VceenccDir -File | Where-Object {
+        $_.Name -match '^(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)-\d+\.dll$' -or
+        $_.Name -in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    } | Remove-Item -Force
+
+    # Smoke test VCEEncC64 with tools\ffmpeg on PATH
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$FfmpegDir;$oldPath"
+        & (Join-Path $VceenccDir "VCEEncC64.exe") --check-avversion | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check VCEEncC64 --check-avversion with shared FFmpeg DLLs failed (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    $vceFiles = Get-ChildItem -Path $VceenccDir -File | ForEach-Object { "vceencc/$($_.Name)" }
+    $Manifest.tools["vceencc"] = New-ManifestEntry "vceencc" $vceSpec $vceFiles
+
+    # ------------------------------------------------------------------
+    # 9. SubtitleEdit CLI / SeConv 64-bit (pinned)
+    # ------------------------------------------------------------------
+    $seSpec = $Lock.tools.subtitleedit_seconv
+    Write-Step "SubtitleEdit CLI / SeConv 64-bit ($($seSpec.version))"
+    $SeDir = Join-Path $ToolsDir "subtitleedit"
+    if ($Force -or -not (Test-Path (Join-Path $SeDir "seconv.exe"))) {
+        $zip = Join-Path $TempDir "seconv.zip"
+        $ext = Join-Path $TempDir "seconv"
+        Download-Verified $seSpec.url $zip $seSpec.sha256 "subtitleedit_seconv"
+        Extract-Zip $zip $ext
+        $exe = Get-ChildItem -Path $ext -Recurse -Filter "seconv.exe" | Select-Object -First 1
+        if (-not $exe) { throw "seconv.exe not found in archive." }
+        if (Test-Path $SeDir) { Remove-Item -Path $SeDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $SeDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $exe.DirectoryName "*") -Destination $SeDir -Recurse -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+    $seFiles = Get-ChildItem -Path $SeDir -File | ForEach-Object { "subtitleedit/$($_.Name)" }
+    $Manifest.tools["subtitleedit_seconv"] = New-ManifestEntry "subtitleedit_seconv" $seSpec $seFiles
+
+    # ------------------------------------------------------------------
+    # 10. Microsoft Visual C++ 2015-2022 Redistributable (x64)
+    # ------------------------------------------------------------------
+    $vcSpec = $Lock.redist.vc_redist_x64
+    Write-Step "Microsoft Visual C++ Redistributable x64 ($($vcSpec.version))"
+    $VcExe = Join-Path $RedistDir "vc_redist.x64.exe"
+    $needVc = $Force -or -not (Test-Path $VcExe)
+    if (-not $needVc) {
+        if ((Get-Sha256Lower $VcExe) -ne $vcSpec.sha256.ToLowerInvariant()) {
+            $needVc = $true
+        }
+    }
+    if ($needVc) {
+        Download-Verified $vcSpec.url $VcExe $vcSpec.sha256 "vc_redist.x64.exe"
+    } else {
+        Write-Host "    Already present in packaging\redist\vc_redist.x64.exe (SHA-256 OK)." -ForegroundColor Green
+    }
+    $sig = Get-AuthenticodeSignature -FilePath $VcExe
+    if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "Microsoft Corporation") {
+        throw "Invalid Microsoft digital signature for vc_redist.x64.exe: Status=$($sig.Status)"
+    }
+
+    # Save complete manifest with SHA-256 hashes of all installed files
+    $manifestPath = Join-Path $ToolsDir "tools-manifest.json"
+    $Manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $manifestPath -Encoding UTF8
+
+    Invoke-VerifyOnly
+    Write-Host "`nDone! Tools directory ready at: $ToolsDir" -ForegroundColor Green
+    Write-Host "Now run: cargo run --bin nexmux -- doctor --no-system-path" -ForegroundColor Yellow
+}
+finally {
+    if (Test-Path $TempDir) {
+        Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

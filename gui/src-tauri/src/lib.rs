@@ -1,0 +1,622 @@
+mod ipc_client;
+
+use ipc_client::{DaemonConnectionInfo, IpcClientManager, IpcCommandError};
+use nexusmuxer_protocol::{
+    IpcMethod, IpcResult, JobSpec, IPC_NAMED_PIPE, PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use tauri::window::{ProgressBarState, ProgressBarStatus};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, Theme, WindowEvent};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppMeta {
+    pub app_version: String,
+    pub protocol_version: String,
+    pub pipe_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub language: Option<String>,
+    pub theme: String,
+    pub settings_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppSettingsInput {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowPlacement {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+#[derive(Default)]
+struct WindowPlacementState(Mutex<Option<WindowPlacement>>);
+
+fn normalize_supported_theme(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" => Some("system"),
+        "dark" => Some("dark"),
+        "light" => Some("light"),
+        _ => None,
+    }
+}
+
+fn theme_pref_to_tauri(theme: &str) -> Option<Theme> {
+    match theme {
+        "dark" => Some(Theme::Dark),
+        "light" => Some(Theme::Light),
+        _ => None,
+    }
+}
+
+fn read_settings_map(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) {
+            return map;
+        }
+    }
+    serde_json::Map::new()
+}
+
+fn write_settings_map(
+    path: &Path,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create settings directory: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(obj.clone()))
+        .map_err(|e| format!("Failed to serialize settings JSON: {e}"))?;
+    let part_path = path.with_file_name("settings.part.json");
+    std::fs::write(&part_path, json)
+        .map_err(|e| format!("Failed to write temporary settings file: {e}"))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&part_path, path)
+        .map_err(|e| format!("Failed to commit settings file: {e}"))?;
+    Ok(())
+}
+
+fn load_window_placement() -> Option<WindowPlacement> {
+    let path = resolve_settings_file_path();
+    let map = read_settings_map(&path);
+    let val = map.get("window")?;
+    serde_json::from_value::<WindowPlacement>(val.clone()).ok()
+}
+
+fn save_window_placement(placement: &WindowPlacement) {
+    let path = resolve_settings_file_path();
+    let mut map = read_settings_map(&path);
+    if let Ok(val) = serde_json::to_value(placement) {
+        map.insert("window".to_string(), val);
+        let _ = write_settings_map(&path, &map);
+    }
+}
+
+fn is_placement_visible(window: &tauri::WebviewWindow, p: &WindowPlacement) -> bool {
+    if p.width < 800 || p.height < 500 {
+        return false;
+    }
+    let Ok(monitors) = window.available_monitors() else {
+        return false;
+    };
+    let wx1 = p.x as i64;
+    let wy1 = p.y as i64;
+    let wx2 = wx1 + p.width as i64;
+    let wy2 = wy1 + p.height as i64;
+
+    for mon in monitors {
+        let pos = mon.position();
+        let size = mon.size();
+        let mx1 = pos.x as i64;
+        let my1 = pos.y as i64;
+        let mx2 = mx1 + size.width as i64;
+        let my2 = my1 + size.height as i64;
+
+        let overlap_w = (wx2.min(mx2) - wx1.max(mx1)).max(0);
+        let overlap_h = (wy2.min(my2) - wy1.max(my1)).max(0);
+        if overlap_w >= 80 && overlap_h >= 80 {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_supported_language(raw: &str) -> Option<&'static str> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean == "it" || clean == "italian" || clean.starts_with("it-") || clean.starts_with("it_") {
+        return Some("it");
+    }
+    if clean == "en" || clean == "english" || clean.starts_with("en-") || clean.starts_with("en_") {
+        return Some("en");
+    }
+    if clean == "es" || clean == "spanish" || clean.starts_with("es-") || clean.starts_with("es_") {
+        return Some("es");
+    }
+    if clean == "fr" || clean == "french" || clean.starts_with("fr-") || clean.starts_with("fr_") {
+        return Some("fr");
+    }
+    if clean == "pt"
+        || clean == "portuguese"
+        || clean == "brazilianportuguese"
+        || clean.starts_with("pt-")
+        || clean.starts_with("pt_")
+    {
+        return Some("pt");
+    }
+    if clean == "zh"
+        || clean == "chinese"
+        || clean == "chinesesimplified"
+        || clean.starts_with("zh-")
+        || clean.starts_with("zh_")
+    {
+        return Some("zh");
+    }
+    if clean == "de" || clean == "german" || clean.starts_with("de-") || clean.starts_with("de_") {
+        return Some("de");
+    }
+    if clean == "ru" || clean == "russian" || clean.starts_with("ru-") || clean.starts_with("ru_") {
+        return Some("ru");
+    }
+    None
+}
+
+fn resolve_settings_file_path() -> PathBuf {
+    if let Some(data_dir) = nexusmuxer_win32::default_data_dir() {
+        return data_dir.join("settings.json");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("settings.json");
+        }
+    }
+    PathBuf::from("settings.json")
+}
+
+fn read_installer_default_language() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("default-language.txt"));
+        }
+    }
+    for install_dir in nexusmuxer_win32::default_install_dirs() {
+        candidates.push(install_dir.join("default-language.txt"));
+    }
+
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Some(code) = normalize_supported_language(&raw) {
+                return Some(code.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn get_app_settings() -> AppSettings {
+    let settings_path = resolve_settings_file_path();
+    let map = read_settings_map(&settings_path);
+    let mut language: Option<String> = map
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_supported_language)
+        .map(ToString::to_string);
+
+    if language.is_none() {
+        language = read_installer_default_language();
+    }
+
+    let theme = map
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_supported_theme)
+        .unwrap_or("system")
+        .to_string();
+
+    AppSettings {
+        language,
+        theme,
+        settings_path: settings_path.display().to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> {
+    let settings_path = resolve_settings_file_path();
+    let mut obj = read_settings_map(&settings_path);
+
+    if let Some(raw_lang) = &settings.language {
+        let norm_lang = normalize_supported_language(raw_lang)
+            .ok_or_else(|| format!("Unsupported language code: '{raw_lang}'"))?;
+        obj.insert(
+            "language".to_string(),
+            serde_json::Value::String(norm_lang.to_string()),
+        );
+    }
+
+    if let Some(raw_theme) = &settings.theme {
+        let norm_theme = normalize_supported_theme(raw_theme)
+            .ok_or_else(|| format!("Unsupported theme value: '{raw_theme}'"))?;
+        obj.insert(
+            "theme".to_string(),
+            serde_json::Value::String(norm_theme.to_string()),
+        );
+    }
+
+    write_settings_map(&settings_path, &obj)?;
+
+    let mut language = obj
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_supported_language)
+        .map(ToString::to_string);
+    if language.is_none() {
+        language = read_installer_default_language();
+    }
+    let theme = obj
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_supported_theme)
+        .unwrap_or("system")
+        .to_string();
+
+    Ok(AppSettings {
+        language,
+        theme,
+        settings_path: settings_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn set_taskbar_progress(
+    window: tauri::WebviewWindow,
+    status: String,
+    progress: Option<u64>,
+) -> Result<(), String> {
+    let pb_status = match status.trim().to_ascii_lowercase().as_str() {
+        "normal" => ProgressBarStatus::Normal,
+        "indeterminate" => ProgressBarStatus::Indeterminate,
+        "paused" => ProgressBarStatus::Paused,
+        "error" => ProgressBarStatus::Error,
+        _ => ProgressBarStatus::None,
+    };
+    let clamped = progress.map(|p| p.min(100));
+    let state = ProgressBarState {
+        status: Some(pb_status),
+        progress: if matches!(pb_status, ProgressBarStatus::None | ProgressBarStatus::Indeterminate)
+        {
+            None
+        } else {
+            clamped
+        },
+    };
+    window.set_progress_bar(state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
+    let norm = normalize_supported_theme(&theme).unwrap_or("system");
+    window
+        .set_theme(theme_pref_to_tauri(norm))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_app_meta() -> AppMeta {
+    AppMeta {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION.to_string(),
+        pipe_name: IPC_NAMED_PIPE.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn ipc_connect_or_start(
+    app: AppHandle,
+    state: State<'_, Arc<IpcClientManager>>,
+) -> Result<DaemonConnectionInfo, IpcCommandError> {
+    state.connect_or_start(&app).await
+}
+
+#[tauri::command]
+async fn ipc_reconnect(
+    app: AppHandle,
+    state: State<'_, Arc<IpcClientManager>>,
+) -> Result<DaemonConnectionInfo, IpcCommandError> {
+    state.reconnect(&app).await
+}
+
+#[tauri::command]
+async fn ipc_call(
+    app: AppHandle,
+    state: State<'_, Arc<IpcClientManager>>,
+    method: IpcMethod,
+) -> Result<IpcResult, IpcCommandError> {
+    state.call(&app, method).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplorerOpenError {
+    pub code: &'static str,
+    pub path: String,
+    pub message: String,
+}
+
+enum ExplorerTarget {
+    SelectFile(String),
+    OpenDir(String),
+}
+
+fn strip_extended_prefix(raw: &str) -> String {
+    let normalized = raw.replace('/', r"\");
+    if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+fn resolve_existing_for_explorer(path: &Path) -> Option<String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(strip_extended_prefix(&canon.to_string_lossy()));
+    }
+    if path.is_absolute() && path.exists() {
+        return Some(strip_extended_prefix(&path.to_string_lossy()));
+    }
+    None
+}
+
+#[tauri::command]
+fn open_path_in_explorer(path: String) -> Result<(), ExplorerOpenError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(ExplorerOpenError {
+            code: "PATH_UNREACHABLE",
+            path,
+            message: "Destination folder is currently unreachable.".to_string(),
+        });
+    }
+
+    let normalized_input = trimmed.replace('/', r"\");
+    let target = Path::new(&normalized_input);
+
+    let resolved = if target.is_file() {
+        resolve_existing_for_explorer(target).map(ExplorerTarget::SelectFile)
+    } else if target.is_dir() {
+        resolve_existing_for_explorer(target).map(ExplorerTarget::OpenDir)
+    } else if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && parent.is_dir() {
+            resolve_existing_for_explorer(parent).map(ExplorerTarget::OpenDir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let Some(explorer_target) = resolved else {
+        return Err(ExplorerOpenError {
+            code: "PATH_UNREACHABLE",
+            path: normalized_input.clone(),
+            message: format!("Destination folder is currently unreachable: {normalized_input}"),
+        });
+    };
+
+    let mut cmd = Command::new("explorer.exe");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        match explorer_target {
+            ExplorerTarget::SelectFile(file_path) => {
+                let safe_path = file_path.replace('"', "");
+                cmd.raw_arg(format!("/select,\"{safe_path}\""));
+            }
+            ExplorerTarget::OpenDir(dir_path) => {
+                let safe_path = dir_path.replace('"', "");
+                if safe_path.ends_with('\\') && !safe_path.contains(' ') {
+                    cmd.raw_arg(safe_path);
+                } else {
+                    let trimmed_dir = safe_path.trim_end_matches('\\');
+                    cmd.raw_arg(format!("\"{trimmed_dir}\""));
+                }
+            }
+        }
+        cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
+    }
+
+    #[cfg(not(windows))]
+    {
+        match explorer_target {
+            ExplorerTarget::SelectFile(file_path) => {
+                cmd.arg(format!("/select,{file_path}"));
+            }
+            ExplorerTarget::OpenDir(dir_path) => {
+                cmd.arg(dir_path);
+            }
+        }
+    }
+
+    cmd.spawn().map_err(|e| ExplorerOpenError {
+        code: "SPAWN_FAILED",
+        path: normalized_input,
+        message: format!("Failed to open File Explorer: {e}"),
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_job_spec_file(path: String, spec: JobSpec) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&spec)
+        .map_err(|e| format!("Failed to serialize JobSpec: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write file '{path}': {e}"))
+}
+
+#[tauri::command]
+fn load_job_spec_file(path: String) -> Result<JobSpec, String> {
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read file '{path}': {e}"))?;
+    serde_json::from_str::<JobSpec>(&raw)
+        .map_err(|e| format!("Invalid JobSpec JSON file: {e}"))
+}
+
+#[tauri::command]
+async fn shutdown_owned_daemon(
+    state: State<'_, Arc<IpcClientManager>>,
+    force: bool,
+) -> Result<bool, String> {
+    state.shutdown_owned_daemon_if_idle(force).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Session mutex held for the lifetime of the GUI: the Inno Setup installer/uninstaller
+    // uses it to detect an open window (the daemon uses APP_MUTEX_NAME).
+    let _gui_mutex = nexusmuxer_win32::Win32AppMutex::acquire(nexusmuxer_protocol::GUI_MUTEX_NAME).ok();
+
+    let ipc_manager = Arc::new(IpcClientManager::default());
+    let placement_state = Arc::new(WindowPlacementState::default());
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(ipc_manager)
+        .manage(placement_state)
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let settings = get_app_settings();
+                let _ = win.set_theme(theme_pref_to_tauri(&settings.theme));
+
+                if let Some(p) = load_window_placement() {
+                    if is_placement_visible(&win, &p) {
+                        let _ = win.set_size(PhysicalSize::new(p.width, p.height));
+                        let _ = win.set_position(PhysicalPosition::new(p.x, p.y));
+                        if p.maximized {
+                            let _ = win.maximize();
+                        }
+                        let st = app.state::<Arc<WindowPlacementState>>();
+                        if let Ok(mut guard) = st.0.lock() {
+                            *guard = Some(p);
+                        };
+                    }
+                }
+
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        return;
+                    }
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let st = window.state::<Arc<WindowPlacementState>>();
+                    if let Ok(mut guard) = st.0.lock() {
+                        if is_max {
+                            if let Some(existing) = guard.as_mut() {
+                                existing.maximized = true;
+                            }
+                        } else if let (Ok(pos), Ok(size)) =
+                            (window.outer_position(), window.inner_size())
+                        {
+                            if size.width >= 800 && size.height >= 500 {
+                                *guard = Some(WindowPlacement {
+                                    x: pos.x,
+                                    y: pos.y,
+                                    width: size.width,
+                                    height: size.height,
+                                    maximized: false,
+                                });
+                            }
+                        }
+                    };
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    let st = window.state::<Arc<WindowPlacementState>>();
+                    let to_save = if let Ok(guard) = st.0.lock() {
+                        guard.clone()
+                    } else {
+                        None
+                    };
+                    let final_placement = to_save.or_else(|| {
+                        if window.is_minimized().unwrap_or(false) {
+                            return None;
+                        }
+                        let is_max = window.is_maximized().unwrap_or(false);
+                        let pos = window.outer_position().ok()?;
+                        let size = window.inner_size().ok()?;
+                        if size.width >= 800 && size.height >= 500 {
+                            Some(WindowPlacement {
+                                x: pos.x,
+                                y: pos.y,
+                                width: size.width,
+                                height: size.height,
+                                maximized: is_max,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(p) = final_placement {
+                        save_window_placement(&p);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_meta,
+            get_app_settings,
+            save_app_settings,
+            set_taskbar_progress,
+            set_window_theme,
+            ipc_connect_or_start,
+            ipc_reconnect,
+            ipc_call,
+            open_path_in_explorer,
+            save_job_spec_file,
+            load_job_spec_file,
+            shutdown_owned_daemon,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Failed to initialize NexusMuxer Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let mgr = Arc::clone(app_handle.state::<Arc<IpcClientManager>>().inner());
+            tauri::async_runtime::block_on(async move {
+                let _ = mgr.shutdown_owned_daemon_if_idle(false).await;
+            });
+        }
+    });
+}

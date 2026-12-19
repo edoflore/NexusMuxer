@@ -1,0 +1,48 @@
+NexusMuxer (NexMux) - Written Offer for Corresponding Source Code
+==================================================================
+
+This distribution of NexusMuxer bundles unmodified open-source binary tools under
+GNU GPL / LGPL licenses inside the isolated `tools\` directory.
+
+In compliance with GNU GPL v2.0 (Section 3(b)), GNU GPL v3.0 (Section 6(b)), and
+GNU LGPL v2.1 (Section 6(a)), the NexusMuxer Project hereby offers to provide
+any third party, for a period of at least three (3) years from the date of this
+distribution, a complete machine-readable copy of the corresponding source code
+for all GPL/LGPL components included in this release, at no charge beyond the
+cost of physically performing source distribution (or free via network download
+from the upstream repositories listed below).
+
+Pinned GPL / LGPL Components in NexusMuxer v0.7.1
+-------------------------------------------------
+
+1. FFmpeg & FFprobe (version n9.1-7-gb19b76de55)
+   - License: GNU General Public License v3.0 (GPL-3.0) — see `GPL-3.0.txt`
+   - Upstream Source Code:
+     https://git.ffmpeg.org/gitweb/ffmpeg.git (commit b19b76de55)
+     https://ffmpeg.org/releases/
+   - Build Scripts & Configuration:
+     https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45
+
+2. MKVToolNix (version 104.0)
+   - License: GNU General Public License v2.0 (GPL-2.0) — see `GPL-2.0.txt`
+   - Upstream Source Code:
+     https://mkvtoolnix.download/sources/mkvtoolnix-104.0.tar.xz
+     https://gitlab.com/mbunkus/mkvtoolnix/-/tags/release-104.0
+
+3. SubtitleEdit CLI / SeConv (version v5.4.0)
+   - License: GNU General Public License v3.0 (GPL-3.0) — see `GPL-3.0.txt`
+   - Upstream Source Code:
+     https://github.com/SubtitleEdit/subtitleedit/archive/refs/tags/v5.4.0.tar.gz
+
+4. GPAC / MP4Box (version v26.07.0, built unmodified using `build/msvc14/gpac_mp4box_mini.sln`,
+   configuration `Release - MP4Box_only|x64`)
+   - License: GNU Lesser General Public License v2.1 (LGPL-2.1) — see `LGPL-2.1.txt`
+   - Upstream Source Code:
+     https://github.com/gpac/gpac/archive/refs/tags/v26.07.0.tar.gz
+
+How to Request Source Code
+--------------------------
+If any upstream URL becomes unavailable, you may request the archived
+corresponding source code package directly through the NexusMuxer project
+issue tracker / repository release channels, referencing "NexusMuxer v0.7.1
+Corresponding Source Offer".

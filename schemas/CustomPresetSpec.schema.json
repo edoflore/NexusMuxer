@@ -1,0 +1,557 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CustomPresetSpec",
+  "description": "Declarative definition of a custom Smart Preset saved by the user in `%AppData%\\NexusMuxer\\presets\\<id>.json`.",
+  "type": "object",
+  "required": [
+    "audio_rule",
+    "description",
+    "id",
+    "name",
+    "subtitle_rule",
+    "video_rule"
+  ],
+  "properties": {
+    "audio_rule": {
+      "$ref": "#/definitions/CustomAudioRule"
+    },
+    "description": {
+      "type": "string"
+    },
+    "drop_commentary": {
+      "default": true,
+      "type": "boolean"
+    },
+    "id": {
+      "description": "Unique lowercase identifier (allowed characters: `a-z`, `0-9`, `_`, `-`).",
+      "type": "string"
+    },
+    "is_demux": {
+      "description": "If true, generates a `JobOutputMode::Demux` targeting the output directory.",
+      "default": false,
+      "type": "boolean"
+    },
+    "keep_attachments": {
+      "default": false,
+      "type": "boolean"
+    },
+    "keep_chapters": {
+      "default": true,
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    },
+    "preferred_languages": {
+      "description": "Default languages for this preset (used when the request does not specify others).",
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "subtitle_rule": {
+      "$ref": "#/definitions/CustomSubtitleRule"
+    },
+    "target_container": {
+      "description": "Final container in Mux mode (e.g. `matroska`, `mp4`, `mpeg_ts`); ignored if `is_demux: true`.",
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ContainerFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "target_hint": {
+      "default": "",
+      "type": "string"
+    },
+    "verify_output": {
+      "default": true,
+      "type": "boolean"
+    },
+    "video_rule": {
+      "$ref": "#/definitions/CustomVideoRule"
+    }
+  },
+  "definitions": {
+    "ContainerFormat": {
+      "type": "string",
+      "enum": [
+        "matroska",
+        "web_m",
+        "mp4",
+        "mov",
+        "mpeg_ts",
+        "m2ts",
+        "avi",
+        "mpeg_ps",
+        "bluray_playlist",
+        "raw_hevc",
+        "raw_avc",
+        "raw_av1",
+        "raw_audio",
+        "subtitle_file",
+        "dolby_vision_rpu",
+        "hdr10_plus_json",
+        "chapters_file",
+        "unknown"
+      ]
+    },
+    "CustomAudioRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_copy_only"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_codec"
+          ],
+          "properties": {
+            "bitrate_kbps": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_convert_dts"
+              ]
+            },
+            "target_codec": {
+              "$ref": "#/definitions/TargetAudioCodec"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_codec"
+          ],
+          "properties": {
+            "bitrate_kbps": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_convert_all"
+              ]
+            },
+            "target_codec": {
+              "$ref": "#/definitions/TargetAudioCodec"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop_all"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CustomSubtitleRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_copy_all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_text_only"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "target_format"
+          ],
+          "properties": {
+            "fix_common_errors": {
+              "default": true,
+              "type": "boolean"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "keep_preferred_ocr_graphical"
+              ]
+            },
+            "target_format": {
+              "$ref": "#/definitions/TargetSubtitleFormat"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop_all"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CustomVideoRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "copy"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "drop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "convert_dv7_to81"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "strip_dv_to_hdr10"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "strip_hdr10_plus"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "enum": [
+                "convert_hdr10_plus_to_dv81"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "codec",
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "bit_depth": {
+              "default": 10,
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "codec": {
+              "$ref": "#/definitions/TargetVideoCodec"
+            },
+            "preserve_dynamic_hdr": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "qvbr": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "transcode_nv_enc_c"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Vendor-agnostic GPU transcode rule (supports NVIDIA NVEncC, Intel QSVEncC, AMD VCEEncC, and FFmpeg).",
+          "type": "object",
+          "required": [
+            "codec",
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "description": "None = auto-select best detected GPU encoder (NVEncC / QSVEncC / VCEEncC).",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/VideoEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bit_depth": {
+              "default": 10,
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "codec": {
+              "$ref": "#/definitions/TargetVideoCodec"
+            },
+            "preserve_dynamic_hdr": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "transcode_gpu"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "TargetAudioCodec": {
+      "type": "string",
+      "enum": [
+        "eac3",
+        "ac3",
+        "aac",
+        "flac",
+        "alac",
+        "pcm_s24le",
+        "pcm_s16le",
+        "wav_s24le",
+        "wav_s16le",
+        "opus"
+      ]
+    },
+    "TargetSubtitleFormat": {
+      "type": "string",
+      "enum": [
+        "srt",
+        "ass",
+        "web_vtt"
+      ]
+    },
+    "TargetVideoCodec": {
+      "type": "string",
+      "enum": [
+        "hevc",
+        "av1",
+        "h264"
+      ]
+    },
+    "VideoEncoderBackend": {
+      "oneOf": [
+        {
+          "description": "Preferred for NVIDIA: uses NVEncC64 with native DV RPU + HDR10+ + CUDA filter support.",
+          "type": "string",
+          "enum": [
+            "nv_enc_c"
+          ]
+        },
+        {
+          "description": "NVIDIA alternative via FFmpeg (`-hwaccel cuda` + `hevc_nvenc`/`av1_nvenc`/`h264_nvenc`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_nvenc"
+          ]
+        },
+        {
+          "description": "Preferred for Intel Arc / QuickSync: uses QSVEncC64 with native DV RPU + HDR10+ support.",
+          "type": "string",
+          "enum": [
+            "qsv_enc_c"
+          ]
+        },
+        {
+          "description": "Intel alternative via FFmpeg (`hevc_qsv`/`av1_qsv`/`h264_qsv`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_qsv"
+          ]
+        },
+        {
+          "description": "Preferred for AMD Radeon / VCN: uses VCEEncC64 with native DV RPU + HDR10+ support.",
+          "type": "string",
+          "enum": [
+            "vce_enc_c"
+          ]
+        },
+        {
+          "description": "AMD alternative via FFmpeg (`hevc_amf`/`av1_amf`/`h264_amf`).",
+          "type": "string",
+          "enum": [
+            "ffmpeg_amf"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,415 @@
+use nexusmuxer_protocol::{ToolBinaryInfo, ToolKind, ToolSource, ToolchainStatus};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct ToolchainConfig {
+    /// Dedicated portable tools directory (e.g. `<exe_dir>\tools` or `<install_dir>\tools`).
+    pub portable_tools_dir: Option<PathBuf>,
+    /// Explicit per-binary path overrides (from user settings).
+    pub overrides: HashMap<ToolKind, PathBuf>,
+    /// If true, searches Windows PATH when a tool is not present locally.
+    pub allow_system_path: bool,
+}
+
+impl Default for ToolchainConfig {
+    fn default() -> Self {
+        let portable_tools_dir = detect_portable_tools_dir();
+
+        Self {
+            portable_tools_dir,
+            overrides: HashMap::new(),
+            allow_system_path: true,
+        }
+    }
+}
+
+/// Detects the `tools` directory next to the executable (`<exe_dir>\tools`),
+/// one level up (`<install_dir>\tools` when the executable is in `<install_dir>\bin`),
+/// or two levels up in development layout (`target\{debug|release}\nexusmuxer.exe` -> `<repo>\tools`).
+fn detect_portable_tools_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+
+    let direct = exe_dir.join("tools");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+
+    if let Some(parent_dir) = exe_dir.parent() {
+        let sibling = parent_dir.join("tools");
+        if sibling.is_dir() {
+            return Some(sibling);
+        }
+        if let Some(grand_parent) = parent_dir.parent() {
+            let repo_tools = grand_parent.join("tools");
+            if repo_tools.is_dir() {
+                return Some(repo_tools);
+            }
+        }
+    }
+
+    Some(direct)
+}
+
+pub struct ToolchainManager {
+    config: ToolchainConfig,
+}
+
+impl ToolchainManager {
+    pub fn new(config: ToolchainConfig) -> Self {
+        Self { config }
+    }
+
+    /// Scans all supported tools in parallel and queries their versions.
+    pub async fn inspect(&self) -> ToolchainStatus {
+        let mut search_dirs = Vec::new();
+        if let Some(dir) = &self.config.portable_tools_dir {
+            search_dirs.push(dir.clone());
+        }
+        for local in nexusmuxer_win32::default_install_dirs() {
+            let local_tools = local.join("tools");
+            if !search_dirs.contains(&local_tools) {
+                search_dirs.push(local_tools);
+            }
+        }
+
+        let mut handles = Vec::with_capacity(ToolKind::ALL.len());
+        for &kind in ToolKind::ALL {
+            let cfg = self.config.clone();
+            handles.push(tokio::spawn(async move { detect_tool(kind, &cfg).await }));
+        }
+
+        let mut tools = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(info) = handle.await {
+                tools.push(info);
+            }
+        }
+
+        let core_ready = tools
+            .iter()
+            .filter(|t| t.required_core)
+            .all(|t| t.available);
+
+        ToolchainStatus {
+            core_ready,
+            search_dirs,
+            tools,
+        }
+    }
+
+    /// Quickly resolves available binary paths without invoking `--version`.
+    pub fn resolve_paths(&self) -> HashMap<ToolKind, PathBuf> {
+        let mut map = HashMap::new();
+        for &kind in ToolKind::ALL {
+            let (_, path) = resolve_binary_path(kind, &self.config);
+            if let Some(p) = path {
+                map.insert(kind, p);
+            }
+        }
+        map
+    }
+}
+
+async fn detect_tool(kind: ToolKind, config: &ToolchainConfig) -> ToolBinaryInfo {
+    let filename = kind.windows_filename().to_string();
+    let required_core = kind.is_required_core();
+
+    let (source, path) = resolve_binary_path(kind, config);
+
+    let Some(bin_path) = path else {
+        return ToolBinaryInfo {
+            kind,
+            filename,
+            required_core,
+            available: false,
+            source: ToolSource::Missing,
+            path: None,
+            version: None,
+            error: None,
+        };
+    };
+
+    if kind.skip_version_spawn() {
+        let version_label = if kind.is_library() {
+            "DLL present (version detected on load)".to_string()
+        } else {
+            "Present".to_string()
+        };
+        return ToolBinaryInfo {
+            kind,
+            filename,
+            required_core,
+            available: true,
+            source,
+            path: Some(bin_path),
+            version: Some(version_label),
+            error: None,
+        };
+    }
+
+    match query_tool_version(kind, &bin_path).await {
+        Ok(version) => ToolBinaryInfo {
+            kind,
+            filename,
+            required_core,
+            available: true,
+            source,
+            path: Some(bin_path),
+            version: Some(version),
+            error: None,
+        },
+        Err(err) => ToolBinaryInfo {
+            kind,
+            filename,
+            required_core,
+            available: false,
+            source,
+            path: Some(bin_path),
+            version: None,
+            error: Some(err),
+        },
+    }
+}
+
+fn resolve_binary_path(kind: ToolKind, config: &ToolchainConfig) -> (ToolSource, Option<PathBuf>) {
+    let filename = kind.windows_filename();
+
+    if let Some(custom) = config.overrides.get(&kind) {
+        if custom.is_file() {
+            return (ToolSource::Override, Some(custom.clone()));
+        }
+    }
+
+    if let Some(portable_dir) = &config.portable_tools_dir {
+        if let Some(found) = check_tool_dir(portable_dir, kind, filename) {
+            return (ToolSource::PortableDir, Some(found));
+        }
+        // Supports installer layout `{app}\bin\nexusmuxer.exe` + `{app}\tools\`
+        if let Some(parent_tools) = portable_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("tools"))
+        {
+            if let Some(found) = check_tool_dir(&parent_tools, kind, filename) {
+                return (ToolSource::PortableDir, Some(found));
+            }
+        }
+    }
+
+    for local_dir in nexusmuxer_win32::default_install_dirs() {
+        let local_tools = local_dir.join("tools");
+        if let Some(found) = check_tool_dir(&local_tools, kind, filename) {
+            return (ToolSource::LocalAppData, Some(found));
+        }
+    }
+
+    if let Some(found) = find_in_well_known_windows_dirs(kind, filename) {
+        return (ToolSource::PortableDir, Some(found));
+    }
+
+    if config.allow_system_path {
+        if let Some(found) = find_in_system_path(filename) {
+            return (ToolSource::SystemPath, Some(found));
+        }
+    }
+
+    (ToolSource::Missing, None)
+}
+
+fn check_tool_dir(base_dir: &Path, kind: ToolKind, filename: &str) -> Option<PathBuf> {
+    let direct = base_dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(subdir) = kind.isolated_subdir() {
+        let nested = base_dir.join(subdir).join(filename);
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn find_in_well_known_windows_dirs(kind: ToolKind, filename: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let pf = PathBuf::from(pf);
+        dirs.push(pf.join("MKVToolNix"));
+        dirs.push(pf.join("GPAC"));
+        dirs.push(pf.join("MediaInfo"));
+        dirs.push(pf.join("FFmpeg").join("bin"));
+        dirs.push(pf.join("Subtitle Edit"));
+    }
+
+    for dir in dirs {
+        if let Some(found) = check_tool_dir(&dir, kind, filename) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_in_system_path(filename: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// If `tool` is one of the rigaya GPU encoders (`NVEncC`, `QSVEncC`, `VCEEncC`),
+/// prepends the shared FFmpeg DLL directory (`tools\ffmpeg`) to the child process `PATH`,
+/// eliminating duplicate `avcodec-*.dll` / `avformat-*.dll` copies in `tools\<encoder>\`.
+pub fn apply_tool_runtime_env(
+    cmd: &mut Command,
+    tool: ToolKind,
+    program: &Path,
+    ffmpeg_bin_hint: Option<&Path>,
+) {
+    if !matches!(
+        tool,
+        ToolKind::NvEncC | ToolKind::QsvEncC | ToolKind::VceEncC
+    ) {
+        return;
+    }
+
+    let ffmpeg_dir = ffmpeg_bin_hint
+        .and_then(|p| p.parent())
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            program
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|tools_root| tools_root.join("ffmpeg"))
+                .filter(|d| d.is_dir())
+        });
+
+    let Some(ff_dir) = ffmpeg_dir else {
+        return;
+    };
+
+    let mut paths = vec![ff_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+async fn query_tool_version(kind: ToolKind, bin_path: &Path) -> Result<String, String> {
+    let args: &[&str] = match kind {
+        ToolKind::Ffmpeg | ToolKind::Ffprobe | ToolKind::Mp4Box => &["-version"],
+        ToolKind::MkvMerge
+        | ToolKind::MkvExtract
+        | ToolKind::MkvPropEdit
+        | ToolKind::DoviTool
+        | ToolKind::Hdr10PlusTool
+        | ToolKind::NvEncC
+        | ToolKind::QsvEncC
+        | ToolKind::VceEncC
+        | ToolKind::SubtitleEdit => &["--version"],
+        ToolKind::MediaInfoCli => &["--Version"],
+        // tsMuxeR prints its version when invoked with no arguments.
+        ToolKind::TsMuxer => &[],
+        ToolKind::MediaInfoDll => unreachable!(),
+    };
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args);
+    apply_tool_runtime_env(&mut cmd, kind, bin_path, None);
+
+    #[cfg(windows)]
+    cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
+
+    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| "Timed out while querying version".to_string())?
+        .map_err(|e| format!("Failed to launch binary: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+
+    let first_relevant = extract_version_line(kind, &combined);
+
+    // tsMuxeR with no arguments may return a non-zero exit code while still printing its version.
+    if !output.status.success() && !matches!(kind, ToolKind::TsMuxer) && first_relevant.is_none() {
+        return Err(format!(
+            "Exit code {:?}: {}",
+            output.status.code(),
+            combined.trim()
+        ));
+    }
+
+    first_relevant.ok_or_else(|| "Empty or unrecognized version output".to_string())
+}
+
+fn extract_version_line(kind: ToolKind, text: &str) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    match kind {
+        ToolKind::MediaInfoCli => lines
+            .iter()
+            .find(|l| l.contains("MediaInfoLib"))
+            .or_else(|| lines.first())
+            .map(|s| (*s).to_string()),
+        ToolKind::TsMuxer => lines
+            .iter()
+            .find(|l| l.to_ascii_lowercase().contains("tsmuxer") || l.contains("version"))
+            .or_else(|| lines.first())
+            .map(|s| (*s).to_string()),
+        _ => Some(lines[0].to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_tools_in_isolated_subdir_and_installer_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "nexmux_tc_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bin_tools_missing = root.join("bin").join("tools");
+        let gpac_dir = root.join("tools").join("gpac");
+        std::fs::create_dir_all(&gpac_dir).unwrap();
+        let fake_mp4box = gpac_dir.join("MP4Box.exe");
+        std::fs::write(&fake_mp4box, b"stub").unwrap();
+
+        let cfg = ToolchainConfig {
+            portable_tools_dir: Some(bin_tools_missing),
+            overrides: HashMap::new(),
+            allow_system_path: false,
+        };
+
+        let (src, found) = resolve_binary_path(ToolKind::Mp4Box, &cfg);
+        assert_eq!(src, ToolSource::PortableDir);
+        assert_eq!(found.as_deref(), Some(fake_mp4box.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

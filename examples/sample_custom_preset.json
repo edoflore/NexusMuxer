@@ -1,0 +1,25 @@
+{
+  "id": "my_archive_dv81_eng",
+  "name": "Personal MKV DV 8.1 Archive (ENG Only)",
+  "description": "Converts DV Profile 7 to 8.1 via streaming pipe, preserves Dolby audio, converts DTS to E-AC3 1536k, and keeps text subtitles only.",
+  "target_hint": "Clean MKV ready for a local media library",
+  "target_container": "matroska",
+  "is_demux": false,
+  "preferred_languages": ["eng"],
+  "video_rule": {
+    "rule": "convert_dv7_to81",
+    "crop_rpu": true
+  },
+  "audio_rule": {
+    "rule": "keep_preferred_convert_dts",
+    "target_codec": "eac3",
+    "bitrate_kbps": 1536
+  },
+  "subtitle_rule": {
+    "rule": "keep_preferred_text_only"
+  },
+  "keep_chapters": true,
+  "keep_attachments": false,
+  "drop_commentary": true,
+  "verify_output": true
+}

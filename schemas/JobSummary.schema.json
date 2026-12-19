@@ -1,0 +1,121 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "JobSummary",
+  "description": "Summary state of a job in the daemon-managed queue.",
+  "type": "object",
+  "required": [
+    "completed_nodes",
+    "created_at_unix_ms",
+    "job_id",
+    "progress_percent",
+    "status",
+    "total_nodes"
+  ],
+  "properties": {
+    "completed_nodes": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "created_at_unix_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "current_node": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "display_name": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "elapsed_ms": {
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "eta_seconds": {
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "finished_at_unix_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "job_id": {
+      "type": "string"
+    },
+    "output_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "progress_percent": {
+      "type": "number",
+      "format": "float"
+    },
+    "started_at_unix_ms": {
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "status": {
+      "$ref": "#/definitions/JobQueueStatus"
+    },
+    "throughput_mb_s": {
+      "default": null,
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    },
+    "total_nodes": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "JobQueueStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    }
+  }
+}

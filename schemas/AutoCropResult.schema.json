@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AutoCropResult",
+  "description": "Result of automatic black-bar detection (via GPU hwaccel or CPU fallback).",
+  "type": "object",
+  "required": [
+    "active_height",
+    "active_width",
+    "crop",
+    "samples_analyzed",
+    "source_height",
+    "source_width",
+    "used_cuda",
+    "warnings"
+  ],
+  "properties": {
+    "active_height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "active_width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "crop": {
+      "$ref": "#/definitions/CropBox"
+    },
+    "hwaccel_used": {
+      "description": "Hardware acceleration method actually used (e.g. \"cuda\", \"d3d11va\", \"qsv\"), or None for CPU.",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "samples_analyzed": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "source_height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "source_width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "used_cuda": {
+      "type": "boolean"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "CropBox": {
+      "description": "Crop box in pixels from the 4 edges (compatible with Dolby Vision RPU L5 and NVEncC / QSVEncC / VCEEncC hardware crop filters).",
+      "type": "object",
+      "required": [
+        "bottom",
+        "left",
+        "right",
+        "top"
+      ],
+      "properties": {
+        "bottom": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "left": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "right": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "top": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}

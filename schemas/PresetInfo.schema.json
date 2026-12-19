@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PresetInfo",
+  "description": "Summary descriptor of a Rule Engine Smart Preset (built-in or custom user preset).",
+  "type": "object",
+  "required": [
+    "category",
+    "description",
+    "id",
+    "is_demux",
+    "name",
+    "requires_gpu",
+    "target_hint"
+  ],
+  "properties": {
+    "category": {
+      "$ref": "#/definitions/PresetCategory"
+    },
+    "description": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "is_custom": {
+      "default": false,
+      "type": "boolean"
+    },
+    "is_demux": {
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    },
+    "requires_gpu": {
+      "type": "boolean"
+    },
+    "target_hint": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "PresetCategory": {
+      "type": "string",
+      "enum": [
+        "smart_tv",
+        "web_upload",
+        "universal",
+        "gpu_encode",
+        "audio_only",
+        "demux",
+        "custom"
+      ]
+    }
+  }
+}

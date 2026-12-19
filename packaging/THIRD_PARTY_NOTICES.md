@@ -1,0 +1,68 @@
+# NexusMuxer (NexMux) v1.0.0 - Third-Party Open-Source Notices
+
+NexusMuxer distributes unmodified external command-line tools inside the isolated `tools/`
+directory (and Microsoft Visual C++ Redistributable x64 for Windows runtime support).
+Each component remains subject to its own license listed below.
+
+Full license texts and the Written Offer for Corresponding Source Code are bundled in
+the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache-2.0.txt`,
+`MIT.txt`, `BSD-2-Clause.txt`, `SOURCE_OFFER.txt`).
+
+## Bundled Open-Source Tools (Pinned Versions in v1.0.0)
+
+1. **FFmpeg & FFprobe** (BtbN Win64 GPL Shared Build, `n9.1-7-gb19b76de55`)
+   - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
+   - Project: https://ffmpeg.org/ | https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45
+
+2. **MKVToolNix** (`mkvmerge`, `mkvextract`, `mkvpropedit`, version `104.0`)
+   - License: GNU General Public License v2.0 (`licenses/GPL-2.0.txt`)
+   - Project: https://mkvtoolnix.download/ | https://mkvtoolnix.download/sources/mkvtoolnix-104.0.tar.xz
+
+3. **GPAC / MP4Box** (minimal standalone build from `v26.07.0`, `MP4Box_only|x64`, isolated in `tools/gpac/`)
+   - License: GNU Lesser General Public License v2.1 (`licenses/LGPL-2.1.txt`)
+   - Project: https://gpac.io/ | https://github.com/gpac/gpac/archive/refs/tags/v26.07.0.tar.gz
+
+4. **dovi_tool** (`quietvoid`, version `2.3.4`)
+   - License: MIT License (`licenses/MIT.txt`)
+   - Project: https://github.com/quietvoid/dovi_tool/releases/tag/2.3.4
+
+5. **hdr10plus_tool** (`quietvoid`, version `1.7.2`)
+   - License: MIT License (`licenses/MIT.txt`)
+   - Project: https://github.com/quietvoid/hdr10plus_tool/releases/tag/1.7.2
+
+6. **tsMuxeR** (`justdan96/tsMuxer`, version `nightly-2024-06-06-02-00-53`)
+   - License: Apache License 2.0 (`licenses/Apache-2.0.txt`)
+   - Project: https://github.com/justdan96/tsMuxer/releases/tag/nightly-2024-06-06-02-00-53
+
+7. **MediaInfo CLI** (`MediaArea.net`, version `26.12`)
+   - License: BSD 2-Clause License (`licenses/BSD-2-Clause.txt`)
+   - Project: https://mediaarea.net/en/MediaInfo
+
+8. **NVEncC64** (`rigaya/NVEnc`, version `9.44`, isolated in `tools/nvencc/`)
+   - License: MIT License (`licenses/MIT.txt`)
+   - Project: https://github.com/rigaya/NVEnc/releases/tag/9.44
+
+9. **QSVEncC64** (`rigaya/QSVEnc`, version `8.40`, isolated in `tools/qsvencc/`)
+   - License: MIT License (`licenses/MIT.txt`)
+   - Project: https://github.com/rigaya/QSVEnc/releases/tag/8.40
+
+10. **VCEEncC64** (`rigaya/VCEEnc`, version `9.25`, isolated in `tools/vceencc/`)
+    - License: MIT License (`licenses/MIT.txt`)
+    - Project: https://github.com/rigaya/VCEEnc/releases/tag/9.25
+
+11. **SubtitleEdit CLI / SeConv** (version `v5.4.0`, isolated in `tools/subtitleedit/`)
+    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
+    - Project: https://github.com/SubtitleEdit/subtitleedit/releases/tag/v5.4.0
+
+## Windows Runtime Redistributable
+
+12. **Microsoft Visual C++ 2015-2022 Redistributable (x64)**
+    - Distributed unmodified (`vc_redist.x64.exe`) and installed silently if missing on target Windows systems.
+    - Subject to Microsoft Software License Terms for Microsoft Visual Studio.
+
+## Written Offer for Corresponding Source Code (GPL / LGPL)
+
+In accordance with GPLv2 Section 3(b), GPLv3 Section 6(b), and LGPLv2.1 Section 6(a),
+the corresponding source code for all GPL/LGPL binaries distributed with NexusMuxer is
+available from the upstream source links listed above and is covered by our formal
+three-year written offer in `licenses/SOURCE_OFFER.txt`.

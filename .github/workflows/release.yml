@@ -1,0 +1,293 @@
+name: Release & SignPath Code Signing
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: "SignPath signing policy slug"
+        required: true
+        type: choice
+        default: test-signing
+        options:
+          - test-signing
+          - release-signing
+      publish_release:
+        description: "Create/update a Draft GitHub Release with signed artifacts"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-sign-release:
+    name: Build, Sign (SignPath Foundation), and Package (Windows x64)
+    # SignPath Foundation OSS requires GitHub-hosted runners.
+    runs-on: windows-latest
+    env:
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'nexusmuxer' }}
+      SIGNPATH_BINARIES_CONFIG_SLUG: ${{ vars.SIGNPATH_BINARIES_CONFIG_SLUG || 'binaries-zip' }}
+      SIGNPATH_INSTALLER_CONFIG_SLUG: ${{ vars.SIGNPATH_INSTALLER_CONFIG_SLUG || 'installer-zip' }}
+
+    steps:
+      - name: Validate SignPath configuration
+        id: config
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_POLICY: ${{ inputs.signing_policy }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          if ($env:HAS_TOKEN -ne 'true') {
+            throw "Missing required secret SIGNPATH_API_TOKEN. Follow docs/SIGNPATH_SETUP.md to configure SignPath Foundation."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:ORG_ID)) {
+            throw "Missing required variable SIGNPATH_ORGANIZATION_ID. Follow docs/SIGNPATH_SETUP.md to configure SignPath Foundation."
+          }
+          $policy = if ($env:EVENT_NAME -eq 'push') { 'release-signing' } else { $env:INPUT_POLICY }
+          $publish = if ($env:EVENT_NAME -eq 'push') { 'true' } else { $env:INPUT_PUBLISH }
+          "signing_policy=$policy" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "publish_release=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host "Resolved signing policy: $policy | publish draft release: $publish"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read app version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = Get-Content -Path "Cargo.toml" -Raw
+          if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+            "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            "gui_exe=NexusMuxer-v$ver.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            "portable_zip=NexusMuxer-v$ver-Portable-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            "setup_exe=NexusMuxer-v$ver-Setup.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            Write-Host "Detected NexusMuxer version: $ver"
+          } else {
+            throw "Failed to read version from Cargo.toml"
+          }
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Ensure Inno Setup 6.7+ is available
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $needInstall = $true
+          if ($iscc) {
+            $ver = (Get-Item $iscc).VersionInfo
+            Write-Host "Found ISCC.exe version $($ver.ProductVersion) at $iscc"
+            if ($ver.FileMajorPart -gt 6 -or ($ver.FileMajorPart -eq 6 -and $ver.FileMinorPart -ge 7)) {
+              $needInstall = $false
+            }
+          }
+          if ($needInstall) {
+            Write-Host "Installing/upgrading Inno Setup 6 via winget..."
+            winget install --id JRSoftware.InnoSetup --exact --silent --accept-source-agreements --accept-package-agreements
+          }
+
+      - name: Install GUI npm dependencies
+        shell: pwsh
+        run: |
+          Push-Location gui
+          npm ci
+          Pop-Location
+
+      - name: Stage 1 - Build unsigned binaries & staging directory
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 `
+            -FetchTools `
+            -SkipSign `
+            -SkipPortableZip `
+            -SkipInstaller
+
+      - name: Prepare unsigned binaries payload for SignPath
+        shell: pwsh
+        run: |
+          $payloadDir = "dist\signpath-in-binaries"
+          if (Test-Path $payloadDir) { Remove-Item $payloadDir -Recurse -Force }
+          New-Item -ItemType Directory -Path (Join-Path $payloadDir "bin") -Force | Out-Null
+          Copy-Item "dist\staging\${{ steps.meta.outputs.gui_exe }}" -Destination $payloadDir -Force
+          Copy-Item "dist\staging\bin\nexusmuxer.exe" -Destination (Join-Path $payloadDir "bin\nexusmuxer.exe") -Force
+
+      - name: Upload unsigned binaries artifact
+        id: upload-unsigned-binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binaries
+          path: dist/signpath-in-binaries/**
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign binaries with SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ steps.config.outputs.signing_policy }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_BINARIES_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist/signpath-out-binaries
+
+      - name: Extract and verify signed binaries into staging
+        shell: pwsh
+        run: |
+          $outDir = "dist\signpath-out-binaries"
+          $workDir = "dist\signpath-extracted-binaries"
+          if (Test-Path $workDir) { Remove-Item $workDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+          $zip = Get-ChildItem -Path $outDir -Filter "*.zip" -File | Select-Object -First 1
+          if ($zip) {
+            Expand-Archive -Path $zip.FullName -DestinationPath $workDir -Force
+          } else {
+            Copy-Item -Path (Join-Path $outDir "*") -Destination $workDir -Recurse -Force
+          }
+
+          $signedGui = Join-Path $workDir "${{ steps.meta.outputs.gui_exe }}"
+          $signedDaemon = Join-Path $workDir "bin\nexusmuxer.exe"
+          if (-not (Test-Path $signedGui)) { throw "Signed GUI binary missing: $signedGui" }
+          if (-not (Test-Path $signedDaemon)) { throw "Signed daemon binary missing: $signedDaemon" }
+
+          $expectedPolicy = "${{ steps.config.outputs.signing_policy }}"
+          foreach ($f in @($signedGui, $signedDaemon)) {
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            Write-Host "Signature check for $(Split-Path -Leaf $f): $($sig.Status) | Signer: $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -eq 'NotSigned') {
+              throw "Binary is NOT signed after SignPath step: $f"
+            }
+            if ($expectedPolicy -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+              throw "Production release signature is not Valid for $f (status: $($sig.Status))"
+            }
+          }
+
+          Copy-Item -Path $signedGui -Destination "dist\staging\${{ steps.meta.outputs.gui_exe }}" -Force
+          Copy-Item -Path $signedDaemon -Destination "dist\staging\bin\nexusmuxer.exe" -Force
+
+      - name: Stage 2 - Package Portable ZIP & Inno Setup Installer (signed binaries inside)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 `
+            -PackageOnly `
+            -SkipSign
+
+      - name: Upload unsigned installer artifact
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: dist/${{ steps.meta.outputs.setup_exe }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign Windows installer with SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ steps.config.outputs.signing_policy }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_INSTALLER_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist/signpath-out-installer
+
+      - name: Extract and verify signed installer & recompute SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $outDir = "dist\signpath-out-installer"
+          $workDir = "dist\signpath-extracted-installer"
+          if (Test-Path $workDir) { Remove-Item $workDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+          $zip = Get-ChildItem -Path $outDir -Filter "*.zip" -File | Select-Object -First 1
+          if ($zip) {
+            Expand-Archive -Path $zip.FullName -DestinationPath $workDir -Force
+          } else {
+            Copy-Item -Path (Join-Path $outDir "*") -Destination $workDir -Recurse -Force
+          }
+
+          $signedSetup = Join-Path $workDir "${{ steps.meta.outputs.setup_exe }}"
+          if (-not (Test-Path $signedSetup)) { throw "Signed installer missing: $signedSetup" }
+
+          $sig = Get-AuthenticodeSignature -FilePath $signedSetup
+          Write-Host "Signature check for ${{ steps.meta.outputs.setup_exe }}: $($sig.Status) | Signer: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -eq 'NotSigned') {
+            throw "Installer is NOT signed after SignPath step: $signedSetup"
+          }
+          if ("${{ steps.config.outputs.signing_policy }}" -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+            throw "Production release signature is not Valid for installer (status: $($sig.Status))"
+          }
+
+          Copy-Item -Path $signedSetup -Destination "dist\${{ steps.meta.outputs.setup_exe }}" -Force
+
+          $artifacts = @(
+            "dist\${{ steps.meta.outputs.gui_exe }}",
+            "dist\${{ steps.meta.outputs.portable_zip }}",
+            "dist\${{ steps.meta.outputs.setup_exe }}"
+          )
+          $lines = foreach ($art in $artifacts) {
+            if (-not (Test-Path $art)) { throw "Missing release artifact: $art" }
+            $h = (Get-FileHash -Path $art -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $art)"
+          }
+          Set-Content -Path "dist\SHA256SUMS.txt" -Value $lines -Encoding ASCII
+          Write-Host "Final SHA256SUMS.txt:"
+          $lines | ForEach-Object { Write-Host "  $_" }
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/${{ steps.meta.outputs.gui_exe }}
+            dist/${{ steps.meta.outputs.portable_zip }}
+            dist/${{ steps.meta.outputs.setup_exe }}
+            dist/SHA256SUMS.txt
+            packaging/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create Draft GitHub Release
+        if: steps.config.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.meta.outputs.gui_exe }}
+            dist/${{ steps.meta.outputs.portable_zip }}
+            dist/${{ steps.meta.outputs.setup_exe }}
+            dist/SHA256SUMS.txt
+            packaging/THIRD_PARTY_NOTICES.md
+          body: |
+            Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+            See [CODE_SIGNING_POLICY.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md) and `THIRD_PARTY_NOTICES.md` for verification details and third-party open-source licenses.

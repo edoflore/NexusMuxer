@@ -1,0 +1,1740 @@
+use nexusmuxer_protocol::{
+    AudioTranscodeSpec, ContainerFormat, DolbyVisionProfile, HardwareCapabilities, HdrProcessingOp,
+    IssueSeverity, JobOutputMode, JobSpec, MediaGraph, TargetAudioCodec, TargetVideoCodec,
+    ToolKind, Track, TrackAction, TrackDetails, TrackKind, ValidationIssue, ValidationReport,
+    VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
+};
+use nexusmuxer_win32::free_disk_space_bytes;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Additional safety margin for free disk space checks (512 MiB).
+const DISK_SAFETY_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
+
+pub struct JobValidator;
+
+impl JobValidator {
+    /// Performs full pre-flight validation of a `JobSpec` before spawning any process:
+    /// checks track consistency, container/codec compatibility, external tool availability,
+    /// GPU capabilities (NVIDIA / Intel QSV / AMD AMF), and available disk space on scratch and output volumes.
+    pub fn validate(
+        spec: &JobSpec,
+        graphs: &[MediaGraph],
+        tool_paths: &HashMap<ToolKind, PathBuf>,
+        hardware: &HardwareCapabilities,
+        default_scratch_root: &Path,
+    ) -> ValidationReport {
+        Self::validate_with_options(spec, graphs, tool_paths, hardware, default_scratch_root, true)
+    }
+
+    pub fn validate_with_options(
+        spec: &JobSpec,
+        graphs: &[MediaGraph],
+        tool_paths: &HashMap<ToolKind, PathBuf>,
+        hardware: &HardwareCapabilities,
+        default_scratch_root: &Path,
+        enable_streaming_pipe: bool,
+    ) -> ValidationReport {
+        let mut issues = Vec::new();
+        let mut required_tools: HashSet<ToolKind> = HashSet::new();
+
+        if spec.inputs.is_empty() {
+            push_issue(
+                &mut issues,
+                IssueSeverity::Error,
+                "NO_INPUTS",
+                "No source files specified in the job.",
+                Some("Add at least one container (.mkv/.mp4/.ts) or elementary stream to `inputs`."),
+            );
+            return build_report(issues, 0, 0);
+        }
+
+        if spec.inputs.len() != graphs.len() {
+            push_issue(
+                &mut issues,
+                IssueSeverity::Error,
+                "GRAPH_COUNT_MISMATCH",
+                format!(
+                    "MediaGraph count ({}) does not match input count ({}).",
+                    graphs.len(),
+                    spec.inputs.len()
+                ),
+                Some("Ensure `MediaInspector::inspect` has been run on all inputs."),
+            );
+            return build_report(issues, 0, 0);
+        }
+
+        let mut has_effective_demux_extras = false;
+
+        let has_explicit_chapter_op = spec.track_ops.iter().any(|op| {
+            graphs
+                .get(op.source_input_index)
+                .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+                .is_some_and(|t| t.kind == TrackKind::Chapters)
+        });
+        let mp4_uses_mp4box = matches!(
+            spec.output,
+            JobOutputMode::Mux {
+                target_container: ContainerFormat::Mp4 | ContainerFormat::Mov,
+                ..
+            }
+        ) && crate::planner::needs_mp4box_for_mp4(spec, graphs);
+
+        // Check tools required by the output container/mode
+        match &spec.output {
+            JobOutputMode::Mux {
+                target_container,
+                external_chapters_input,
+                ..
+            } => {
+                match target_container {
+                    ContainerFormat::Matroska | ContainerFormat::WebM => {
+                        required_tools.insert(ToolKind::MkvMerge);
+                    }
+                    ContainerFormat::Mp4 | ContainerFormat::Mov => {
+                        if mp4_uses_mp4box {
+                            required_tools.insert(ToolKind::Mp4Box);
+                        } else {
+                            required_tools.insert(ToolKind::Ffmpeg);
+                        }
+                    }
+                    ContainerFormat::MpegTs | ContainerFormat::M2ts => {
+                        required_tools.insert(ToolKind::TsMuxer);
+                    }
+                    other => {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "UNSUPPORTED_MUX_CONTAINER",
+                            format!("Target container `{other:?}` is not supported in Mux mode."),
+                            Some("Use Matroska (.mkv), WebM (.webm), Mp4 (.mp4), Mov (.mov), MpegTs (.ts), or M2ts (.m2ts)."),
+                        );
+                    }
+                }
+                if let Some(chap_idx) = external_chapters_input {
+                    if *chap_idx >= graphs.len() {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "INVALID_CHAPTERS_INPUT",
+                            format!("External chapters input index ({chap_idx}) is out of bounds for `inputs`."),
+                            None,
+                        );
+                    }
+                }
+            }
+            JobOutputMode::Bluray { .. } => {
+                required_tools.insert(ToolKind::TsMuxer);
+            }
+            JobOutputMode::Demux {
+                extract_chapters,
+                extract_attachments,
+                extract_rpu,
+                extract_hdr10_plus,
+                ..
+            } => {
+                if let Some(g0) = graphs.first() {
+                    if matches!(g0.container, ContainerFormat::Matroska | ContainerFormat::WebM)
+                        && ((*extract_chapters && !has_explicit_chapter_op && !g0.chapters.is_empty())
+                            || (*extract_attachments && g0.attachments_count > 0))
+                    {
+                        required_tools.insert(ToolKind::MkvExtract);
+                        has_effective_demux_extras = true;
+                    }
+
+                    if *extract_rpu || *extract_hdr10_plus {
+                        let has_any_active_track_op = spec
+                            .track_ops
+                            .iter()
+                            .any(|op| !matches!(op.action, TrackAction::Drop));
+                        let g0_video_selected = g0
+                            .tracks
+                            .iter()
+                            .find(|t| t.kind == TrackKind::Video)
+                            .is_some_and(|vid| {
+                                spec.track_ops.iter().any(|op| {
+                                    op.source_input_index == 0
+                                        && op.source_track_index == vid.index
+                                        && !matches!(op.action, TrackAction::Drop)
+                                })
+                            });
+                        let allow_hdr_sidecars = !has_any_active_track_op || g0_video_selected;
+                        if allow_hdr_sidecars {
+                        match g0.tracks.iter().find(|t| t.kind == TrackKind::Video) {
+                            None => {
+                                push_issue(
+                                    &mut issues,
+                                    IssueSeverity::Info,
+                                    "DEMUX_NO_VIDEO_FOR_HDR_SIDECAR",
+                                    "No video track present in the source: Dolby Vision RPU / HDR10+ sidecar extraction will be skipped.",
+                                    None,
+                                );
+                            }
+                            Some(vid) => {
+                                let codec_low = format!("{} {}", vid.codec_id, vid.codec_name)
+                                    .to_ascii_lowercase();
+                                let is_hevc = codec_low.contains("hevc")
+                                    || codec_low.contains("h265")
+                                    || codec_low.contains("h.265");
+                                if !is_hevc {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Info,
+                                        "DEMUX_HDR_SIDECAR_NON_HEVC",
+                                        format!(
+                                            "Video track #{} ({}) is not HEVC: Dolby Vision RPU / HDR10+ sidecar extraction will be skipped.",
+                                            vid.index, vid.codec_name
+                                        ),
+                                        None,
+                                    );
+                                } else {
+                                    let mediainfo_degraded = g0
+                                        .probe_warnings
+                                        .iter()
+                                        .any(|w| w.starts_with("MediaInfo"));
+                                    let (detected_dv, detected_hdr10_plus) = match &vid.details {
+                                        TrackDetails::Video(v) => {
+                                            (v.hdr.dolby_vision.is_some(), v.hdr.has_hdr10_plus)
+                                        }
+                                        _ => (false, false),
+                                    };
+
+                                    let mut will_rpu = false;
+                                    if *extract_rpu {
+                                        if detected_dv {
+                                            required_tools.insert(ToolKind::DoviTool);
+                                            will_rpu = true;
+                                        } else if mediainfo_degraded
+                                            && tool_paths.contains_key(&ToolKind::DoviTool)
+                                        {
+                                            will_rpu = true;
+                                        } else {
+                                            push_issue(
+                                                &mut issues,
+                                                IssueSeverity::Info,
+                                                "DEMUX_NO_DV_DETECTED",
+                                                "No Dolby Vision metadata detected in the source: the RPU sidecar (.bin) will be skipped during demux.",
+                                                None,
+                                            );
+                                        }
+                                    }
+
+                                    let mut will_hdr10plus = false;
+                                    if *extract_hdr10_plus {
+                                        if detected_hdr10_plus {
+                                            required_tools.insert(ToolKind::Hdr10PlusTool);
+                                            will_hdr10plus = true;
+                                        } else if mediainfo_degraded
+                                            && tool_paths.contains_key(&ToolKind::Hdr10PlusTool)
+                                        {
+                                            will_hdr10plus = true;
+                                        } else {
+                                            push_issue(
+                                                &mut issues,
+                                                IssueSeverity::Info,
+                                                "DEMUX_NO_HDR10PLUS_DETECTED",
+                                                "No HDR10+ dynamic metadata detected in the source: the HDR10+ sidecar (.json) will be skipped during demux.",
+                                                None,
+                                            );
+                                        }
+                                    }
+
+                                    if will_rpu || will_hdr10plus {
+                                        has_effective_demux_extras = true;
+                                        if g0.container.is_container() {
+                                            let video_copied_in_demux = spec.track_ops.iter().any(|op| {
+                                                op.source_input_index == 0
+                                                    && op.source_track_index == vid.index
+                                                    && !matches!(op.action, TrackAction::Drop)
+                                            });
+                                            if enable_streaming_pipe
+                                                && !video_copied_in_demux
+                                                && tool_paths.contains_key(&ToolKind::Ffmpeg)
+                                            {
+                                                required_tools.insert(ToolKind::Ffmpeg);
+                                            } else {
+                                                add_demux_tool(g0, vid, &mut required_tools);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut active_ops = 0usize;
+        let mut video_stages_multiplier = 0u64;
+        let mut audio_transcode_count = 0u64;
+        let mut seen_tracks: HashSet<(usize, u32)> = HashSet::new();
+
+        for (op_idx, op) in spec.track_ops.iter().enumerate() {
+            if op.source_input_index >= graphs.len() {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Error,
+                    "INVALID_INPUT_INDEX",
+                    format!(
+                        "track_ops[{op_idx}]: invalid `source_input_index` {} (total inputs: {}).",
+                        op.source_input_index,
+                        graphs.len()
+                    ),
+                    None,
+                );
+                continue;
+            }
+
+            let graph = &graphs[op.source_input_index];
+            let Some(track) = graph
+                .tracks
+                .iter()
+                .find(|t| t.index == op.source_track_index)
+            else {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Error,
+                    "INVALID_TRACK_INDEX",
+                    format!(
+                        "track_ops[{op_idx}]: track #{} does not exist in input #{} ({}).",
+                        op.source_track_index,
+                        op.source_input_index,
+                        graph.path.display()
+                    ),
+                    None,
+                );
+                continue;
+            };
+
+            if matches!(op.action, TrackAction::Drop) {
+                continue;
+            }
+
+            if !seen_tracks.insert((op.source_input_index, op.source_track_index)) {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Warning,
+                    "DUPLICATE_TRACK_OP",
+                    format!(
+                        "Track #{} from input #{} appears multiple times in `track_ops`.",
+                        op.source_track_index, op.source_input_index
+                    ),
+                    Some("Remove accidental duplicates unless you intend to export multiple versions of the same track."),
+                );
+            }
+
+            active_ops += 1;
+
+            // Validate compatibility between TrackKind and TrackAction + collect required tools
+            match &op.action {
+                TrackAction::Copy => {
+                    if track.kind == TrackKind::Chapters {
+                        if matches!(spec.output, JobOutputMode::Demux { .. }) {
+                            if matches!(
+                                graph.container,
+                                ContainerFormat::Matroska | ContainerFormat::WebM
+                            ) {
+                                required_tools.insert(ToolKind::MkvExtract);
+                            } else if graph.container.is_container() {
+                                required_tools.insert(ToolKind::Ffmpeg);
+                            }
+                        }
+                    } else if matches!(spec.output, JobOutputMode::Demux { .. })
+                        && graph.container.is_container()
+                    {
+                        add_demux_tool(graph, track, &mut required_tools);
+                    } else if mp4_uses_mp4box && graph.container.is_container() {
+                        add_demux_tool(graph, track, &mut required_tools);
+                    }
+                    validate_copy_compatibility(
+                        &spec.output,
+                        graph,
+                        track,
+                        op.frame_rate_override.is_some(),
+                        &mut issues,
+                    );
+                }
+                TrackAction::Drop => unreachable!(),
+                TrackAction::ProcessHdr(hdr_op) => {
+                    if track.kind != TrackKind::Video {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "ACTION_TRACK_MISMATCH",
+                            format!(
+                                "track_ops[{op_idx}]: `ProcessHdr` only applies to Video tracks (found {:?}).",
+                                track.kind
+                            ),
+                            None,
+                        );
+                        continue;
+                    }
+                    let uses_streaming_pipe = enable_streaming_pipe
+                        && graph.container.is_container()
+                        && matches!(
+                            hdr_op,
+                            HdrProcessingOp::ConvertDv7To81 {
+                                explicit_crop: None,
+                                ..
+                            } | HdrProcessingOp::StripDolbyVisionToHdr10
+                                | HdrProcessingOp::StripHdr10Plus
+                                | HdrProcessingOp::ExtractRpuOnly { .. }
+                        );
+                    if uses_streaming_pipe {
+                        required_tools.insert(ToolKind::Ffmpeg);
+                    } else if graph.container.is_container() {
+                        add_demux_tool(graph, track, &mut required_tools);
+                        video_stages_multiplier += 1;
+                    }
+                    validate_hdr_op(
+                        hdr_op,
+                        graphs,
+                        track,
+                        &mut required_tools,
+                        &mut video_stages_multiplier,
+                        &mut issues,
+                    );
+                }
+                TrackAction::TranscodeVideo(vspec) => {
+                    if track.kind != TrackKind::Video {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "ACTION_TRACK_MISMATCH",
+                            format!(
+                                "track_ops[{op_idx}]: `TranscodeVideo` only applies to Video tracks (found {:?}).",
+                                track.kind
+                            ),
+                            None,
+                        );
+                        continue;
+                    }
+                    video_stages_multiplier += 1;
+                    validate_video_transcode(
+                        vspec,
+                        track,
+                        hardware,
+                        &mut required_tools,
+                        &mut issues,
+                    );
+                }
+                TrackAction::TranscodeAudio(aspec) => {
+                    if track.kind != TrackKind::Audio {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "ACTION_TRACK_MISMATCH",
+                            format!(
+                                "track_ops[{op_idx}]: `TranscodeAudio` only applies to Audio tracks (found {:?}).",
+                                track.kind
+                            ),
+                            None,
+                        );
+                        continue;
+                    }
+                    audio_transcode_count += 1;
+                    required_tools.insert(ToolKind::Ffmpeg);
+                    validate_audio_transcode(&spec.output, aspec, &mut issues);
+                }
+                TrackAction::ExtractAudioCore => {
+                    if track.kind != TrackKind::Audio {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "ACTION_TRACK_MISMATCH",
+                            format!(
+                                "track_ops[{op_idx}]: `ExtractAudioCore` only applies to Audio tracks (found {:?}).",
+                                track.kind
+                            ),
+                            None,
+                        );
+                        continue;
+                    }
+                    required_tools.insert(ToolKind::Ffmpeg);
+                    audio_transcode_count += 1;
+                    validate_extract_audio_core(track, &mut issues);
+                }
+                TrackAction::OcrSubtitle(ocr) => {
+                    if track.kind != TrackKind::Subtitle {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Error,
+                            "ACTION_TRACK_MISMATCH",
+                            format!(
+                                "track_ops[{op_idx}]: `OcrSubtitle` only applies to Subtitle tracks (found {:?}).",
+                                track.kind
+                            ),
+                            None,
+                        );
+                        continue;
+                    }
+                    if graph.container.is_container() {
+                        add_demux_tool(graph, track, &mut required_tools);
+                    }
+                    required_tools.insert(ToolKind::SubtitleEdit);
+                    if let TrackDetails::Subtitle(s) = &track.details {
+                        if !s.is_graphical {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Info,
+                                "SUBTITLE_ALREADY_TEXT",
+                                format!(
+                                    "Subtitle track #{} is already text-based ({:?}); seconv will convert it to {:?} without OCR.",
+                                    track.index, s.format, ocr.target_format
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure at least one active operation is present
+        if active_ops == 0 && !has_effective_demux_extras {
+            push_issue(
+                &mut issues,
+                IssueSeverity::Error,
+                "NO_ACTIVE_TRACKS",
+                "No active tracks selected in the job (all tracks are Drop or `track_ops` is empty).",
+                Some("Select at least one track to copy, process, or extract."),
+            );
+        }
+
+        // Verify required external binaries exist in the toolchain
+        let mut sorted_tools: Vec<ToolKind> = required_tools.into_iter().collect();
+        sorted_tools.sort_by_key(|t| t.windows_filename());
+        for tool in sorted_tools {
+            if !tool_paths.contains_key(&tool) {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Error,
+                    "MISSING_TOOL",
+                    format!(
+                        "Required tool not found in toolchain: {} ({tool:?}).",
+                        tool.windows_filename()
+                    ),
+                    Some("Verify the toolchain with `nexmux doctor` or reinstall NexusMuxer."),
+                );
+            }
+        }
+
+        // Estimate output size and peak scratch usage
+        let total_input_bytes: u64 = graphs.iter().map(|g| g.file_size_bytes).sum();
+        let estimated_output_bytes = estimate_output_bytes(spec, total_input_bytes, audio_transcode_count);
+        let estimated_peak_scratch_bytes = estimate_peak_scratch_bytes(
+            spec,
+            total_input_bytes,
+            video_stages_multiplier,
+            audio_transcode_count,
+            mp4_uses_mp4box,
+        );
+
+        // Verify available free disk space on scratch and output volumes
+        let scratch_root = spec.scratch_dir.as_deref().unwrap_or(default_scratch_root);
+        if let Ok(free_scratch) = free_disk_space_bytes(scratch_root) {
+            let needed = estimated_peak_scratch_bytes.saturating_add(DISK_SAFETY_MARGIN_BYTES);
+            if free_scratch < needed {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Error,
+                    "INSUFFICIENT_SCRATCH_SPACE",
+                    format!(
+                        "Insufficient free space on scratch volume ({}): {:.2} GiB available, {:.2} GiB estimated needed.",
+                        scratch_root.display(),
+                        bytes_to_gib(free_scratch),
+                        bytes_to_gib(needed)
+                    ),
+                    Some("Move `scratch_dir` to an NVMe/HDD volume with more free space."),
+                );
+            }
+        }
+
+        let output_target_path = match &spec.output {
+            JobOutputMode::Mux { output_path, .. } => output_path.as_path(),
+            JobOutputMode::Bluray { output_path, .. } => output_path.as_path(),
+            JobOutputMode::Demux { output_dir, .. } => output_dir.as_path(),
+        };
+
+        if let Ok(free_out) = free_disk_space_bytes(output_target_path) {
+            let needed = estimated_output_bytes.saturating_add(DISK_SAFETY_MARGIN_BYTES);
+            if free_out < needed {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Error,
+                    "INSUFFICIENT_OUTPUT_SPACE",
+                    format!(
+                        "Insufficient free space on output volume ({}): {:.2} GiB available, {:.2} GiB estimated needed.",
+                        output_target_path.display(),
+                        bytes_to_gib(free_out),
+                        bytes_to_gib(needed)
+                    ),
+                    Some("Free up disk space or choose a different destination drive."),
+                );
+            }
+        }
+
+        build_report(issues, estimated_peak_scratch_bytes, estimated_output_bytes)
+    }
+}
+
+fn add_demux_tool(graph: &MediaGraph, track: &Track, required_tools: &mut HashSet<ToolKind>) {
+    if matches!(
+        graph.container,
+        ContainerFormat::Matroska | ContainerFormat::WebM
+    ) && track.container_track_id.is_some()
+    {
+        required_tools.insert(ToolKind::MkvExtract);
+    } else {
+        required_tools.insert(ToolKind::Ffmpeg);
+    }
+}
+
+fn validate_copy_compatibility(
+    output: &JobOutputMode,
+    graph: &MediaGraph,
+    track: &Track,
+    has_fps_override: bool,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let codec_low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
+
+    match output {
+        JobOutputMode::Mux {
+            target_container, ..
+        } => match target_container {
+            ContainerFormat::Mp4 | ContainerFormat::Mov => {
+                if track.kind == TrackKind::Audio {
+                    if codec_low.contains("dts") {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "MP4_DTS_INCOMPATIBLE",
+                            format!(
+                                "Audio track #{} ({}) is not compatible with {:?} container.",
+                                track.index, track.codec_name, target_container
+                            ),
+                            Some("Use `TranscodeAudio` to E-AC3 (1536 kbps) or AC3 (640 kbps), or switch the container to Matroska (.mkv)."),
+                        );
+                    } else if codec_low.contains("truehd") || codec_low.contains("mlp") {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "MP4_TRUEHD_LIMITED",
+                            format!(
+                                "Audio track #{} (Dolby TrueHD) in {:?}: supported by recent MP4Box builds, but rejected by many players/Smart TVs.",
+                                track.index, target_container
+                            ),
+                            Some("Consider Matroska (.mkv) for TrueHD, or add/convert an E-AC3 track."),
+                        );
+                    }
+                } else if track.kind == TrackKind::Subtitle {
+                    if let TrackDetails::Subtitle(s) = &track.details {
+                        if s.is_graphical {
+                            push_issue(
+                                issues,
+                                IssueSeverity::Error,
+                                "MP4_GRAPHICAL_SUB_INCOMPATIBLE",
+                                format!(
+                                    "Graphical subtitle #{} ({:?}) is not supported in {:?}.",
+                                    track.index, s.format, target_container
+                                ),
+                                Some("Use `OcrSubtitle` (SubtitleEdit -> SRT) or set `Drop`."),
+                            );
+                        }
+                    }
+                } else if track.kind == TrackKind::Video && graph.container.is_standalone_component()
+                {
+                    let has_fps = matches!(
+                        &track.details,
+                        TrackDetails::Video(v) if v.frame_rate.is_some()
+                    );
+                    if !has_fps && !has_fps_override {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "RAW_VIDEO_NO_FPS",
+                            format!(
+                                "Raw video stream #{} has no detected FPS and no `frame_rate_override`.",
+                                track.index
+                            ),
+                            Some("Set `frame_rate_override` (e.g. 24000/1001) to avoid A/V desynchronization in MP4Box."),
+                        );
+                    }
+                }
+            }
+            ContainerFormat::WebM => {
+                if track.kind == TrackKind::Video
+                    && !(codec_low.contains("vp8")
+                        || codec_low.contains("vp9")
+                        || codec_low.contains("av1"))
+                {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "WEBM_VIDEO_INCOMPATIBLE",
+                        format!(
+                            "Video #{} ({}) is not supported in WebM container (VP8/VP9/AV1 only).",
+                            track.index, track.codec_name
+                        ),
+                        Some("Use `TranscodeVideo` to AV1 or select Matroska (.mkv)."),
+                    );
+                }
+                if track.kind == TrackKind::Audio
+                    && !(codec_low.contains("opus") || codec_low.contains("vorbis"))
+                {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "WEBM_AUDIO_INCOMPATIBLE",
+                        format!(
+                            "Audio #{} ({}) is not supported in WebM (Opus/Vorbis only).",
+                            track.index, track.codec_name
+                        ),
+                        Some("Set `TranscodeAudio` to Opus or use Matroska (.mkv)."),
+                    );
+                }
+            }
+            ContainerFormat::Matroska => {
+                if let TrackDetails::Video(v) = &track.details {
+                    if let Some(dv) = &v.hdr.dolby_vision {
+                        if dv.profile == DolbyVisionProfile::Profile7 {
+                            push_issue(
+                                issues,
+                                IssueSeverity::Info,
+                                "MKV_DV_PROFILE7_HINT",
+                                format!(
+                                    "Video track #{} is Dolby Vision Profile 7 in direct copy to MKV: many Smart TVs (e.g. LG webOS) fall back to HDR10.",
+                                    track.index
+                                ),
+                                Some("Use `ProcessHdr(ConvertDv7To81)` to maximize Dolby Vision compatibility in MKV."),
+                            );
+                        }
+                    }
+                }
+            }
+            ContainerFormat::MpegTs | ContainerFormat::M2ts => {
+                if track.kind == TrackKind::Chapters {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Info,
+                        "TS_CHAPTERS_UNSUPPORTED",
+                        format!(
+                            "Chapter track #{} cannot be embedded inside {:?}; it will be skipped.",
+                            track.index, target_container
+                        ),
+                        Some("Use Matroska (.mkv) or MP4 (.mp4) to preserve chapters."),
+                    );
+                }
+                if track.kind == TrackKind::Audio
+                    && (codec_low.contains("flac")
+                        || codec_low.contains("opus")
+                        || codec_low.contains("alac"))
+                {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "TS_AUDIO_INCOMPATIBLE",
+                        format!(
+                            "Audio #{} ({}) is not supported by tsMuxeR in {:?}.",
+                            track.index, track.codec_name, target_container
+                        ),
+                        Some("Convert to AC3, E-AC3, or PCM (WAV) with `TranscodeAudio`."),
+                    );
+                }
+            }
+            _ => {}
+        },
+        JobOutputMode::Bluray { .. } => {
+            if track.kind == TrackKind::Audio
+                && (codec_low.contains("flac")
+                    || codec_low.contains("opus")
+                    || codec_low.contains("aac"))
+            {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "BLURAY_AUDIO_NON_STANDARD",
+                    format!(
+                        "Audio #{} ({}) is not a standard Blu-ray audio codec (AC3/E-AC3/TrueHD/DTS/LPCM).",
+                        track.index, track.codec_name
+                    ),
+                    Some("Convert to AC3, E-AC3, or 24-bit LPCM for full Blu-ray compliance."),
+                );
+            }
+        }
+        JobOutputMode::Demux { .. } => {}
+    }
+}
+
+fn validate_hdr_op(
+    hdr_op: &HdrProcessingOp,
+    graphs: &[MediaGraph],
+    track: &Track,
+    required_tools: &mut HashSet<ToolKind>,
+    video_stages_multiplier: &mut u64,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let codec_low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
+    if !(codec_low.contains("hevc") || codec_low.contains("h265") || codec_low.contains("h.265")) {
+        push_issue(
+            issues,
+            IssueSeverity::Error,
+            "HDR_OP_REQUIRES_HEVC",
+            format!(
+                "DV/HDR10+ metadata processing requested on a non-HEVC video track ({}).",
+                track.codec_name
+            ),
+            None,
+        );
+        return;
+    }
+
+    match hdr_op {
+        HdrProcessingOp::ConvertDv7To81 { explicit_crop, .. } => {
+            required_tools.insert(ToolKind::DoviTool);
+            *video_stages_multiplier += if explicit_crop.is_some_and(|c| !c.is_zero()) {
+                2
+            } else {
+                1
+            };
+            if let TrackDetails::Video(v) = &track.details {
+                if v.hdr.dolby_vision.is_none() {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Warning,
+                        "NO_DV_DETECTED",
+                        "DV7 -> 8.1 conversion requested, but MediaInfo/ffprobe did not detect Dolby Vision on this track.",
+                        None,
+                    );
+                }
+            }
+        }
+        HdrProcessingOp::StripDolbyVisionToHdr10 => {
+            required_tools.insert(ToolKind::DoviTool);
+            *video_stages_multiplier += 1;
+        }
+        HdrProcessingOp::StripHdr10Plus => {
+            required_tools.insert(ToolKind::Hdr10PlusTool);
+            *video_stages_multiplier += 1;
+        }
+        HdrProcessingOp::ConvertHdr10PlusToDv81 => {
+            required_tools.insert(ToolKind::Hdr10PlusTool);
+            required_tools.insert(ToolKind::DoviTool);
+            *video_stages_multiplier += 1;
+            if let TrackDetails::Video(v) = &track.details {
+                if !v.hdr.has_hdr10_plus {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Warning,
+                        "NO_HDR10PLUS_DETECTED",
+                        "HDR10+ -> DV 8.1 conversion requested, but this track does not expose HDR10+ metadata.",
+                        None,
+                    );
+                }
+            }
+        }
+        HdrProcessingOp::InjectRpu {
+            rpu_input_index, ..
+        } => {
+            required_tools.insert(ToolKind::DoviTool);
+            *video_stages_multiplier += 1;
+            if *rpu_input_index >= graphs.len() {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_RPU_INPUT_INDEX",
+                    format!("`rpu_input_index` ({rpu_input_index}) is out of bounds for `inputs`."),
+                    None,
+                );
+            } else if graphs[*rpu_input_index].container != ContainerFormat::DolbyVisionRpu {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "UNEXPECTED_RPU_CONTAINER",
+                    format!(
+                        "Input #{rpu_input_index} specified as RPU has format {:?} (expected DolbyVisionRpu .bin).",
+                        graphs[*rpu_input_index].container
+                    ),
+                    None,
+                );
+            }
+        }
+        HdrProcessingOp::InjectHdr10Plus { json_input_index } => {
+            required_tools.insert(ToolKind::Hdr10PlusTool);
+            *video_stages_multiplier += 1;
+            if *json_input_index >= graphs.len() {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_HDR10PLUS_INPUT_INDEX",
+                    format!("`json_input_index` ({json_input_index}) is out of bounds for `inputs`."),
+                    None,
+                );
+            } else if graphs[*json_input_index].container != ContainerFormat::Hdr10PlusJson {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "UNEXPECTED_HDR10PLUS_CONTAINER",
+                    format!(
+                        "Input #{json_input_index} specified as HDR10+ JSON has format {:?}.",
+                        graphs[*json_input_index].container
+                    ),
+                    None,
+                );
+            }
+        }
+        HdrProcessingOp::ExtractRpuOnly { .. } => {
+            required_tools.insert(ToolKind::DoviTool);
+        }
+        HdrProcessingOp::DemuxDvLayers { .. } => {
+            required_tools.insert(ToolKind::DoviTool);
+            *video_stages_multiplier += 1;
+        }
+    }
+}
+
+fn validate_video_transcode(
+    vspec: &VideoTranscodeSpec,
+    track: &Track,
+    hardware: &HardwareCapabilities,
+    required_tools: &mut HashSet<ToolKind>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let target_vendor = vspec.backend.vendor();
+    match vspec.backend {
+        VideoEncoderBackend::NvEncC => {
+            required_tools.insert(ToolKind::NvEncC);
+            if !hardware.nvencc_available && !hardware.nvenc_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "NVENC_UNAVAILABLE",
+                    "NVEncC GPU encoding requested, but no compatible NVIDIA GPU was detected.",
+                    Some("Check GPUs and drivers with `nexmux hardware`."),
+                );
+            }
+        }
+        VideoEncoderBackend::FfmpegNvenc => {
+            required_tools.insert(ToolKind::Ffmpeg);
+            if !hardware.nvenc_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "FFMPEG_NVENC_UNAVAILABLE",
+                    "FFmpeg NVENC encoding requested, but NVENC is not available on this system.",
+                    Some("Check GPU and drivers with `nexmux hardware`."),
+                );
+            }
+            if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "FFMPEG_NVENC_NO_DYNAMIC_HDR",
+                    "FFmpeg NVENC does not natively inject Dolby Vision RPU or HDR10+ during encoding.",
+                    Some("Set `backend: nv_enc_c` (NVEncC64) to preserve Dolby Vision 8.1 and HDR10+."),
+                );
+            }
+        }
+        VideoEncoderBackend::QsvEncC => {
+            required_tools.insert(ToolKind::QsvEncC);
+            if !hardware.qsvencc_available && !hardware.qsv_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "QSVENC_UNAVAILABLE",
+                    "QSVEncC GPU encoding requested, but no compatible Intel Arc / QuickSync GPU was detected.",
+                    Some("Check GPUs and Intel graphics drivers with `nexmux hardware`."),
+                );
+            }
+        }
+        VideoEncoderBackend::FfmpegQsv => {
+            required_tools.insert(ToolKind::Ffmpeg);
+            if !hardware.qsv_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "FFMPEG_QSV_UNAVAILABLE",
+                    "FFmpeg QSV encoding requested, but Intel QuickSync is not available on this system.",
+                    Some("Check GPU and drivers with `nexmux hardware`."),
+                );
+            }
+            if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "FFMPEG_QSV_NO_DYNAMIC_HDR",
+                    "FFmpeg QSV does not natively inject Dolby Vision RPU or HDR10+ during encoding.",
+                    Some("Set `backend: qsv_enc_c` (QSVEncC64) to preserve Dolby Vision 8.1 and HDR10+."),
+                );
+            }
+        }
+        VideoEncoderBackend::VceEncC => {
+            required_tools.insert(ToolKind::VceEncC);
+            if !hardware.vceencc_available && !hardware.amf_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "VCEENC_UNAVAILABLE",
+                    "VCEEncC GPU encoding requested, but no compatible AMD Radeon GPU was detected.",
+                    Some("Check GPUs and AMD Adrenalin drivers with `nexmux hardware`."),
+                );
+            }
+        }
+        VideoEncoderBackend::FfmpegAmf => {
+            required_tools.insert(ToolKind::Ffmpeg);
+            if !hardware.amf_available {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "FFMPEG_AMF_UNAVAILABLE",
+                    "FFmpeg AMF encoding requested, but AMD AMF is not available on this system.",
+                    Some("Check GPU and drivers with `nexmux hardware`."),
+                );
+            }
+            if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "FFMPEG_AMF_NO_DYNAMIC_HDR",
+                    "FFmpeg AMF does not natively inject Dolby Vision RPU or HDR10+ during encoding.",
+                    Some("Set `backend: vce_enc_c` (VCEEncC64) to preserve Dolby Vision 8.1 and HDR10+."),
+                );
+            }
+        }
+    }
+
+    if vspec.bit_depth != 8 && vspec.bit_depth != 10 {
+        push_issue(
+            issues,
+            IssueSeverity::Error,
+            "INVALID_BIT_DEPTH",
+            format!(
+                "Bit depth {} is not supported for hardware GPU encoding (allowed values: 8 or 10).",
+                vspec.bit_depth
+            ),
+            Some("Use 10 for HDR/Dolby Vision streams or 8 for standard SDR."),
+        );
+    }
+
+    if vspec.codec == TargetVideoCodec::H264 && vspec.bit_depth > 8 {
+        push_issue(
+            issues,
+            IssueSeverity::Error,
+            "H264_10BIT_UNSUPPORTED_GPU",
+            format!(
+                "{} H.264 hardware encoders do not support 10-bit encoding.",
+                target_vendor.display_name()
+            ),
+            Some("Use `codec: hevc` or `codec: av1` for 10-bit, or set `bit_depth: 8`."),
+        );
+    }
+
+    let vendor_gpus: Vec<_> = hardware
+        .gpus
+        .iter()
+        .filter(|g| g.vendor == target_vendor)
+        .collect();
+
+    if let Some(gpu_id) = vspec.gpu_device_id {
+        // Intel QSVEncC device IDs are 1-based, so treat 0 as auto/default.
+        let ignore_zero_for_qsv =
+            target_vendor == nexusmuxer_protocol::GpuVendor::Intel && gpu_id == 0;
+        if !ignore_zero_for_qsv
+            && !vendor_gpus.is_empty()
+            && !vendor_gpus.iter().any(|g| g.device_id == gpu_id)
+        {
+            push_issue(
+                issues,
+                IssueSeverity::Error,
+                "INVALID_GPU_DEVICE_ID",
+                format!(
+                    "{} GPU device_id #{gpu_id} was not found among detected {} GPUs.",
+                    target_vendor.display_name(),
+                    target_vendor.display_name()
+                ),
+                Some("Leave `gpu_device_id: null` to auto-select, or check `nexmux hardware`."),
+            );
+        }
+    }
+
+    let selected_gpu = vspec
+        .gpu_device_id
+        .filter(|&id| !(target_vendor == nexusmuxer_protocol::GpuVendor::Intel && id == 0))
+        .and_then(|id| vendor_gpus.iter().copied().find(|g| g.device_id == id))
+        .or_else(|| vendor_gpus.first().copied());
+
+    if let Some(gpu) = selected_gpu {
+        match vspec.codec {
+            TargetVideoCodec::Av1 if !gpu.supports_av1 => {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "GPU_NO_AV1_ENCODE",
+                    format!(
+                        "GPU '{}' does not support AV1 hardware encoding.",
+                        gpu.name
+                    ),
+                    Some("Select 10-bit `codec: hevc`."),
+                );
+            }
+            TargetVideoCodec::Hevc if vspec.bit_depth == 10 && !gpu.supports_hevc_10bit => {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "GPU_HEVC_10BIT_UNCONFIRMED",
+                    format!(
+                        "HEVC 10-bit support on '{}' was not confirmed by hardware probing.",
+                        gpu.name
+                    ),
+                    None,
+                );
+            }
+            TargetVideoCodec::Hevc if !gpu.supports_hevc => {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "GPU_NO_HEVC_ENCODE",
+                    format!(
+                        "GPU '{}' does not support HEVC hardware encoding.",
+                        gpu.name
+                    ),
+                    Some("Select `codec: h264` or choose a different GPU encoder."),
+                );
+            }
+            TargetVideoCodec::H264 if !gpu.supports_h264 => {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "GPU_NO_H264_ENCODE",
+                    format!(
+                        "GPU '{}' does not support H.264 hardware encoding.",
+                        gpu.name
+                    ),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+        if let TrackDetails::Video(v) = &track.details {
+            if v.hdr.dolby_vision.is_some() {
+                required_tools.insert(ToolKind::DoviTool);
+            }
+            if v.hdr.has_hdr10_plus {
+                required_tools.insert(ToolKind::Hdr10PlusTool);
+            }
+        }
+    }
+}
+
+fn validate_audio_transcode(
+    output: &JobOutputMode,
+    aspec: &AudioTranscodeSpec,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(ch) = aspec.channels {
+        if aspec.target_codec == TargetAudioCodec::Ac3 && ch > 6 {
+            push_issue(
+                issues,
+                IssueSeverity::Warning,
+                "AC3_MAX_51_CHANNELS",
+                format!("AC3 supports at most 6 channels (5.1), requested {ch}: audio will be downmixed to 5.1."),
+                Some("Use `eac3` if you want to keep 7.1 (8 channels)."),
+            );
+        }
+    }
+
+    if let JobOutputMode::Mux {
+        target_container: ContainerFormat::WebM,
+        ..
+    } = output
+    {
+        if aspec.target_codec != TargetAudioCodec::Opus {
+            push_issue(
+                issues,
+                IssueSeverity::Error,
+                "WEBM_REQUIRES_OPUS",
+                format!(
+                    "Target audio codec {:?} is not compatible with WebM container.",
+                    aspec.target_codec
+                ),
+                Some("Use `target_codec: opus` for WebM."),
+            );
+        }
+    }
+}
+
+fn validate_extract_audio_core(track: &Track, issues: &mut Vec<ValidationIssue>) {
+    let codec_low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
+    if !(codec_low.contains("dts") || codec_low.contains("truehd") || codec_low.contains("mlp")) {
+        push_issue(
+            issues,
+            IssueSeverity::Warning,
+            "CORE_EXTRACT_UNUSUAL_CODEC",
+            format!(
+                "ExtractAudioCore requested on track #{} ({}): primarily intended for DTS-HD MA or Dolby TrueHD.",
+                track.index, track.codec_name
+            ),
+            None,
+        );
+    }
+}
+
+fn estimate_output_bytes(spec: &JobSpec, total_input_bytes: u64, audio_transcode_count: u64) -> u64 {
+    let has_video_transcode = spec
+        .track_ops
+        .iter()
+        .any(|op| matches!(op.action, TrackAction::TranscodeVideo(_)));
+
+    let base = if has_video_transcode {
+        // Conservative estimate for GPU encoding (~45% of source remux size)
+        (total_input_bytes as f64 * 0.45) as u64
+    } else {
+        total_input_bytes
+    };
+
+    base.saturating_add(audio_transcode_count * 700 * 1024 * 1024)
+}
+
+fn estimate_peak_scratch_bytes(
+    _spec: &JobSpec,
+    total_input_bytes: u64,
+    video_stages_multiplier: u64,
+    audio_transcode_count: u64,
+    mp4_uses_mp4box: bool,
+) -> u64 {
+    let video_scratch = total_input_bytes.saturating_mul(video_stages_multiplier);
+    let audio_scratch = audio_transcode_count.saturating_mul(2 * 1024 * 1024 * 1024);
+
+    let mp4_extra = if mp4_uses_mp4box && video_stages_multiplier == 0 {
+        total_input_bytes
+    } else {
+        0
+    };
+
+    video_scratch
+        .saturating_add(audio_scratch)
+        .saturating_add(mp4_extra)
+}
+
+fn push_issue(
+    issues: &mut Vec<ValidationIssue>,
+    severity: IssueSeverity,
+    code: &str,
+    message: impl Into<String>,
+    suggested_fix: Option<&str>,
+) {
+    issues.push(ValidationIssue {
+        severity,
+        code: code.to_string(),
+        message: message.into(),
+        suggested_fix: suggested_fix.map(ToString::to_string),
+    });
+}
+
+fn build_report(
+    issues: Vec<ValidationIssue>,
+    estimated_peak_scratch_bytes: u64,
+    estimated_output_bytes: u64,
+) -> ValidationReport {
+    let is_valid = !issues.iter().any(|i| i.severity == IssueSeverity::Error);
+    ValidationReport {
+        is_valid,
+        estimated_peak_scratch_bytes,
+        estimated_output_bytes,
+        issues,
+    }
+}
+
+fn bytes_to_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexusmuxer_protocol::{
+        AudioTrackDetails, CleanupPolicy, DolbyVisionInfo, HdrInfo, SubtitleFormat,
+        SubtitleTrackDetails, TrackOperation, VideoTrackDetails,
+    };
+
+    fn sample_mkv_graph() -> MediaGraph {
+        MediaGraph {
+            path: PathBuf::from("movie.mkv"),
+            container: ContainerFormat::Matroska,
+            file_size_bytes: 500 * 1024 * 1024,
+            duration_ms: Some(6_000_000),
+            overall_bitrate_bps: None,
+            title: Some("Sample".into()),
+            tracks: vec![
+                Track {
+                    index: 0,
+                    container_track_id: Some(0),
+                    ffprobe_stream_index: Some(0),
+                    kind: TrackKind::Video,
+                    codec_id: "V_MPEGH/ISO/HEVC".into(),
+                    codec_name: "HEVC".into(),
+                    language: Some("und".into()),
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Video(VideoTrackDetails {
+                        width: 3840,
+                        height: 2160,
+                        frame_rate: None,
+                        bit_depth: Some(10),
+                        color_primaries: None,
+                        transfer_characteristics: None,
+                        matrix_coefficients: None,
+                        hdr: HdrInfo {
+                            is_hdr10: true,
+                            dolby_vision: Some(DolbyVisionInfo {
+                                profile: DolbyVisionProfile::Profile7,
+                                codec_string: Some("dvhe.07.06".into()),
+                                enhancement_layer: None,
+                                has_rpu: true,
+                                bl_signal_compatibility_id: Some(1),
+                            }),
+                            ..Default::default()
+                        },
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 1,
+                    container_track_id: Some(1),
+                    ffprobe_stream_index: Some(1),
+                    kind: TrackKind::Audio,
+                    codec_id: "A_DTS".into(),
+                    codec_name: "DTS-HD Master Audio".into(),
+                    language: Some("ita".into()),
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Audio(AudioTrackDetails {
+                        channels: 6,
+                        channel_layout: Some("5.1".into()),
+                        sample_rate_hz: Some(48000),
+                        is_lossless: true,
+                        has_atmos: false,
+                        has_dts_x: false,
+                        dialnorm_db: None,
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 2,
+                    container_track_id: Some(2),
+                    ffprobe_stream_index: Some(2),
+                    kind: TrackKind::Subtitle,
+                    codec_id: "S_HDMV/PGS".into(),
+                    codec_name: "PGS".into(),
+                    language: Some("ita".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Subtitle(SubtitleTrackDetails {
+                        is_graphical: true,
+                        format: SubtitleFormat::Pgs,
+                    }),
+                    mediainfo_text: None,
+                },
+            ],
+            chapters: vec![],
+            attachments_count: 0,
+            probe_warnings: vec![],
+            mediainfo_general_text: None,
+        }
+    }
+
+    fn all_tools() -> HashMap<ToolKind, PathBuf> {
+        ToolKind::ALL
+            .iter()
+            .map(|&k| (k, PathBuf::from(k.windows_filename())))
+            .collect()
+    }
+
+    #[test]
+    fn flags_dts_and_pgs_incompatible_with_mp4() {
+        let graph = sample_mkv_graph();
+        let spec = JobSpec {
+            job_id: "t1".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: std::env::temp_dir().join("out.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let report = JobValidator::validate(
+            &spec,
+            &[graph],
+            &all_tools(),
+            &HardwareCapabilities::default(),
+            &std::env::temp_dir(),
+        );
+        assert!(!report.is_valid);
+        assert!(report.issues.iter().any(|i| i.code == "MP4_DTS_INCOMPATIBLE"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.code == "MP4_GRAPHICAL_SUB_INCOMPATIBLE"));
+    }
+
+    #[test]
+    fn validates_dv7_to_81_plus_eac3_mkv_cleanly() {
+        let graph = sample_mkv_graph();
+        let spec = JobSpec {
+            job_id: "t2".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: std::env::temp_dir().join("out_dv81.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: Some("Clean".into()),
+                keep_chapters: true,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::ProcessHdr(HdrProcessingOp::ConvertDv7To81 {
+                        crop_rpu: true,
+                        explicit_crop: None,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: Some(true),
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::TranscodeAudio(AudioTranscodeSpec {
+                        target_codec: TargetAudioCodec::Eac3,
+                        bitrate_kbps: Some(1536),
+                        channels: Some(6),
+                        sample_rate_hz: Some(48000),
+                        speed_conversion: None,
+                    }),
+                    override_language: Some("ita".into()),
+                    override_title: Some("Italian E-AC3".into()),
+                    set_default: Some(true),
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: true,
+        };
+
+        let report = JobValidator::validate(
+            &spec,
+            &[graph],
+            &all_tools(),
+            &HardwareCapabilities::default(),
+            &std::env::temp_dir(),
+        );
+        assert!(report.is_valid, "Unexpected issues: {:?}", report.issues);
+    }
+
+    #[test]
+    fn demux_without_dv_or_hdr10plus_remains_valid_with_info_notes() {
+        let mut graph = sample_mkv_graph();
+        if let TrackDetails::Video(ref mut v) = graph.tracks[0].details {
+            v.hdr = HdrInfo::default();
+        }
+        let spec = JobSpec {
+            job_id: "t_demux_sdr".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Demux {
+                output_dir: std::env::temp_dir(),
+                filename_prefix: Some("sdr_demux".into()),
+                extract_chapters: false,
+                extract_attachments: false,
+                extract_rpu: true,
+                extract_hdr10_plus: true,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let mut minimal_tools = HashMap::new();
+        minimal_tools.insert(ToolKind::MkvExtract, PathBuf::from("mkvextract.exe"));
+
+        let report = JobValidator::validate(
+            &spec,
+            &[graph],
+            &minimal_tools,
+            &HardwareCapabilities::default(),
+            &std::env::temp_dir(),
+        );
+        assert!(report.is_valid, "Unexpected issues: {:?}", report.issues);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.code == "DEMUX_NO_DV_DETECTED" && i.severity == IssueSeverity::Info));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.code == "DEMUX_NO_HDR10PLUS_DETECTED" && i.severity == IssueSeverity::Info));
+    }
+
+    #[test]
+    fn demux_audio_only_does_not_require_hdr_tools_or_emit_hdr_notes() {
+        let graph = sample_mkv_graph();
+        let spec = JobSpec {
+            job_id: "t_demux_audio_only".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Demux {
+                output_dir: std::env::temp_dir(),
+                filename_prefix: Some("audio_only".into()),
+                extract_chapters: false,
+                extract_attachments: false,
+                extract_rpu: true,
+                extract_hdr10_plus: true,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::Drop,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let mut minimal_tools = HashMap::new();
+        minimal_tools.insert(ToolKind::MkvExtract, PathBuf::from("mkvextract.exe"));
+
+        let report = JobValidator::validate(
+            &spec,
+            &[graph],
+            &minimal_tools,
+            &HardwareCapabilities::default(),
+            &std::env::temp_dir(),
+        );
+        assert!(report.is_valid, "Unexpected issues: {:?}", report.issues);
+        assert!(!report
+            .issues
+            .iter()
+            .any(|i| i.code.starts_with("DEMUX_NO_") || i.code == "MISSING_TOOL"));
+    }
+
+    #[test]
+    fn validates_intel_qsvencc_and_amd_vceencc_and_warns_on_ffmpeg_dynamic_hdr() {
+        use nexusmuxer_protocol::{GpuDeviceInfo, GpuVendor, VideoCropMode, VideoRateControl};
+
+        let graph = sample_mkv_graph();
+        let mut tools = HashMap::new();
+        tools.insert(ToolKind::MkvMerge, PathBuf::from("mkvmerge.exe"));
+        tools.insert(ToolKind::DoviTool, PathBuf::from("dovi_tool.exe"));
+        tools.insert(ToolKind::Hdr10PlusTool, PathBuf::from("hdr10plus_tool.exe"));
+        tools.insert(ToolKind::QsvEncC, PathBuf::from("QSVEncC64.exe"));
+        tools.insert(ToolKind::VceEncC, PathBuf::from("VCEEncC64.exe"));
+        tools.insert(ToolKind::Ffmpeg, PathBuf::from("ffmpeg.exe"));
+
+        let hw = HardwareCapabilities {
+            qsv_available: true,
+            qsvencc_available: true,
+            amf_available: true,
+            vceencc_available: true,
+            gpus: vec![
+                GpuDeviceInfo {
+                    device_id: 1,
+                    vendor: GpuVendor::Intel,
+                    name: "Intel Arc A770".into(),
+                    vram_mb: Some(16384),
+                    driver_version: None,
+                    supports_h264: true,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_av1: true,
+                    supports_dynamic_hdr_encode: true,
+                },
+                GpuDeviceInfo {
+                    device_id: 0,
+                    vendor: GpuVendor::Amd,
+                    name: "AMD Radeon RX 6800 XT".into(),
+                    vram_mb: Some(16384),
+                    driver_version: None,
+                    supports_h264: true,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_av1: false,
+                    supports_dynamic_hdr_encode: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let make_spec = |backend: VideoEncoderBackend, codec: TargetVideoCodec, gpu_id: Option<u32>| JobSpec {
+            job_id: "t_gpu".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: std::env::temp_dir().join("out.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend,
+                    codec,
+                    gpu_device_id: gpu_id,
+                    rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                    preset: None,
+                    bit_depth: 10,
+                    hdr_mode: VideoHdrEncodeMode::PreserveDynamicHdr,
+                    crop: VideoCropMode::AutoHw,
+                    resize: None,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        // QSVEncC AV1 with gpu_device_id=Some(0) (auto) succeeds
+        let rep_qsv = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::QsvEncC, TargetVideoCodec::Av1, Some(0)),
+            std::slice::from_ref(&graph),
+            &tools,
+            &hw,
+            &std::env::temp_dir(),
+        );
+        assert!(rep_qsv.is_valid, "Unexpected issues: {:?}", rep_qsv.issues);
+
+        // VCEEncC AV1 on RX 6800 XT (no AV1 encode) reports GPU_NO_AV1_ENCODE
+        let rep_amd = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::VceEncC, TargetVideoCodec::Av1, Some(0)),
+            std::slice::from_ref(&graph),
+            &tools,
+            &hw,
+            &std::env::temp_dir(),
+        );
+        assert!(!rep_amd.is_valid);
+        assert!(rep_amd.issues.iter().any(|i| i.code == "GPU_NO_AV1_ENCODE"));
+
+        // FFmpeg QSV with PreserveDynamicHdr emits warning
+        let rep_ff_qsv = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::FfmpegQsv, TargetVideoCodec::Hevc, None),
+            &[graph],
+            &tools,
+            &hw,
+            &std::env::temp_dir(),
+        );
+        assert!(rep_ff_qsv
+            .issues
+            .iter()
+            .any(|i| i.code == "FFMPEG_QSV_NO_DYNAMIC_HDR"));
+    }
+}

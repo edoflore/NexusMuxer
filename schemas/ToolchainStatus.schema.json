@@ -1,0 +1,104 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ToolchainStatus",
+  "type": "object",
+  "required": [
+    "core_ready",
+    "search_dirs",
+    "tools"
+  ],
+  "properties": {
+    "core_ready": {
+      "type": "boolean"
+    },
+    "search_dirs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ToolBinaryInfo"
+      }
+    }
+  },
+  "definitions": {
+    "ToolBinaryInfo": {
+      "type": "object",
+      "required": [
+        "available",
+        "filename",
+        "kind",
+        "required_core",
+        "source"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filename": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ToolKind"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_core": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/ToolSource"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ToolKind": {
+      "type": "string",
+      "enum": [
+        "ffmpeg",
+        "ffprobe",
+        "mkv_merge",
+        "mkv_extract",
+        "mkv_prop_edit",
+        "mp4_box",
+        "ts_muxer",
+        "dovi_tool",
+        "hdr10_plus_tool",
+        "media_info_cli",
+        "media_info_dll",
+        "nv_enc_c",
+        "qsv_enc_c",
+        "vce_enc_c",
+        "subtitle_edit"
+      ]
+    },
+    "ToolSource": {
+      "type": "string",
+      "enum": [
+        "override",
+        "portable_dir",
+        "local_app_data",
+        "system_path",
+        "missing"
+      ]
+    }
+  }
+}

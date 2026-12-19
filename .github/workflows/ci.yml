@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Backend Tests & GUI Typecheck (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Export IPC schemas, verify & build GUI frontend
+        shell: pwsh
+        run: |
+          cargo run --bin nexmux -- export-schema --out .\schemas
+          Push-Location gui
+          npm ci
+          npm run gen:types
+          npx tsc --noEmit
+          npm run build
+          Pop-Location
+
+      - name: Check Tauri desktop backend
+        shell: pwsh
+        run: |
+          Push-Location gui/src-tauri
+          cargo check
+          Pop-Location

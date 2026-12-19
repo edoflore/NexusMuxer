@@ -1,0 +1,565 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MediaGraph",
+  "description": "Unified representation of a media file (container or standalone component) built by combining MediaInfo, ffprobe, and mkvmerge -J.",
+  "type": "object",
+  "required": [
+    "attachments_count",
+    "chapters",
+    "container",
+    "file_size_bytes",
+    "path",
+    "probe_warnings",
+    "tracks"
+  ],
+  "properties": {
+    "attachments_count": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Chapter"
+      }
+    },
+    "container": {
+      "$ref": "#/definitions/ContainerFormat"
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "file_size_bytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "mediainfo_general_text": {
+      "description": "\"General\" text section produced by MediaInfo (standard text format).",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "overall_bitrate_bps": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "path": {
+      "type": "string"
+    },
+    "probe_warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "title": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Track"
+      }
+    }
+  },
+  "definitions": {
+    "Chapter": {
+      "type": "object",
+      "required": [
+        "start_ms",
+        "title"
+      ],
+      "properties": {
+        "end_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "ContainerFormat": {
+      "type": "string",
+      "enum": [
+        "matroska",
+        "web_m",
+        "mp4",
+        "mov",
+        "mpeg_ts",
+        "m2ts",
+        "avi",
+        "mpeg_ps",
+        "bluray_playlist",
+        "raw_hevc",
+        "raw_avc",
+        "raw_av1",
+        "raw_audio",
+        "subtitle_file",
+        "dolby_vision_rpu",
+        "hdr10_plus_json",
+        "chapters_file",
+        "unknown"
+      ]
+    },
+    "DolbyVisionInfo": {
+      "type": "object",
+      "required": [
+        "has_rpu",
+        "profile"
+      ],
+      "properties": {
+        "bl_signal_compatibility_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "codec_string": {
+          "description": "E.g. \"dvhe.07.06\", \"dvhe.08.06\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enhancement_layer": {
+          "description": "Distinguishes MEL vs FEL for UHD Blu-ray Profile 7.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnhancementLayerType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_rpu": {
+          "type": "boolean"
+        },
+        "profile": {
+          "$ref": "#/definitions/DolbyVisionProfile"
+        }
+      }
+    },
+    "DolbyVisionProfile": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "profile4",
+            "profile5",
+            "profile7",
+            "profile8_1",
+            "profile8_2",
+            "profile8_4"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "other"
+          ],
+          "properties": {
+            "other": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EnhancementLayerType": {
+      "type": "string",
+      "enum": [
+        "mel",
+        "fel",
+        "unknown"
+      ]
+    },
+    "HdrInfo": {
+      "type": "object",
+      "required": [
+        "has_hdr10_plus",
+        "is_hdr10",
+        "is_hlg"
+      ],
+      "properties": {
+        "dolby_vision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DolbyVisionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_hdr10_plus": {
+          "type": "boolean"
+        },
+        "is_hdr10": {
+          "type": "boolean"
+        },
+        "is_hlg": {
+          "type": "boolean"
+        },
+        "mastering_display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_cll": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_fall": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "Rational": {
+      "description": "Exact rational fraction to avoid rounding errors (e.g. 24000/1001).",
+      "type": "object",
+      "required": [
+        "den",
+        "num"
+      ],
+      "properties": {
+        "den": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "num": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SubtitleFormat": {
+      "type": "string",
+      "enum": [
+        "srt",
+        "ass",
+        "pgs",
+        "vob_sub",
+        "web_vtt",
+        "ttxt",
+        "unknown"
+      ]
+    },
+    "Track": {
+      "type": "object",
+      "required": [
+        "codec_id",
+        "codec_name",
+        "delay_ms",
+        "details",
+        "index",
+        "is_default",
+        "is_forced",
+        "kind"
+      ],
+      "properties": {
+        "bitrate_bps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "codec_id": {
+          "type": "string"
+        },
+        "codec_name": {
+          "type": "string"
+        },
+        "container_track_id": {
+          "description": "Container-specific track ID (e.g. mkvmerge track ID or TS PID).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "delay_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "details": {
+          "$ref": "#/definitions/TrackDetails"
+        },
+        "ffprobe_stream_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "index": {
+          "description": "Normalized internal NexusMuxer index (0-based).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "is_default": {
+          "type": "boolean"
+        },
+        "is_forced": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/definitions/TrackKind"
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mediainfo_text": {
+          "description": "Expanded technical details for this track in MediaInfo text format.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TrackDetails": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "hdr",
+            "height",
+            "type",
+            "width"
+          ],
+          "properties": {
+            "bit_depth": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "color_primaries": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "frame_rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Rational"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hdr": {
+              "$ref": "#/definitions/HdrInfo"
+            },
+            "height": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "matrix_coefficients": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "transfer_characteristics": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "video"
+              ]
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "channels",
+            "has_atmos",
+            "has_dts_x",
+            "is_lossless",
+            "type"
+          ],
+          "properties": {
+            "channel_layout": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channels": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0.0
+            },
+            "dialnorm_db": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int8"
+            },
+            "has_atmos": {
+              "type": "boolean"
+            },
+            "has_dts_x": {
+              "type": "boolean"
+            },
+            "is_lossless": {
+              "type": "boolean"
+            },
+            "sample_rate_hz": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "audio"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "format",
+            "is_graphical",
+            "type"
+          ],
+          "properties": {
+            "format": {
+              "$ref": "#/definitions/SubtitleFormat"
+            },
+            "is_graphical": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "subtitle"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "count",
+            "format",
+            "type"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "format": {
+              "description": "E.g. \"Matroska XML\", \"OGM Text\", \"MP4 / QuickTime\", \"FFmpeg Metadata\".",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "chapters"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "TrackKind": {
+      "type": "string",
+      "enum": [
+        "video",
+        "audio",
+        "subtitle",
+        "chapters"
+      ]
+    }
+  }
+}

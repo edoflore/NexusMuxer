@@ -1,0 +1,222 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "JobEvent",
+  "description": "Real-time events emitted by the back-end to the GUI during a job.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "job_id",
+        "total_nodes"
+      ],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": [
+            "job_started"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "total_nodes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "job_id",
+        "label",
+        "node_id",
+        "reused_from_cache"
+      ],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": [
+            "node_started"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "reused_from_cache": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "job_id",
+        "node_id",
+        "percent"
+      ],
+      "properties": {
+        "eta_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "node_progress"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "percent": {
+          "type": "number",
+          "format": "float"
+        },
+        "throughput_mb_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "elapsed_ms",
+        "event",
+        "job_id",
+        "node_id"
+      ],
+      "properties": {
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "node_completed"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "job_id",
+        "level",
+        "message"
+      ],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": [
+            "log_line"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/definitions/LogLevel"
+        },
+        "message": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "elapsed_ms",
+        "event",
+        "job_id",
+        "status"
+      ],
+      "properties": {
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "job_finished"
+          ]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "output_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/JobTerminalStatus"
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "JobTerminalStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "LogLevel": {
+      "type": "string",
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error"
+      ]
+    }
+  }
+}

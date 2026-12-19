@@ -32,7 +32,7 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
-| `packaging/` | Inno Setup 6 script, SignPath XML configs, and third-party license notices |
+| `packaging/` | Inno Setup 6 script, local signing certificates, and third-party license notices |
 | `schemas/` | 16 generated JSON Schemas for IPC protocol v1.5.0 |
 | `scripts/` | Toolchain fetch, release build, brand asset, and certificate scripts |
 
@@ -66,15 +66,9 @@ See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC protocol details and [scr
 
 ---
 
-## Code Signing
+## Integrity & Code Signing
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-Official public releases are built and signed transparently on GitHub-hosted runners via `.github/workflows/release.yml`. See:
-
-- [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Official signing scope, roles, MFA policy, and verification steps.
-- [docs/SIGNPATH_SETUP.md](docs/SIGNPATH_SETUP.md) — Maintainer onboarding checklist for GitHub Actions + SignPath Foundation.
-- [packaging/certs/README.md](packaging/certs/README.md) — Notes on optional local development signing vs. public production signing.
+Release builds generate `dist\SHA256SUMS.txt` for verifying downloaded artifacts and support Authenticode signing via `scripts/build-release.ps1`. See [packaging/certs/README.md](packaging/certs/README.md) for the public `Edoardo Flore` local signing certificate and verification helper (`Trust-EdoardoFlore-Cert.ps1`).
 
 ---
 

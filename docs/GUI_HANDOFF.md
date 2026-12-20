@@ -9,8 +9,8 @@ Rust back-end over the NDJSON IPC protocol, without needing to inspect the inter
 ## 1. Identity, Paths, and Daemon Lifecycle
 
 - **Official Name:** NexusMuxer (short alias: NexMux)
-- **Back-End Version:** `1.0.0` (see `Cargo.toml` for current release version)
-- **IPC Protocol Version:** `1.5.0` (multi-vendor GPU hardware encoding via NVEncC/QSVEncC/VCEEncC, first-class chapters track; see `crates/nexusmuxer-protocol`)
+- **Back-End Version:** `1.0.1` (see `Cargo.toml` for current release version)
+- **IPC Protocol Version:** `1.6.0` (instant GPU/toolchain caching, separate encode/decode GPU capabilities, workload-aware hybrid GPU routing, `refresh_hardware`, first-class chapters track; see `crates/nexusmuxer-protocol`)
 - **Windows IPC Channel (Named Pipe):** `\\.\pipe\nexusmuxer-ipc`
 - **IPC Fallback (embedding/debug):** `nexusmuxer.exe serve --stdio`
 - **Win32 Session AppMutex:** `NexusMuxerAppMutex` (shared with Inno Setup `AppMutex`)
@@ -49,7 +49,7 @@ broadcast events for all active jobs (`kind: "event"`).
 
 ### Example Responses and Events (`IpcMessage`)
 ```json
-{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.5.0","daemon_version":"1.0.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
+{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.6.0","daemon_version":"1.0.1","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
 {"kind":"event","event":{"event":"node_progress","job_id":"a1b2c3d4e5f6","node_id":"dv7_to_81_pipe_op0","percent":42.5,"throughput_mb_s":null,"eta_seconds":51}}
 {"kind":"error","id":"req-9","code":-32007,"message":"Pre-flight validation failed","details":{"is_valid":false,"issues":[...]}}
 ```
@@ -62,7 +62,8 @@ broadcast events for all active jobs (`kind: "event"`).
 | :--- | :--- | :--- | :--- |
 | `ping` | *(none)* | `pong` | Health check and protocol version verification |
 | `get_toolchain` | *(none)* | `toolchain` | External toolchain diagnostics panel |
-| `get_hardware` | *(none)* | `hardware` | Detected GPU adapters, VRAM, and hardware HEVC 10-bit / AV1 encode capabilities |
+| `get_hardware` | *(none)* | `hardware` | Detected GPU adapters, VRAM, encode/decode capabilities (served from cache) |
+| `refresh_hardware` | *(none)* | `hardware` | Force a live GPU re-probe and refresh in-memory and disk cache |
 | `probe` | `path` | `media_graph` | Drag-and-drop analysis of containers and elementary streams |
 | `crop_detect` | `path`, `prefer_cuda?` | `auto_crop` | Hardware-accelerated black-bar detection |
 | `list_presets` | *(none)* | `presets` | Unified list of built-in + custom presets (`is_custom`) |

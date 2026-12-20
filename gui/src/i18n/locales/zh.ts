@@ -655,4 +655,7 @@ export const zh: TranslationDictionary = {
   "mux.demuxRpuShort": "DV RPU",
   "mux.demuxHdr10PlusShort": "HDR10+",
   "queue.col.duration": "耗时",
+  "status.detectingGpu": "正在检测 GPU...",
+  "system.gpuEncodeLabel": "编码:",
+  "system.gpuDecodeLabel": "解码:",
 };

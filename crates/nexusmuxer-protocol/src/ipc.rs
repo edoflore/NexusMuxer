@@ -31,8 +31,10 @@ pub enum IpcMethod {
     Ping,
     /// Full external toolchain status (`nexmux doctor`).
     GetToolchain,
-    /// GPU hardware detection (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA).
+    /// GPU hardware detection (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA), served from cache when available.
     GetHardware,
+    /// Forces a live re-probe of GPU hardware capabilities and updates the in-memory and disk cache.
+    RefreshHardware,
     /// Unified MediaGraph analysis of a container or standalone component.
     Probe { path: PathBuf },
     /// Black-bar auto-crop accelerated via GPU hardware decoding (CUDA/D3D11VA/QSV) or CPU fallback.
@@ -486,8 +488,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.5.0".into(),
-                daemon_version: "1.0.0".into(),
+                protocol_version: "1.6.0".into(),
+                daemon_version: "1.0.1".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };

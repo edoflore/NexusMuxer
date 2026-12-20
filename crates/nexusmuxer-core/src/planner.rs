@@ -1,11 +1,12 @@
 use crate::dag::{DagExecutionPlan, ExecutableNode, PipeProducerSpec};
 use crate::scratch::ScratchManager;
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, HdrProcessingOp, JobOutputMode,
-    JobSpec, MediaGraph, NodeResource, Rational, SpeedConversionPreset, SubtitleFormat,
-    SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track,
-    TrackAction, TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
-    VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
+    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, HardwareCapabilities,
+    HdrProcessingOp, JobOutputMode, JobSpec, MediaGraph, NodeResource, Rational,
+    SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
+    TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
+    TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode, VideoRateControl,
+    VideoTranscodeSpec,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -57,6 +58,9 @@ pub struct PlannerOptions {
     pub detected_crops: HashMap<(usize, u32), AutoCropResult>,
     /// When true (default), uses an in-RAM `ffmpeg -> dovi_tool/hdr10plus_tool` pipe to avoid intermediate raw `.hevc` files.
     pub enable_streaming_pipe: bool,
+    /// Detected GPU hardware capabilities used to select hardware (`--avhw`) vs software (`--avsw`)
+    /// or cross-GPU FFmpeg decoding (e.g. Intel QSV AV1 decode -> NVIDIA NVENC encode).
+    pub hardware: Option<HardwareCapabilities>,
 }
 
 impl Default for PlannerOptions {
@@ -68,6 +72,7 @@ impl Default for PlannerOptions {
             priority: ProcessPriority::BelowNormal,
             detected_crops: HashMap::new(),
             enable_streaming_pipe: true,
+            hardware: None,
         }
     }
 }
@@ -1836,6 +1841,24 @@ impl<'a> PlanBuilder<'a> {
         Ok((rpu_path_opt, hdr10plus_path_opt))
     }
 
+    fn target_gpu_supports_hw_decode(
+        &self,
+        vspec: &VideoTranscodeSpec,
+        source_codec: &str,
+        source_bit_depth: Option<u8>,
+    ) -> bool {
+        let Some(hw) = self.options.hardware.as_ref() else {
+            return true;
+        };
+        let Some(gpu) = hw.find_gpu(vspec.backend.vendor(), vspec.gpu_device_id) else {
+            return true;
+        };
+        if !gpu.has_decode_info() {
+            return true;
+        }
+        gpu.supports_source_decode(source_codec, source_bit_depth)
+    }
+
     fn plan_video_transcode(
         &mut self,
         op_idx: usize,
@@ -1850,6 +1873,33 @@ impl<'a> PlanBuilder<'a> {
             TargetVideoCodec::Av1 => ("ivf", "V_AV1".to_string()),
             TargetVideoCodec::H264 => ("h264", "V_MPEG4/ISO/AVC".to_string()),
         };
+
+        let source_codec = format!("{} {}", track.codec_id, track.codec_name);
+        let source_bit_depth_opt = match &track.details {
+            TrackDetails::Video(v) => v.bit_depth,
+            _ => None,
+        };
+        let target_can_hw_decode =
+            self.target_gpu_supports_hw_decode(vspec, &source_codec, source_bit_depth_opt);
+        let rigaya_reader_arg = if target_can_hw_decode {
+            "--avhw"
+        } else {
+            "--avsw"
+        };
+        let is_rigaya = matches!(
+            vspec.backend,
+            VideoEncoderBackend::NvEncC
+                | VideoEncoderBackend::QsvEncC
+                | VideoEncoderBackend::VceEncC
+        );
+        if is_rigaya && !target_can_hw_decode {
+            self.warnings.push(format!(
+                "Track #{}: target {:?} GPU does not support hardware decoding of {}; using software decode (--avsw) with hardware encoding.",
+                track.index,
+                vspec.backend.vendor(),
+                track.codec_name
+            ));
+        }
 
         let out_path = if is_demux_mode {
             self.demux_target_path(op, track, ext)
@@ -1904,7 +1954,7 @@ impl<'a> PlanBuilder<'a> {
                 let mut args = vec![
                     "-d".into(),
                     vspec.gpu_device_id.unwrap_or(0).to_string(),
-                    "--avhw".into(),
+                    rigaya_reader_arg.into(),
                     "-i".into(),
                     graph.path.display().to_string(),
                     "-c".into(),
@@ -1980,7 +2030,7 @@ impl<'a> PlanBuilder<'a> {
                     args.extend(["-d".into(), id.to_string()]);
                 }
                 args.extend([
-                    "--avhw".into(),
+                    rigaya_reader_arg.into(),
                     "-i".into(),
                     graph.path.display().to_string(),
                     "-c".into(),
@@ -2055,7 +2105,7 @@ impl<'a> PlanBuilder<'a> {
                 let mut args = vec![
                     "-d".into(),
                     vspec.gpu_device_id.unwrap_or(0).to_string(),
-                    "--avhw".into(),
+                    rigaya_reader_arg.into(),
                     "-i".into(),
                     graph.path.display().to_string(),
                     "-c".into(),
@@ -2119,11 +2169,10 @@ impl<'a> PlanBuilder<'a> {
                 };
 
                 let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
-                let source_bit_depth = match &track.details {
-                    TrackDetails::Video(v) => v.bit_depth.unwrap_or(8),
-                    _ => 8,
-                };
-                let zero_copy_cuda = vfilters.is_empty() && vspec.bit_depth == source_bit_depth;
+                let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
+                let zero_copy_cuda = target_can_hw_decode
+                    && vfilters.is_empty()
+                    && vspec.bit_depth == source_bit_depth;
 
                 let mut args = vec![
                     "-nostdin".into(),
@@ -2134,13 +2183,36 @@ impl<'a> PlanBuilder<'a> {
                     "-y".into(),
                     "-threads".into(),
                     "0".into(),
-                    "-hwaccel".into(),
-                    "cuda".into(),
-                    "-hwaccel_device".into(),
-                    vspec.gpu_device_id.unwrap_or(0).to_string(),
                 ];
-                if zero_copy_cuda {
-                    args.extend(["-hwaccel_output_format".into(), "cuda".into()]);
+                if target_can_hw_decode {
+                    args.extend([
+                        "-hwaccel".into(),
+                        "cuda".into(),
+                        "-hwaccel_device".into(),
+                        vspec.gpu_device_id.unwrap_or(0).to_string(),
+                    ]);
+                    if zero_copy_cuda {
+                        args.extend(["-hwaccel_output_format".into(), "cuda".into()]);
+                    }
+                } else {
+                    let alt_hwaccel = self
+                        .options
+                        .hardware
+                        .as_ref()
+                        .and_then(|hw| hw.preferred_crop_hwaccel_for(Some(&source_codec), source_bit_depth_opt));
+                    if alt_hwaccel == Some("qsv") {
+                        let sys_fmt = if source_bit_depth >= 10 { "p010le" } else { "nv12" };
+                        args.extend(["-hwaccel".into(), "qsv".into(), "-hwaccel_output_format".into(), sys_fmt.into()]);
+                        self.warnings.push(format!(
+                            "Track #{}: NVIDIA GPU cannot hardware-decode {}; offloading decode to Intel QSV ({sys_fmt}) before NVENC encode.",
+                            track.index, track.codec_name
+                        ));
+                    } else {
+                        self.warnings.push(format!(
+                            "Track #{}: NVIDIA GPU cannot hardware-decode {}; using CPU software decode before NVENC encode.",
+                            track.index, track.codec_name
+                        ));
+                    }
                 }
                 args.extend([
                     "-i".into(),
@@ -2223,11 +2295,10 @@ impl<'a> PlanBuilder<'a> {
                 };
 
                 let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
-                let source_bit_depth = match &track.details {
-                    TrackDetails::Video(v) => v.bit_depth.unwrap_or(8),
-                    _ => 8,
-                };
-                let zero_copy_qsv = vfilters.is_empty() && vspec.bit_depth == source_bit_depth;
+                let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
+                let zero_copy_qsv = target_can_hw_decode
+                    && vfilters.is_empty()
+                    && vspec.bit_depth == source_bit_depth;
 
                 let mut args = vec![
                     "-nostdin".into(),
@@ -2246,9 +2317,27 @@ impl<'a> PlanBuilder<'a> {
                         "-hwaccel_output_format".into(),
                         "qsv".into(),
                     ]);
-                } else {
+                } else if target_can_hw_decode {
                     // Use D3D11VA for clean system-memory transfer when software filters or p010le apply.
                     args.extend(["-hwaccel".into(), "d3d11va".into()]);
+                } else {
+                    let alt_hwaccel = self
+                        .options
+                        .hardware
+                        .as_ref()
+                        .and_then(|hw| hw.preferred_crop_hwaccel_for(Some(&source_codec), source_bit_depth_opt));
+                    if alt_hwaccel == Some("cuda") {
+                        args.extend(["-hwaccel".into(), "cuda".into()]);
+                        self.warnings.push(format!(
+                            "Track #{}: Intel QSV cannot hardware-decode {}; offloading decode to NVIDIA CUDA before QSV encode.",
+                            track.index, track.codec_name
+                        ));
+                    } else {
+                        self.warnings.push(format!(
+                            "Track #{}: Intel QSV cannot hardware-decode {}; using CPU software decode before QSV encode.",
+                            track.index, track.codec_name
+                        ));
+                    }
                 }
                 args.extend([
                     "-i".into(),
@@ -2321,11 +2410,10 @@ impl<'a> PlanBuilder<'a> {
                 };
 
                 let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
-                let source_bit_depth = match &track.details {
-                    TrackDetails::Video(v) => v.bit_depth.unwrap_or(8),
-                    _ => 8,
-                };
-                let zero_copy_d3d11 = vfilters.is_empty() && vspec.bit_depth == source_bit_depth;
+                let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
+                let zero_copy_d3d11 = target_can_hw_decode
+                    && vfilters.is_empty()
+                    && vspec.bit_depth == source_bit_depth;
 
                 let mut args = vec![
                     "-nostdin".into(),
@@ -2336,11 +2424,37 @@ impl<'a> PlanBuilder<'a> {
                     "-y".into(),
                     "-threads".into(),
                     "0".into(),
-                    "-hwaccel".into(),
-                    "d3d11va".into(),
                 ];
-                if zero_copy_d3d11 {
-                    args.extend(["-hwaccel_output_format".into(), "d3d11".into()]);
+                if target_can_hw_decode {
+                    args.extend(["-hwaccel".into(), "d3d11va".into()]);
+                    if zero_copy_d3d11 {
+                        args.extend(["-hwaccel_output_format".into(), "d3d11".into()]);
+                    }
+                } else {
+                    let alt_hwaccel = self
+                        .options
+                        .hardware
+                        .as_ref()
+                        .and_then(|hw| hw.preferred_crop_hwaccel_for(Some(&source_codec), source_bit_depth_opt));
+                    if alt_hwaccel == Some("cuda") {
+                        args.extend(["-hwaccel".into(), "cuda".into()]);
+                        self.warnings.push(format!(
+                            "Track #{}: AMD GPU cannot hardware-decode {}; offloading decode to NVIDIA CUDA before AMF encode.",
+                            track.index, track.codec_name
+                        ));
+                    } else if alt_hwaccel == Some("qsv") {
+                        let sys_fmt = if source_bit_depth >= 10 { "p010le" } else { "nv12" };
+                        args.extend(["-hwaccel".into(), "qsv".into(), "-hwaccel_output_format".into(), sys_fmt.into()]);
+                        self.warnings.push(format!(
+                            "Track #{}: AMD GPU cannot hardware-decode {}; offloading decode to Intel QSV ({sys_fmt}) before AMF encode.",
+                            track.index, track.codec_name
+                        ));
+                    } else {
+                        self.warnings.push(format!(
+                            "Track #{}: AMD GPU cannot hardware-decode {}; using CPU software decode before AMF encode.",
+                            track.index, track.codec_name
+                        ));
+                    }
                 }
                 args.extend([
                     "-i".into(),
@@ -6384,5 +6498,161 @@ mod tests {
             .find(|n| n.id == "mux_mkv_final")
             .unwrap();
         assert!(mkv_node.args.iter().any(|a| a == "--no-chapters"));
+    }
+
+    #[test]
+    fn hybrid_gpu_routing_selects_avsw_for_nvencc_av1_and_qsv_decode_for_ffmpeg_nvenc() {
+        use nexusmuxer_protocol::{GpuDeviceInfo, GpuVendor, HardwareCapabilities};
+
+        let hw = HardwareCapabilities {
+            cuda_available: true,
+            nvdec_available: true,
+            nvenc_available: true,
+            nvencc_available: true,
+            ffmpeg_cuda_hwaccel: true,
+            qsv_available: true,
+            qsvencc_available: true,
+            ffmpeg_qsv_hwaccel: true,
+            ffmpeg_d3d11va_hwaccel: true,
+            gpus: vec![
+                GpuDeviceInfo {
+                    device_id: 0,
+                    vendor: GpuVendor::Nvidia,
+                    name: "NVIDIA GeForce RTX 2060".into(),
+                    vram_mb: Some(6144),
+                    driver_version: Some("591.44".into()),
+                    supports_h264: true,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_av1: false,
+                    supports_dynamic_hdr_encode: true,
+                    supports_h264_decode: true,
+                    supports_hevc_decode: true,
+                    supports_hevc_10bit_decode: true,
+                    supports_av1_decode: false,
+                    supports_vp9_decode: true,
+                    is_integrated: false,
+                },
+                GpuDeviceInfo {
+                    device_id: 1,
+                    vendor: GpuVendor::Intel,
+                    name: "Intel Iris Xe Graphics".into(),
+                    vram_mb: Some(1024),
+                    driver_version: Some("31.0.101.3222".into()),
+                    supports_h264: true,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_av1: false,
+                    supports_dynamic_hdr_encode: true,
+                    supports_h264_decode: true,
+                    supports_hevc_decode: true,
+                    supports_hevc_10bit_decode: true,
+                    supports_av1_decode: true,
+                    supports_vp9_decode: true,
+                    is_integrated: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut av1_graph = sample_graph();
+        av1_graph.tracks[0].codec_id = "V_AV1".into();
+        av1_graph.tracks[0].codec_name = "AV1".into();
+        if let TrackDetails::Video(ref mut v) = av1_graph.tracks[0].details {
+            v.bit_depth = Some(10);
+            v.hdr = HdrInfo::default();
+        }
+
+        let opts = PlannerOptions {
+            hardware: Some(hw.clone()),
+            ..Default::default()
+        };
+
+        // 1. AV1 input + NVEncC on RTX 2060 must switch from --avhw to --avsw
+        let nvencc_av1_spec = JobSpec {
+            job_id: "route_nvencc_av1".into(),
+            inputs: vec![av1_graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Out\av1_to_hevc.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend: VideoEncoderBackend::NvEncC,
+                    codec: TargetVideoCodec::Hevc,
+                    gpu_device_id: Some(0),
+                    rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                    preset: Some("P6".into()),
+                    bit_depth: 10,
+                    hdr_mode: VideoHdrEncodeMode::Sdr,
+                    crop: VideoCropMode::None,
+                    resize: None,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_av1 = JobPlanner::plan(&nvencc_av1_spec, &[av1_graph.clone()], &all_tools(), &opts).unwrap();
+        let node = planned_av1.dag.nodes.iter().find(|n| n.id == "nvencc_encode_op0").unwrap();
+        assert!(node.args.iter().any(|a| a == "--avsw"));
+        assert!(!node.args.iter().any(|a| a == "--avhw"));
+
+        // 2. HEVC 10-bit DV input + NVEncC on RTX 2060 keeps --avhw
+        let hevc_graph = sample_graph();
+        let nvencc_hevc_spec = JobSpec {
+            job_id: "route_nvencc_hevc".into(),
+            inputs: vec![hevc_graph.path.clone()],
+            ..nvencc_av1_spec.clone()
+        };
+        let planned_hevc = JobPlanner::plan(&nvencc_hevc_spec, &[hevc_graph], &all_tools(), &opts).unwrap();
+        let node_hevc = planned_hevc.dag.nodes.iter().find(|n| n.id == "nvencc_encode_op0").unwrap();
+        assert!(node_hevc.args.iter().any(|a| a == "--avhw"));
+
+        // 3. AV1 10-bit input + FFmpeg NVENC on hybrid RTX 2060 + Iris Xe offloads decode to QSV p010le
+        let ff_av1_spec = JobSpec {
+            job_id: "route_ff_nvenc_av1".into(),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend: VideoEncoderBackend::FfmpegNvenc,
+                    codec: TargetVideoCodec::Hevc,
+                    gpu_device_id: Some(0),
+                    rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                    preset: Some("p6".into()),
+                    bit_depth: 10,
+                    hdr_mode: VideoHdrEncodeMode::Sdr,
+                    crop: VideoCropMode::None,
+                    resize: None,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            ..nvencc_av1_spec
+        };
+        let planned_ff = JobPlanner::plan(&ff_av1_spec, &[av1_graph], &all_tools(), &opts).unwrap();
+        let node_ff = planned_ff.dag.nodes.iter().find(|n| n.id == "ffmpeg_nvenc_op0").unwrap();
+        assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel", "qsv"]));
+        assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel_output_format", "p010le"]));
+        assert!(node_ff.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
     }
 }

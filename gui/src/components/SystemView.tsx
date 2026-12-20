@@ -161,6 +161,9 @@ export const SystemView: React.FC<SystemViewProps> = ({
                         </strong>
                       </div>
                       <div className="badge-row">
+                        <span className="prop-label" style={{ minWidth: 50, fontSize: 10.5 }}>
+                          {t("system.gpuEncodeLabel")}
+                        </span>
                         <span className="badge badge-info">
                           H.264: {gpu.supports_h264 ? yesLabel : noLabel}
                         </span>
@@ -181,6 +184,33 @@ export const SystemView: React.FC<SystemViewProps> = ({
                           DV/HDR10+: {gpu.supports_dynamic_hdr_encode ? yesLabel : noLabel}
                         </span>
                       </div>
+                      {(gpu.supports_h264_decode ||
+                        gpu.supports_hevc_decode ||
+                        gpu.supports_hevc_10bit_decode ||
+                        gpu.supports_av1_decode ||
+                        gpu.supports_vp9_decode) && (
+                        <div className="badge-row">
+                          <span className="prop-label" style={{ minWidth: 50, fontSize: 10.5 }}>
+                            {t("system.gpuDecodeLabel")}
+                          </span>
+                          <span className="badge badge-info">
+                            H.264: {gpu.supports_h264_decode ? yesLabel : noLabel}
+                          </span>
+                          <span className="badge badge-info">
+                            HEVC 10-bit: {gpu.supports_hevc_10bit_decode ? yesLabel : noLabel}
+                          </span>
+                          <span
+                            className={`badge ${
+                              gpu.supports_av1_decode ? "badge-hdr" : "badge-info"
+                            }`}
+                          >
+                            AV1: {gpu.supports_av1_decode ? yesLabel : noLabel}
+                          </span>
+                          <span className="badge badge-info">
+                            VP9: {gpu.supports_vp9_decode ? yesLabel : noLabel}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

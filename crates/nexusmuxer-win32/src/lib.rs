@@ -25,6 +25,7 @@ pub struct Win32DisplayAdapter {
     pub provider: Option<String>,
     pub driver_version: Option<String>,
     pub vram_mb: Option<u32>,
+    pub matching_device_id: Option<String>,
 }
 
 /// Returns candidate Windows installation directories for NexusMuxer,
@@ -698,6 +699,7 @@ mod imp {
                     provider: read_reg_sz(sub, "ProviderName"),
                     driver_version: read_reg_sz(sub, "DriverVersion"),
                     vram_mb: read_reg_vram_mb(sub),
+                    matching_device_id: read_reg_sz(sub, "MatchingDeviceId"),
                 });
             }
 

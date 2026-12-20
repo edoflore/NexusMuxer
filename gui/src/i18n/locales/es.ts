@@ -666,4 +666,7 @@ export const es: TranslationDictionary = {
   "mux.demuxRpuShort": "DV RPU",
   "mux.demuxHdr10PlusShort": "HDR10+",
   "queue.col.duration": "Duración",
+  "status.detectingGpu": "Detectando GPU...",
+  "system.gpuEncodeLabel": "Encode:",
+  "system.gpuDecodeLabel": "Decode:",
 };

@@ -151,7 +151,7 @@ impl IpcClientManager {
 
         // 3. Wait for the Named Pipe to become available and respond to ping
         let mut last_err = String::from("Timed out waiting for Named Pipe startup");
-        for _ in 0..35 {
+        for attempt in 0..45 {
             {
                 let mut child_guard = self.owned_daemon.lock().await;
                 if let Some(child) = child_guard.as_mut() {
@@ -183,7 +183,8 @@ impl IpcClientManager {
                 }
                 Err(e) => {
                     last_err = e.message;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let delay_ms = if attempt < 10 { 30 } else { 100 };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
         }

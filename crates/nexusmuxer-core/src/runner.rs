@@ -182,6 +182,7 @@ impl JobRunner {
             priority: self.priority,
             detected_crops,
             enable_streaming_pipe: self.enable_streaming_pipe,
+            hardware: Some(ctx.hardware.clone()),
         };
 
         Ok(JobPlanner::plan(spec, &ctx.graphs, &self.tool_paths, &opts)?)
@@ -283,8 +284,6 @@ impl JobRunner {
             return results;
         };
 
-        let hwaccel = hardware.preferred_crop_hwaccel();
-
         for op in &spec.track_ops {
             let needs_auto = match &op.action {
                 TrackAction::TranscodeVideo(v) => {
@@ -327,18 +326,23 @@ impl JobRunner {
                 continue;
             }
 
+            let codec_str = format!("{} {}", track.codec_id, track.codec_name);
+            let hwaccel = hardware.preferred_crop_hwaccel_for(Some(&codec_str), v.bit_depth);
+
             info!(
-                "Starting {} auto-crop on {} (track #{})",
+                "Starting {} auto-crop on {} (track #{}, {})",
                 hwaccel.unwrap_or("CPU"),
                 graph.path.display(),
-                track.index
+                track.index,
+                track.codec_name
             );
 
-            match crop::detect_crop_with_hwaccel(
+            match crop::detect_crop_for_stream(
                 ffmpeg_bin,
                 &graph.path,
                 v.width,
                 v.height,
+                v.bit_depth,
                 graph.duration_ms,
                 hwaccel,
             )

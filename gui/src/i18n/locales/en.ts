@@ -682,4 +682,7 @@ export const en = {
   "mux.demuxRpuShort": "DV RPU",
   "mux.demuxHdr10PlusShort": "HDR10+",
   "queue.col.duration": "Duration",
+  "status.detectingGpu": "Detecting GPUs...",
+  "system.gpuEncodeLabel": "Encode:",
+  "system.gpuDecodeLabel": "Decode:",
 } as const;

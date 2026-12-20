@@ -13,7 +13,7 @@ pub use media::*;
 pub use toolchain::*;
 
 /// Version of the shared IPC schema between back-end and GUI.
-pub const PROTOCOL_VERSION: &str = "1.5.0";
+pub const PROTOCOL_VERSION: &str = "1.6.0";
 
 /// Standard Windows Named Pipe path for GUI communication.
 pub const IPC_NAMED_PIPE: &str = r"\\.\pipe\nexusmuxer-ipc";

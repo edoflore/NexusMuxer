@@ -71,6 +71,7 @@ export const ipcApi = {
   ping: () => ipcCall({ method: "ping" }, "pong"),
   getToolchain: () => ipcCall({ method: "get_toolchain" }, "toolchain"),
   getHardware: () => ipcCall({ method: "get_hardware" }, "hardware"),
+  refreshHardware: () => ipcCall({ method: "refresh_hardware" }, "hardware"),
   probe: (path: string): Promise<MediaGraph> =>
     ipcCall({ method: "probe", params: { path } }, "media_graph"),
   cropDetect: (

@@ -19,9 +19,10 @@ import {
   formatDvProfile,
   formatRational,
   getDefaultPresetForBackend,
-  getPreferredEncoderBackend,
+  getPreferredEncoderForWorkload,
   getPresetsForBackend,
   getVendorForBackend,
+  gpuSupportsCodecEncode,
 } from "../utils/format";
 import {
   getLocalizedOcrLanguages,
@@ -78,7 +79,8 @@ function actionToSelectValue(action: NormalizedTrackAction): ActionSelectValue {
 function buildDefaultAction(
   val: ActionSelectValue,
   trackLanguage?: string | null,
-  hardware?: HardwareCapabilities | null
+  hardware?: HardwareCapabilities | null,
+  hasDynamicHdr?: boolean
 ): NormalizedTrackAction {
   switch (val) {
     case "copy":
@@ -108,18 +110,22 @@ function buildDefaultAction(
     case "hdr:demux_dv_layers":
       return { op: "process_hdr", mode: "demux_dv_layers", include_el: true };
     case "transcode_video": {
-      const backend = getPreferredEncoderBackend(hardware);
-      const vendor = getVendorForBackend(backend);
-      const matchingGpu = hardware?.gpus?.find((g) => (g.vendor ?? "nvidia") === vendor);
+      const requireDynamicHdr = Boolean(hasDynamicHdr);
+      const { backend, gpuDeviceId } = getPreferredEncoderForWorkload(
+        hardware,
+        "hevc",
+        10,
+        requireDynamicHdr
+      );
       return {
         op: "transcode_video",
         backend,
         codec: "hevc",
-        gpu_device_id: matchingGpu ? matchingGpu.device_id : null,
+        gpu_device_id: gpuDeviceId,
         rate_control: { type: "constant_quality", value: 20 },
         preset: getDefaultPresetForBackend(backend),
         bit_depth: 10,
-        hdr_mode: "preserve_dynamic_hdr",
+        hdr_mode: requireDynamicHdr ? "preserve_dynamic_hdr" : "hdr10_only",
         crop: { mode: "auto_hw" },
         resize: null,
       };
@@ -272,15 +278,20 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                 <label className="prop-label">{t("prop.trackAction")}</label>
                 <select
                   value={actionToSelectValue(action)}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const hasDynHdr =
+                      track.details.type === "video" &&
+                      (Boolean(track.details.hdr.dolby_vision) ||
+                        track.details.hdr.has_hdr10_plus);
                     updateAction(
                       buildDefaultAction(
                         e.target.value as ActionSelectValue,
                         track.language,
-                        hardware
+                        hardware,
+                        hasDynHdr
                       )
-                    )
-                  }
+                    );
+                  }}
                 >
                   <option value="copy">{t("prop.action.copy")}</option>
                   <option value="drop">{t("prop.action.drop")}</option>
@@ -760,9 +771,45 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   <label className="prop-label">{t("prop.targetCodec")}</label>
                   <select
                     value={action.codec}
-                    onChange={(e) =>
-                      updateAction({ ...action, codec: e.target.value as TargetVideoCodec })
-                    }
+                    onChange={(e) => {
+                      const nextCodec = e.target.value as TargetVideoCodec;
+                      const requireDyn = action.hdr_mode === "preserve_dynamic_hdr";
+                      const curVendor = getVendorForBackend(action.backend);
+                      const curGpu = (hardware?.gpus ?? []).find(
+                        (g) =>
+                          (g.vendor ?? "nvidia") === curVendor &&
+                          (action.gpu_device_id == null || g.device_id === action.gpu_device_id)
+                      );
+                      if (
+                        hardware &&
+                        curGpu &&
+                        !gpuSupportsCodecEncode(curGpu, nextCodec, action.bit_depth)
+                      ) {
+                        const best = getPreferredEncoderForWorkload(
+                          hardware,
+                          nextCodec,
+                          action.bit_depth,
+                          requireDyn
+                        );
+                        const bestVendor = getVendorForBackend(best.backend);
+                        const bestGpu = (hardware.gpus ?? []).find(
+                          (g) =>
+                            (g.vendor ?? "nvidia") === bestVendor &&
+                            (best.gpuDeviceId == null || g.device_id === best.gpuDeviceId)
+                        );
+                        if (bestGpu && gpuSupportsCodecEncode(bestGpu, nextCodec, action.bit_depth)) {
+                          updateAction({
+                            ...action,
+                            codec: nextCodec,
+                            backend: best.backend,
+                            gpu_device_id: best.gpuDeviceId,
+                            preset: getDefaultPresetForBackend(best.backend),
+                          });
+                          return;
+                        }
+                      }
+                      updateAction({ ...action, codec: nextCodec });
+                    }}
                   >
                     <option value="hevc">HEVC (H.265)</option>
                     <option value="av1">AV1</option>
@@ -867,15 +914,50 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   <label className="prop-label">{t("prop.hdrManagement")}</label>
                   <select
                     value={action.hdr_mode}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextHdr = e.target.value as
+                        | "preserve_dynamic_hdr"
+                        | "hdr10_only"
+                        | "sdr";
+                      if (nextHdr === "preserve_dynamic_hdr" && hardware) {
+                        const curVendor = getVendorForBackend(action.backend);
+                        const curGpu = (hardware.gpus ?? []).find(
+                          (g) =>
+                            (g.vendor ?? "nvidia") === curVendor &&
+                            (action.gpu_device_id == null || g.device_id === action.gpu_device_id)
+                        );
+                        const isStandalone =
+                          action.backend === "nv_enc_c" ||
+                          action.backend === "qsv_enc_c" ||
+                          action.backend === "vce_enc_c";
+                        if (!isStandalone || (curGpu && !curGpu.supports_dynamic_hdr_encode)) {
+                          const best = getPreferredEncoderForWorkload(
+                            hardware,
+                            action.codec,
+                            action.bit_depth,
+                            true
+                          );
+                          const bestStandalone =
+                            best.backend === "nv_enc_c" ||
+                            best.backend === "qsv_enc_c" ||
+                            best.backend === "vce_enc_c";
+                          if (bestStandalone) {
+                            updateAction({
+                              ...action,
+                              hdr_mode: nextHdr,
+                              backend: best.backend,
+                              gpu_device_id: best.gpuDeviceId,
+                              preset: getDefaultPresetForBackend(best.backend),
+                            });
+                            return;
+                          }
+                        }
+                      }
                       updateAction({
                         ...action,
-                        hdr_mode: e.target.value as
-                          | "preserve_dynamic_hdr"
-                          | "hdr10_only"
-                          | "sdr",
-                      })
-                    }
+                        hdr_mode: nextHdr,
+                      });
+                    }}
                   >
                     <option value="preserve_dynamic_hdr">{t("prop.hdr.preserveDynamic")}</option>
                     <option value="hdr10_only">{t("prop.hdr.hdr10Only")}</option>

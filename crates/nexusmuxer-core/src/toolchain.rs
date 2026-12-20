@@ -1,8 +1,85 @@
 use nexusmuxer_protocol::{ToolBinaryInfo, ToolKind, ToolSource, ToolchainStatus};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command;
+
+const TOOLCHAIN_CACHE_FILENAME: &str = "toolchain_cache.json";
+const TOOLCHAIN_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ToolchainVersionCacheFile {
+    version: u32,
+    entries: HashMap<String, CachedToolVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedToolVersion {
+    path: String,
+    file_size: u64,
+    modified_unix_secs: u64,
+    version: String,
+}
+
+fn default_toolchain_cache_path() -> Option<PathBuf> {
+    nexusmuxer_win32::default_data_dir().map(|d| d.join(TOOLCHAIN_CACHE_FILENAME))
+}
+
+fn tool_file_signature(bin_path: &Path) -> Option<(String, u64, u64)> {
+    let meta = std::fs::metadata(bin_path).ok()?;
+    let modified_unix_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((
+        bin_path.to_string_lossy().to_ascii_lowercase(),
+        meta.len(),
+        modified_unix_secs,
+    ))
+}
+
+fn load_toolchain_cache(cache_path: Option<&Path>) -> ToolchainVersionCacheFile {
+    let Some(path) = cache_path else {
+        return ToolchainVersionCacheFile {
+            version: TOOLCHAIN_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ToolchainVersionCacheFile {
+            version: TOOLCHAIN_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    match serde_json::from_str::<ToolchainVersionCacheFile>(&raw) {
+        Ok(parsed) if parsed.version == TOOLCHAIN_CACHE_VERSION => parsed,
+        _ => ToolchainVersionCacheFile {
+            version: TOOLCHAIN_CACHE_VERSION,
+            entries: HashMap::new(),
+        },
+    }
+}
+
+fn save_toolchain_cache(cache_path: &Path, cache: &ToolchainVersionCacheFile) {
+    if let Some(parent) = cache_path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(json) = serde_json::to_string_pretty(cache) else {
+        return;
+    };
+    let part = cache_path.with_file_name("toolchain_cache.part.json");
+    if std::fs::write(&part, json).is_ok() {
+        if cache_path.exists() {
+            let _ = std::fs::remove_file(cache_path);
+        }
+        let _ = std::fs::rename(&part, cache_path);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolchainConfig {
@@ -63,8 +140,14 @@ impl ToolchainManager {
         Self { config }
     }
 
-    /// Scans all supported tools in parallel and queries their versions.
+    /// Scans all supported tools in parallel and queries their versions,
+    /// reusing cached version strings when each binary's `(path, size, mtime)` is unchanged.
     pub async fn inspect(&self) -> ToolchainStatus {
+        let cache_path = default_toolchain_cache_path();
+        self.inspect_with_cache_path(cache_path.as_deref()).await
+    }
+
+    pub async fn inspect_with_cache_path(&self, cache_path: Option<&Path>) -> ToolchainStatus {
         let mut search_dirs = Vec::new();
         if let Some(dir) = &self.config.portable_tools_dir {
             search_dirs.push(dir.clone());
@@ -76,16 +159,40 @@ impl ToolchainManager {
             }
         }
 
+        let cached = load_toolchain_cache(cache_path);
         let mut handles = Vec::with_capacity(ToolKind::ALL.len());
         for &kind in ToolKind::ALL {
             let cfg = self.config.clone();
-            handles.push(tokio::spawn(async move { detect_tool(kind, &cfg).await }));
+            let cache_key = format!("{kind:?}");
+            let cached_entry = cached.entries.get(&cache_key).cloned();
+            handles.push(tokio::spawn(async move {
+                let (info, new_entry) = detect_tool(kind, &cfg, cached_entry.as_ref()).await;
+                (cache_key, info, new_entry)
+            }));
         }
 
         let mut tools = Vec::with_capacity(handles.len());
+        let mut next_entries = cached.entries.clone();
+        let mut dirty = false;
         for handle in handles {
-            if let Ok(info) = handle.await {
+            if let Ok((cache_key, info, new_entry)) = handle.await {
+                if let Some(entry) = new_entry {
+                    next_entries.insert(cache_key, entry);
+                    dirty = true;
+                }
                 tools.push(info);
+            }
+        }
+
+        if dirty {
+            if let Some(path) = cache_path {
+                save_toolchain_cache(
+                    path,
+                    &ToolchainVersionCacheFile {
+                        version: TOOLCHAIN_CACHE_VERSION,
+                        entries: next_entries,
+                    },
+                );
             }
         }
 
@@ -114,23 +221,30 @@ impl ToolchainManager {
     }
 }
 
-async fn detect_tool(kind: ToolKind, config: &ToolchainConfig) -> ToolBinaryInfo {
+async fn detect_tool(
+    kind: ToolKind,
+    config: &ToolchainConfig,
+    cached: Option<&CachedToolVersion>,
+) -> (ToolBinaryInfo, Option<CachedToolVersion>) {
     let filename = kind.windows_filename().to_string();
     let required_core = kind.is_required_core();
 
     let (source, path) = resolve_binary_path(kind, config);
 
     let Some(bin_path) = path else {
-        return ToolBinaryInfo {
-            kind,
-            filename,
-            required_core,
-            available: false,
-            source: ToolSource::Missing,
-            path: None,
-            version: None,
-            error: None,
-        };
+        return (
+            ToolBinaryInfo {
+                kind,
+                filename,
+                required_core,
+                available: false,
+                source: ToolSource::Missing,
+                path: None,
+                version: None,
+                error: None,
+            },
+            None,
+        );
     };
 
     if kind.skip_version_spawn() {
@@ -139,39 +253,78 @@ async fn detect_tool(kind: ToolKind, config: &ToolchainConfig) -> ToolBinaryInfo
         } else {
             "Present".to_string()
         };
-        return ToolBinaryInfo {
-            kind,
-            filename,
-            required_core,
-            available: true,
-            source,
-            path: Some(bin_path),
-            version: Some(version_label),
-            error: None,
-        };
+        return (
+            ToolBinaryInfo {
+                kind,
+                filename,
+                required_core,
+                available: true,
+                source,
+                path: Some(bin_path),
+                version: Some(version_label),
+                error: None,
+            },
+            None,
+        );
+    }
+
+    let sig = tool_file_signature(&bin_path);
+    if let (Some(entry), Some((sig_path, sig_size, sig_mtime))) = (cached, sig.as_ref()) {
+        if entry.path == *sig_path
+            && entry.file_size == *sig_size
+            && entry.modified_unix_secs == *sig_mtime
+        {
+            return (
+                ToolBinaryInfo {
+                    kind,
+                    filename,
+                    required_core,
+                    available: true,
+                    source,
+                    path: Some(bin_path),
+                    version: Some(entry.version.clone()),
+                    error: None,
+                },
+                None,
+            );
+        }
     }
 
     match query_tool_version(kind, &bin_path).await {
-        Ok(version) => ToolBinaryInfo {
-            kind,
-            filename,
-            required_core,
-            available: true,
-            source,
-            path: Some(bin_path),
-            version: Some(version),
-            error: None,
-        },
-        Err(err) => ToolBinaryInfo {
-            kind,
-            filename,
-            required_core,
-            available: false,
-            source,
-            path: Some(bin_path),
-            version: None,
-            error: Some(err),
-        },
+        Ok(version) => {
+            let new_entry = sig.map(|(sig_path, sig_size, sig_mtime)| CachedToolVersion {
+                path: sig_path,
+                file_size: sig_size,
+                modified_unix_secs: sig_mtime,
+                version: version.clone(),
+            });
+            (
+                ToolBinaryInfo {
+                    kind,
+                    filename,
+                    required_core,
+                    available: true,
+                    source,
+                    path: Some(bin_path),
+                    version: Some(version),
+                    error: None,
+                },
+                new_entry,
+            )
+        }
+        Err(err) => (
+            ToolBinaryInfo {
+                kind,
+                filename,
+                required_core,
+                available: false,
+                source,
+                path: Some(bin_path),
+                version: None,
+                error: Some(err),
+            },
+            None,
+        ),
     }
 }
 

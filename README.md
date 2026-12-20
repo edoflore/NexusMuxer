@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.0.0
+# NexusMuxer (NexMux) v1.0.1
 
 **NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
 
@@ -10,8 +10,8 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 
 Pre-built Windows x64 binaries are available on the [Releases page](https://github.com/edoflore/nexusmuxer/releases/latest):
 
-- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.0.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
-- **Portable (`.zip`):** `NexusMuxer-v1.0.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.0.0.exe` directly (no installation required).
+- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.0.1-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
+- **Portable (`.zip`):** `NexusMuxer-v1.0.1-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.0.1.exe` directly (no installation required).
 - **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
 
 ---
@@ -23,7 +23,8 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 - **Dynamic HDR & DV Workflows:** Profile 7 to 8.1 conversion, RPU/HDR10+ sidecar extraction and injection, streaming in-RAM pipe nodes (`ffmpeg | dovi_tool/hdr10plus_tool`), and hardware auto-crop.
 - **Smart MP4/MOV Remux:** Direct single-pass FFmpeg remux for standard (non-DV) MP4/MOV outputs (preserving MPEG-TS PTS/DTS/sync tables on Open-GOP 8K/4K HEVC streams) with automatic `MP4Box` routing for DV streams (`dvcC`/`dvvC`).
 - **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
-- **Desktop UX (v1.0.0):**
+- **Instant GPU Caching & Multi-GPU Routing (v1.0.1):** Persistent GPU & toolchain caches in `%AppData%\NexusMuxer\` (<30 ms warm startup), non-blocking GUI boot, separate encode/decode capability tracking, and workload-aware hybrid GPU routing (e.g. Intel QSV AV1 decode alongside discrete GPU HEVC 10-bit / DV encode).
+- **Desktop UX (v1.0.0+):**
   - Native Windows taskbar progress bar during active jobs.
   - Persistent window position, size, and maximized state (multi-monitor aware).
   - Visual theme selector: **System (default)**, **Dark**, or **Light**.
@@ -36,14 +37,14 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 
 | Path | Description |
 | :--- | :--- |
-| `crates/nexusmuxer-protocol` | Shared IPC protocol v1.5.0 structs & JSON Schema export |
+| `crates/nexusmuxer-protocol` | Shared IPC protocol v1.6.0 structs & JSON Schema export |
 | `crates/nexusmuxer-win32` | Native Windows primitives (Job Objects, Mutex, Named Pipe ACL, disk space) |
 | `crates/nexusmuxer-adapters` | Adapters for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
 | `packaging/` | Inno Setup 6 script, local signing certificates, and third-party license notices |
-| `schemas/` | 16 generated JSON Schemas for IPC protocol v1.5.0 |
+| `schemas/` | 16 generated JSON Schemas for IPC protocol v1.6.0 |
 | `scripts/` | Toolchain fetch, release build, brand asset, and certificate scripts |
 
 ---

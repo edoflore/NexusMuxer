@@ -664,6 +664,9 @@ export type IpcRequest =
       method: "get_hardware";
     }
   | {
+      method: "refresh_hardware";
+    }
+  | {
       method: "probe";
       params: {
         path: string;
@@ -999,15 +1002,27 @@ export interface GpuDeviceInfo {
    */
   device_id: number;
   driver_version?: string | null;
+  /**
+   * True when this device is an integrated GPU (iGPU) sharing system RAM.
+   */
+  is_integrated?: boolean;
   name: string;
   supports_av1: boolean;
+  supports_av1_decode?: boolean;
   /**
    * True when the native encoder (NVEncC / QSVEncC / VCEEncC) can inject/preserve Dolby Vision RPU and HDR10+ metadata during GPU encoding.
    */
   supports_dynamic_hdr_encode: boolean;
   supports_h264: boolean;
+  /**
+   * Hardware decode capabilities used for workload-aware GPU routing.
+   */
+  supports_h264_decode?: boolean;
   supports_hevc: boolean;
   supports_hevc_10bit: boolean;
+  supports_hevc_10bit_decode?: boolean;
+  supports_hevc_decode?: boolean;
+  supports_vp9_decode?: boolean;
   vendor?: GpuVendor & string;
   vram_mb?: number | null;
 }

@@ -158,17 +158,26 @@ export const App: React.FC = () => {
     }, 5500);
   }, []);
 
-  const refreshSystemAndData = useCallback(async () => {
-    const [tc, hw, pr, jb] = await Promise.all([
-      ipcApi.getToolchain(),
-      ipcApi.getHardware(),
-      ipcApi.listPresets(),
-      ipcApi.listJobs(),
-    ]);
-    setToolchain(tc);
-    setHardware(hw);
-    setPresets(pr);
-    setJobs(jb);
+  const refreshSystemAndData = useCallback(async (forceHardwareRefresh = false) => {
+    const hwPromise = forceHardwareRefresh
+      ? ipcApi.refreshHardware()
+      : ipcApi.getHardware();
+
+    // Update each slice immediately as it settles so a cold GPU probe never blocks
+    // presets, job queue, or toolchain diagnostics.
+    const tasks: Array<Promise<unknown>> = [
+      ipcApi.getToolchain().then((tc) => setToolchain(tc)),
+      hwPromise.then((hw) => setHardware(hw)),
+      ipcApi.listPresets().then((pr) => setPresets(pr)),
+      ipcApi.listJobs().then((jb) => setJobs(jb)),
+    ];
+    const results = await Promise.allSettled(tasks);
+    const firstRejected = results.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    if (firstRejected) {
+      throw firstRejected.reason;
+    }
   }, []);
 
   const refreshJobs = useCallback(async () => {
@@ -1407,7 +1416,7 @@ export const App: React.FC = () => {
                 daemonInfo={daemonInfo}
                 toolchain={toolchain}
                 hardware={hardware}
-                onRefresh={refreshSystemAndData}
+                onRefresh={() => refreshSystemAndData(true)}
                 onReconnect={handleReconnect}
               />
             )}

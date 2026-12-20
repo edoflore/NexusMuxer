@@ -402,21 +402,24 @@ impl JobManager {
         )?;
 
         let paths = self.tool_paths.read().await.clone();
-        let preferred_gpu_backend = if RuleEngine::find_preset_info(preset_id, custom_store)
-            .is_some_and(|p| p.requires_gpu)
+        let (preferred_gpu_backend, hardware_opt) = if RuleEngine::find_preset_info(
+            preset_id,
+            custom_store,
+        )
+        .is_some_and(|p| p.requires_gpu)
         {
-            if let Some(hw) = self.hardware_cache.read().await.clone() {
-                hw.preferred_encoder_backend()
+            let hw = if let Some(cached) = self.hardware_cache.read().await.clone() {
+                cached
             } else {
-                let hw = crate::hardware::HardwareProber::new(paths.clone())
+                let probed = crate::hardware::HardwareProber::new(paths.clone())
                     .probe()
                     .await;
-                let backend = hw.preferred_encoder_backend();
-                *self.hardware_cache.write().await = Some(hw);
-                backend
-            }
+                *self.hardware_cache.write().await = Some(probed.clone());
+                probed
+            };
+            (hw.preferred_encoder_backend(), Some(hw))
         } else {
-            None
+            (None, None)
         };
         let inspector = MediaInspector::new(paths);
         let mut submitted_jobs = Vec::new();
@@ -442,6 +445,7 @@ impl JobManager {
                     preferred_languages: preferred_languages.clone(),
                     scratch_dir: scratch_dir.clone(),
                     preferred_gpu_backend,
+                    hardware: hardware_opt.clone(),
                 },
                 custom_store,
             ) {

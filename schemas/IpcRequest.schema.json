@@ -35,7 +35,7 @@
       }
     },
     {
-      "description": "GPU hardware detection (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA).",
+      "description": "GPU hardware detection (NVIDIA CUDA/NVENC, Intel QSV, AMD AMF/VCN, D3D11VA), served from cache when available.",
       "type": "object",
       "required": [
         "method"
@@ -45,6 +45,21 @@
           "type": "string",
           "enum": [
             "get_hardware"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Forces a live re-probe of GPU hardware capabilities and updates the in-memory and disk cache.",
+      "type": "object",
+      "required": [
+        "method"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "refresh_hardware"
           ]
         }
       }

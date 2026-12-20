@@ -3,10 +3,12 @@ import type {
   AutoCropResult,
   ContainerFormat,
   DolbyVisionProfile,
+  GpuDeviceInfo,
   GpuVendor,
   HardwareCapabilities,
   NormalizedTrackAction,
   Rational,
+  TargetVideoCodec,
   Track,
   VideoEncoderBackend,
 } from "../types/ipc";
@@ -412,22 +414,79 @@ export function getPresetsForBackend(backend: VideoEncoderBackend): string[] {
   }
 }
 
+function vendorEncoderBackend(
+  hw: HardwareCapabilities,
+  vendor: GpuVendor,
+  standaloneOnly: boolean
+): VideoEncoderBackend | null {
+  if (vendor === "nvidia") {
+    if (hw.nvencc_available) return "nv_enc_c";
+    if (!standaloneOnly && hw.nvenc_available) return "ffmpeg_nvenc";
+  } else if (vendor === "intel") {
+    if (hw.qsvencc_available) return "qsv_enc_c";
+    if (!standaloneOnly && hw.qsv_available) return "ffmpeg_qsv";
+  } else if (vendor === "amd") {
+    if (hw.vceencc_available) return "vce_enc_c";
+    if (!standaloneOnly && hw.amf_available) return "ffmpeg_amf";
+  }
+  return null;
+}
+
+export function gpuSupportsCodecEncode(
+  gpu: GpuDeviceInfo,
+  codec: TargetVideoCodec,
+  bitDepth: number
+): boolean {
+  switch (codec) {
+    case "h264":
+      return gpu.supports_h264 && bitDepth <= 8;
+    case "hevc":
+      return gpu.supports_hevc && (bitDepth <= 8 || gpu.supports_hevc_10bit);
+    case "av1":
+      return gpu.supports_av1;
+  }
+}
+
+/**
+ * Selects the best GPU encoder backend and vendor-native device ID for the
+ * requested codec, bit depth, and dynamic HDR requirement (DV/HDR10+), mirroring
+ * Rust's `HardwareCapabilities::preferred_encoder_for`.
+ */
+export function getPreferredEncoderForWorkload(
+  hw: HardwareCapabilities | null | undefined,
+  codec: TargetVideoCodec,
+  bitDepth: number,
+  requireDynamicHdr: boolean
+): { backend: VideoEncoderBackend; gpuDeviceId: number | null } {
+  if (hw) {
+    const gpus = hw.gpus ?? [];
+    for (const gpu of gpus) {
+      if (!gpuSupportsCodecEncode(gpu, codec, bitDepth)) continue;
+      if (requireDynamicHdr && !gpu.supports_dynamic_hdr_encode) continue;
+      const be = vendorEncoderBackend(hw, gpu.vendor ?? "nvidia", true);
+      if (be) {
+        return { backend: be, gpuDeviceId: gpu.device_id };
+      }
+    }
+    for (const gpu of gpus) {
+      if (!gpuSupportsCodecEncode(gpu, codec, bitDepth)) continue;
+      const be = vendorEncoderBackend(hw, gpu.vendor ?? "nvidia", false);
+      if (be) {
+        return { backend: be, gpuDeviceId: gpu.device_id };
+      }
+    }
+    return { backend: getPreferredEncoderBackend(hw), gpuDeviceId: null };
+  }
+  return { backend: "nv_enc_c", gpuDeviceId: null };
+}
+
 export function getPreferredEncoderBackend(
   hw: HardwareCapabilities | null | undefined
 ): VideoEncoderBackend {
   if (hw) {
     for (const gpu of hw.gpus ?? []) {
-      const v = gpu.vendor ?? "nvidia";
-      if (v === "nvidia") {
-        if (hw.nvencc_available) return "nv_enc_c";
-        if (hw.nvenc_available) return "ffmpeg_nvenc";
-      } else if (v === "intel") {
-        if (hw.qsvencc_available) return "qsv_enc_c";
-        if (hw.qsv_available) return "ffmpeg_qsv";
-      } else if (v === "amd") {
-        if (hw.vceencc_available) return "vce_enc_c";
-        if (hw.amf_available) return "ffmpeg_amf";
-      }
+      const be = vendorEncoderBackend(hw, gpu.vendor ?? "nvidia", false);
+      if (be) return be;
     }
     if (hw.nvencc_available) return "nv_enc_c";
     if (hw.qsvencc_available) return "qsv_enc_c";

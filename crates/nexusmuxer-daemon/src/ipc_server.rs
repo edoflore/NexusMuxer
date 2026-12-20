@@ -28,6 +28,7 @@ pub struct IpcServerState {
     pub tool_paths: Arc<RwLock<HashMap<ToolKind, PathBuf>>>,
     pub graph_cache: Arc<MediaGraphCache>,
     pub hardware_cache: Arc<RwLock<Option<HardwareCapabilities>>>,
+    pub hardware_probe_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl IpcServerState {
@@ -64,14 +65,24 @@ impl IpcServerState {
             tool_paths,
             graph_cache,
             hardware_cache,
+            hardware_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
+}
+
+fn spawn_hardware_warmup(state: &Arc<IpcServerState>) {
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        let paths = st.tool_paths.read().await.clone();
+        let _ = get_or_probe_hardware(&st, &paths, false).await;
+    });
 }
 
 /// Starts the IPC server in `--stdio` mode (NDJSON over stdin/stdout).
 pub async fn serve_stdio(state: Arc<IpcServerState>) -> Result<()> {
     info!("Starting NexusMuxer IPC Server in STDIO mode (protocol v{PROTOCOL_VERSION})");
     let _app_mutex = Win32AppMutex::acquire(APP_MUTEX_NAME).ok();
+    spawn_hardware_warmup(&state);
     let reader = tokio::io::stdin();
     let writer = tokio::io::stdout();
     handle_connection(reader, writer, state).await;
@@ -151,6 +162,7 @@ pub async fn serve_named_pipe(state: Arc<IpcServerState>, parent_pid: Option<u32
     eprintln!("NexusMuxer IPC Daemon ready on {pipe_name} (press Ctrl+C to stop)");
 
     let mut server = create_secured_pipe(&pipe_name, true, &pipe_sec)?;
+    spawn_hardware_warmup(&state);
 
     loop {
         tokio::select! {
@@ -323,11 +335,24 @@ where
 async fn get_or_probe_hardware(
     state: &IpcServerState,
     paths: &HashMap<ToolKind, PathBuf>,
+    force_refresh: bool,
 ) -> HardwareCapabilities {
-    if let Some(cached) = state.hardware_cache.read().await.clone() {
-        return cached;
+    if !force_refresh {
+        if let Some(cached) = state.hardware_cache.read().await.clone() {
+            return cached;
+        }
     }
-    let hw = HardwareProber::new(paths.clone()).probe().await;
+
+    let _probe_guard = state.hardware_probe_lock.lock().await;
+    if !force_refresh {
+        if let Some(cached) = state.hardware_cache.read().await.clone() {
+            return cached;
+        }
+    }
+
+    let hw = HardwareProber::new(paths.clone())
+        .probe_cached(force_refresh)
+        .await;
     *state.hardware_cache.write().await = Some(hw.clone());
     hw
 }
@@ -358,8 +383,16 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
 
         IpcMethod::GetHardware => {
             let paths = state.tool_paths.read().await.clone();
-            let hw = HardwareProber::new(paths).probe().await;
-            *state.hardware_cache.write().await = Some(hw.clone());
+            let hw = get_or_probe_hardware(state, &paths, false).await;
+            IpcMessage::Response {
+                id,
+                result: IpcResult::Hardware(hw),
+            }
+        }
+
+        IpcMethod::RefreshHardware => {
+            let paths = state.tool_paths.read().await.clone();
+            let hw = get_or_probe_hardware(state, &paths, true).await;
             IpcMessage::Response {
                 id,
                 result: IpcResult::Hardware(hw),
@@ -392,8 +425,10 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
                 Ok(g) => g,
                 Err(e) => return err_msg(id, -32001, e.to_string(), None),
             };
-            let Some((w, h)) = graph.tracks.iter().find_map(|t| match &t.details {
-                TrackDetails::Video(v) if v.width > 0 && v.height > 0 => Some((v.width, v.height)),
+            let Some((w, h, bit_depth, codec_str)) = graph.tracks.iter().find_map(|t| match &t.details {
+                TrackDetails::Video(v) if v.width > 0 && v.height > 0 => {
+                    Some((v.width, v.height, v.bit_depth, format!("{} {}", t.codec_id, t.codec_name)))
+                }
                 _ => None,
             }) else {
                 return err_msg(id, -32003, "No valid video track found in file", None);
@@ -404,15 +439,16 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
             } else if prefer_cuda == Some(true) {
                 Some("cuda")
             } else {
-                let hw = get_or_probe_hardware(state, &paths).await;
-                hw.preferred_crop_hwaccel()
+                let hw = get_or_probe_hardware(state, &paths, false).await;
+                hw.preferred_crop_hwaccel_for(Some(&codec_str), bit_depth)
             };
 
-            match crop::detect_crop_with_hwaccel(
+            match crop::detect_crop_for_stream(
                 &ffmpeg_bin,
                 &path,
                 w,
                 h,
+                bit_depth,
                 graph.duration_ms,
                 hwaccel,
             )
@@ -468,14 +504,14 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
                 Ok(g) => g,
                 Err(e) => return err_msg(id, -32001, e.to_string(), None),
             };
-            let preferred_gpu_backend =
+            let (preferred_gpu_backend, hardware_opt) =
                 if RuleEngine::find_preset_info(&preset_id, &state.preset_store)
                     .is_some_and(|p| p.requires_gpu)
                 {
-                    let hw = get_or_probe_hardware(state, &paths).await;
-                    hw.preferred_encoder_backend()
+                    let hw = get_or_probe_hardware(state, &paths, false).await;
+                    (hw.preferred_encoder_backend(), Some(hw))
                 } else {
-                    None
+                    (None, None)
                 };
             let opts = PresetApplyOptions {
                 output_path,
@@ -483,6 +519,7 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
                     .unwrap_or_else(|| vec!["eng".into()]),
                 scratch_dir,
                 preferred_gpu_backend,
+                hardware: hardware_opt,
             };
             match RuleEngine::apply_preset_with_store(
                 &preset_id,
@@ -559,7 +596,7 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
             enable_streaming_pipe,
         } => {
             let paths = state.tool_paths.read().await.clone();
-            let hw = get_or_probe_hardware(state, &paths).await;
+            let hw = get_or_probe_hardware(state, &paths, false).await;
             let runner = JobRunner::new(paths)
                 .with_scratch_root(state.scratch_root.clone())
                 .with_streaming_pipe(enable_streaming_pipe.unwrap_or(true))
@@ -580,7 +617,7 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
             enable_streaming_pipe,
         } => {
             let paths = state.tool_paths.read().await.clone();
-            let hw = get_or_probe_hardware(state, &paths).await;
+            let hw = get_or_probe_hardware(state, &paths, false).await;
             let runner = JobRunner::new(paths)
                 .with_scratch_root(state.scratch_root.clone())
                 .with_streaming_pipe(enable_streaming_pipe.unwrap_or(true))

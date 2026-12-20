@@ -122,10 +122,19 @@
             "null"
           ]
         },
+        "is_integrated": {
+          "description": "True when this device is an integrated GPU (iGPU) sharing system RAM.",
+          "default": false,
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
         "supports_av1": {
+          "type": "boolean"
+        },
+        "supports_av1_decode": {
+          "default": false,
           "type": "boolean"
         },
         "supports_dynamic_hdr_encode": {
@@ -135,10 +144,27 @@
         "supports_h264": {
           "type": "boolean"
         },
+        "supports_h264_decode": {
+          "description": "Hardware decode capabilities used for workload-aware GPU routing.",
+          "default": false,
+          "type": "boolean"
+        },
         "supports_hevc": {
           "type": "boolean"
         },
         "supports_hevc_10bit": {
+          "type": "boolean"
+        },
+        "supports_hevc_10bit_decode": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_hevc_decode": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_vp9_decode": {
+          "default": false,
           "type": "boolean"
         },
         "vendor": {

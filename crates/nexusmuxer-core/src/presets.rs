@@ -1,9 +1,9 @@
 use crate::scratch::ScratchManager;
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, CleanupPolicy, ContainerFormat, CustomAudioRule, CustomPresetSpec,
-    CustomSubtitleRule, CustomVideoRule, DolbyVisionProfile, HdrProcessingOp, JobOutputMode,
-    JobSpec, MediaGraph, PresetApplyResult, PresetCategory, PresetInfo, SubtitleOcrSpec,
-    TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction, TrackDetails,
+    CustomSubtitleRule, CustomVideoRule, DolbyVisionProfile, HardwareCapabilities, HdrProcessingOp,
+    JobOutputMode, JobSpec, MediaGraph, PresetApplyResult, PresetCategory, PresetInfo,
+    SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction, TrackDetails,
     TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode,
     VideoRateControl, VideoTranscodeSpec,
 };
@@ -40,6 +40,8 @@ pub struct PresetApplyOptions {
     pub scratch_dir: Option<PathBuf>,
     /// Optional preferred GPU encoder backend used when applying vendor-agnostic `TranscodeGpu` rules.
     pub preferred_gpu_backend: Option<VideoEncoderBackend>,
+    /// Optional detected GPU capabilities used for workload-aware GPU selection (codec/bit depth/HDR).
+    pub hardware: Option<HardwareCapabilities>,
 }
 
 impl Default for PresetApplyOptions {
@@ -49,6 +51,7 @@ impl Default for PresetApplyOptions {
             preferred_languages: vec!["eng".into()],
             scratch_dir: None,
             preferred_gpu_backend: None,
+            hardware: None,
         }
     }
 }
@@ -490,9 +493,6 @@ impl RuleEngine {
                                 preserve_dynamic_hdr,
                                 auto_crop,
                             } => {
-                                let resolved_backend = backend
-                                    .or(options.preferred_gpu_backend)
-                                    .unwrap_or(VideoEncoderBackend::NvEncC);
                                 let hdr_mode = if *preserve_dynamic_hdr {
                                     match &t.details {
                                         TrackDetails::Video(v)
@@ -511,6 +511,40 @@ impl RuleEngine {
                                 } else {
                                     VideoHdrEncodeMode::Hdr10Only
                                 };
+                                let require_dynamic_hdr =
+                                    hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr;
+                                let (resolved_backend, resolved_device_id) = match backend {
+                                    Some(explicit) => (
+                                        *explicit,
+                                        options
+                                            .hardware
+                                            .as_ref()
+                                            .and_then(|hw| hw.find_gpu(explicit.vendor(), None))
+                                            .map(|g| g.device_id),
+                                    ),
+                                    None => {
+                                        if let Some((be, dev_id)) = options
+                                            .hardware
+                                            .as_ref()
+                                            .and_then(|hw| {
+                                                hw.preferred_encoder_for(
+                                                    *codec,
+                                                    *bit_depth,
+                                                    require_dynamic_hdr,
+                                                )
+                                            })
+                                        {
+                                            (be, dev_id)
+                                        } else {
+                                            (
+                                                options
+                                                    .preferred_gpu_backend
+                                                    .unwrap_or(VideoEncoderBackend::NvEncC),
+                                                None,
+                                            )
+                                        }
+                                    }
+                                };
                                 decisions.push(format!(
                                     "Input #{in_idx} Video #{}: GPU encoding via {resolved_backend:?} ({codec:?} {bit_depth}-bit Q={quality}).",
                                     t.index
@@ -518,7 +552,7 @@ impl RuleEngine {
                                 TrackAction::TranscodeVideo(VideoTranscodeSpec {
                                     backend: resolved_backend,
                                     codec: *codec,
-                                    gpu_device_id: None,
+                                    gpu_device_id: resolved_device_id,
                                     rate_control: VideoRateControl::ConstantQuality {
                                         value: *quality,
                                     },

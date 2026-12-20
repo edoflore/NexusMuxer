@@ -53,8 +53,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspects NVIDIA GPUs, driver, CUDA, NVDEC, NVENC, and supported hardware codecs.
+    /// Inspects GPUs, driver, CUDA/QSV/AMF, and supported hardware encode/decode codecs.
     Hardware {
+        /// Force a live re-probe, bypassing the persistent hardware cache.
+        #[arg(long)]
+        refresh: bool,
         /// Print HardwareCapabilities as JSON.
         #[arg(long)]
         json: bool,
@@ -342,9 +345,11 @@ pub async fn run() -> Result<()> {
                 print_hardware_report(&hw);
             }
         }
-        Commands::Hardware { json } => {
+        Commands::Hardware { refresh, json } => {
             let manager = ToolchainManager::new(tc_config);
-            let hw = HardwareProber::new(manager.resolve_paths()).probe().await;
+            let hw = HardwareProber::new(manager.resolve_paths())
+                .probe_cached(refresh)
+                .await;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&hw)?);
@@ -377,8 +382,10 @@ pub async fn run() -> Result<()> {
             let inspector = MediaInspector::new(paths.clone());
             let graph = inspector.inspect(&file).await?;
 
-            let Some((width, height)) = graph.tracks.iter().find_map(|t| match &t.details {
-                TrackDetails::Video(v) if v.width > 0 && v.height > 0 => Some((v.width, v.height)),
+            let Some((width, height, bit_depth, codec_str)) = graph.tracks.iter().find_map(|t| match &t.details {
+                TrackDetails::Video(v) if v.width > 0 && v.height > 0 => {
+                    Some((v.width, v.height, v.bit_depth, format!("{} {}", t.codec_id, t.codec_name)))
+                }
                 _ => None,
             }) else {
                 bail!("No valid video track found in file");
@@ -388,14 +395,15 @@ pub async fn run() -> Result<()> {
                 None
             } else {
                 let hw = HardwareProber::new(paths).probe().await;
-                hw.preferred_crop_hwaccel()
+                hw.preferred_crop_hwaccel_for(Some(&codec_str), bit_depth)
             };
 
-            let result = crop::detect_crop_with_hwaccel(
+            let result = crop::detect_crop_for_stream(
                 &ffmpeg_bin,
                 &file,
                 width,
                 height,
+                bit_depth,
                 graph.duration_ms,
                 hwaccel,
             )
@@ -453,14 +461,15 @@ pub async fn run() -> Result<()> {
         } => {
             let manager = ToolchainManager::new(tc_config.clone());
             let resolved_paths = manager.resolve_paths();
-            let preferred_gpu_backend = if RuleEngine::find_preset_info(&preset_id, &preset_store)
-                .is_some_and(|p| p.requires_gpu)
-            {
-                let hw = HardwareProber::new(resolved_paths.clone()).probe().await;
-                hw.preferred_encoder_backend()
-            } else {
-                None
-            };
+            let (preferred_gpu_backend, hardware_opt) =
+                if RuleEngine::find_preset_info(&preset_id, &preset_store)
+                    .is_some_and(|p| p.requires_gpu)
+                {
+                    let hw = HardwareProber::new(resolved_paths.clone()).probe().await;
+                    (hw.preferred_encoder_backend(), Some(hw))
+                } else {
+                    (None, None)
+                };
             let inspector = MediaInspector::new(resolved_paths);
             let mut graphs = Vec::with_capacity(inputs.len());
             for input in &inputs {
@@ -482,6 +491,7 @@ pub async fn run() -> Result<()> {
                     preferred_languages,
                     scratch_dir,
                     preferred_gpu_backend,
+                    hardware: hardware_opt,
                 },
                 &preset_store,
             )?;
@@ -569,14 +579,15 @@ pub async fn run() -> Result<()> {
 
             let manager = ToolchainManager::new(tc_config.clone());
             let resolved_paths = manager.resolve_paths();
-            let preferred_gpu_backend = if RuleEngine::find_preset_info(&preset, &preset_store)
-                .is_some_and(|p| p.requires_gpu)
-            {
-                let hw = HardwareProber::new(resolved_paths.clone()).probe().await;
-                hw.preferred_encoder_backend()
-            } else {
-                None
-            };
+            let (preferred_gpu_backend, hardware_opt) =
+                if RuleEngine::find_preset_info(&preset, &preset_store)
+                    .is_some_and(|p| p.requires_gpu)
+                {
+                    let hw = HardwareProber::new(resolved_paths.clone()).probe().await;
+                    (hw.preferred_encoder_backend(), Some(hw))
+                } else {
+                    (None, None)
+                };
             let inspector = MediaInspector::new(resolved_paths);
             let total = scan.items.len();
             let mut succeeded = 0usize;
@@ -605,6 +616,7 @@ pub async fn run() -> Result<()> {
                         preferred_languages: preferred_languages.clone(),
                         scratch_dir: scratch_dir.clone(),
                         preferred_gpu_backend,
+                        hardware: hardware_opt.clone(),
                     },
                     &preset_store,
                 ) {
@@ -1467,12 +1479,19 @@ fn print_hardware_report(hw: &HardwareCapabilities) {
                 g.name
             );
             println!(
-                "     H.264: {} | HEVC: {} | HEVC 10-bit: {} | AV1: {} | DV/HDR10+ Encode: {}",
+                "     Encode: H.264: {} | HEVC: {} | HEVC 10-bit: {} | AV1: {} | DV/HDR10+: {}",
                 yes_no(g.supports_h264),
                 yes_no(g.supports_hevc),
                 yes_no(g.supports_hevc_10bit),
                 yes_no(g.supports_av1),
                 yes_no(g.supports_dynamic_hdr_encode),
+            );
+            println!(
+                "     Decode: H.264: {} | HEVC 10-bit: {} | AV1: {} | VP9: {}",
+                yes_no(g.supports_h264_decode),
+                yes_no(g.supports_hevc_10bit_decode),
+                yes_no(g.supports_av1_decode),
+                yes_no(g.supports_vp9_decode),
             );
         }
     }

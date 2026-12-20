@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Git tag to attach to the release (e.g. v1.0.0)"
+        description: "Git tag to attach to the release (e.g. v1.0.1)"
         required: true
         type: string
-        default: v1.0.0
+        default: v1.0.1
       draft:
         description: "Create as a Draft Release for review before publishing"
         required: true
@@ -105,14 +105,35 @@ jobs:
           tag_name: ${{ inputs.tag_name }}
           name: NexusMuxer ${{ inputs.tag_name }}
           draft: ${{ inputs.draft }}
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             dist/${{ steps.meta.outputs.setup_exe }}
             dist/${{ steps.meta.outputs.portable_zip }}
             dist/SHA256SUMS.txt
             packaging/THIRD_PARTY_NOTICES.md
           body: |
-            ## Downloads
+            ## What's New in v1.0.1
+
+            ### Instant Startup & Hardware Caching
+            - **Persistent GPU & toolchain caching:** GPU capabilities (`hardware_cache.json`) and tool versions (`toolchain_cache.json`) are now cached in `%AppData%\NexusMuxer\` and automatically invalidated whenever display adapters, GPU drivers, or encoder binaries change — reducing repeat detection from ~13.6s to **<30 ms** (`hardware` and `doctor`).
+            - **Faster cold probing:** Enumerates Windows display adapters first to skip unavailable vendor tools (`NVEncC64`, `QSVEncC64`, `VCEEncC64`), eliminates redundant `--check-device` spawns, and probes single-Intel `QSVEncC64` features in the initial parallel batch.
+            - **Non-blocking GUI startup:** The daemon warms up hardware capabilities asynchronously in the background with in-flight request deduplication. The GUI renders presets, job queue, and toolchain status immediately without waiting for cold GPU probing, displaying a `Detecting GPUs...` status indicator until ready.
+            - **Manual live refresh:** Added IPC method `refresh_hardware` (protocol `v1.6.0`) and CLI flag `nexmux hardware --refresh`, wired to the **Refresh Diagnostics** button in *System & Tools*.
+
+            ### Workload-Aware GPU Priority & Multi-GPU Routing
+            - **Separate encode and decode capability tracking:** `GpuDeviceInfo` now reports hardware decode support (`H.264`, `HEVC`, `HEVC 10-bit`, `AV1`, `VP9`) alongside encode capabilities, displayed in two clear rows in *System & Tools* and `nexmux hardware`.
+            - **Smart hybrid GPU routing:**
+              - Automatically routes **AV1 hardware decode / auto-crop** to Intel QuickSync (`-hwaccel qsv -hwaccel_output_format nv12|p010le`) on hybrid systems where the discrete GPU lacks AV1 decode, and keeps **HEVC 10-bit / Dolby Vision / HDR10+** on the discrete GPU (`CUDA` / `NVEncC64`).
+              - Automatically switches `NVEncC64` / `QSVEncC64` / `VCEEncC64` to `--avsw` when the target GPU cannot hardware-decode the source codec (preventing `--avhw` failures on AV1 inputs with Turing/older GPUs).
+              - Supports cross-GPU FFmpeg decode offload (e.g., Intel QSV AV1 decode feeding NVIDIA NVENC encode) when available, and falls back directly to CPU when no GPU supports the source codec.
+              - Auto-switches encoder backend and device ID in the GUI and custom Smart Presets when changing target codec or enabling dynamic HDR preservation.
+
+            ### Fixes
+            - **Intel Tiger Lake (Iris Xe) capability detection:** Fixed a false-positive `AV1 Encode: YES` report caused by falling back to FFmpeg's compiled `av1_qsv` flag or trusting unimplemented `Codec: AV1` driver headers where `AV1BITSTREAM` / `AV1RESOLUTION` / `AV1TILE` are unsupported.
+            - **QSVEncC decode table parsing:** Switched to column-center alignment so empty columns (such as `VP8`) never misalign `VP9` or `AV1` decode flags.
+            - **QSV auto-crop transfer:** Explicitly passes `-hwaccel_output_format nv12` (8-bit) or `p010le` (10-bit) so Intel QSV frames transfer cleanly to system memory for `cropdetect`.
+
+            ### Downloads
 
             - **Installer (`.exe` — Recommended):** `${{ steps.meta.outputs.setup_exe }}` — Complete desktop suite with bundled open-source toolchain; supports per-user installation without administrator privileges or system-wide installation.
             - **Portable (`.zip`):** `${{ steps.meta.outputs.portable_zip }}` — Extract anywhere and launch `NexusMuxer-v${{ steps.meta.outputs.version }}.exe` directly.

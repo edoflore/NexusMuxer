@@ -2,7 +2,7 @@
 ; Automatically invoked by the release build workflow: scripts\build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #define MyAppName "NexusMuxer"
@@ -193,7 +193,7 @@ Source: "{#MyStagingDir}\bin\nexusmuxer.exe"; DestDir: "{app}\bin"; Flags: ignor
 ; Isolated open-source external toolchain in tools\ (including ffmpeg, gpac, nvencc, qsvencc, vceencc, subtitleedit subdirectories)
 Source: "{#MyStagingDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; IPC protocol v1.5.0 JSON schemas for GUI integration and external scripts
+; IPC protocol v1.6.0 JSON schemas for GUI integration and external scripts
 Source: "{#MyStagingDir}\schemas\*"; DestDir: "{app}\schemas"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Documentation, source offer, and full open-source licenses (GPL, LGPL, Apache, MIT, BSD)

@@ -40,6 +40,30 @@ pub async fn detect_crop_with_hwaccel(
     duration_ms: Option<u64>,
     hwaccel: Option<&str>,
 ) -> Result<AutoCropResult, AdapterError> {
+    detect_crop_for_stream(
+        ffmpeg_bin,
+        target,
+        source_width,
+        source_height,
+        None,
+        duration_ms,
+        hwaccel,
+    )
+    .await
+}
+
+/// Automatically detects black bars in a video using FFmpeg with optional hardware decoding
+/// and bit-depth-aware system-memory transfer (e.g. `p010le`/`nv12` for Intel QSV so `cropdetect`
+/// can read decoded frames directly).
+pub async fn detect_crop_for_stream(
+    ffmpeg_bin: &Path,
+    target: &Path,
+    source_width: u32,
+    source_height: u32,
+    source_bit_depth: Option<u8>,
+    duration_ms: Option<u64>,
+    hwaccel: Option<&str>,
+) -> Result<AutoCropResult, AdapterError> {
     let sample_points_sec = build_sample_timestamps(duration_ms);
     let mut warnings = Vec::new();
     let mut used_hwaccel: Option<String> = hwaccel.map(ToString::to_string);
@@ -47,7 +71,15 @@ pub async fn detect_crop_with_hwaccel(
     let mut rectangles: Vec<(u32, u32, u32, u32)> = Vec::new();
 
     if let Some(&first_sec) = sample_points_sec.first() {
-        match sample_point(ffmpeg_bin, target, first_sec, used_hwaccel.as_deref()).await {
+        match sample_point(
+            ffmpeg_bin,
+            target,
+            first_sec,
+            used_hwaccel.as_deref(),
+            source_bit_depth,
+        )
+        .await
+        {
             Ok(mut found) => {
                 rectangles.append(&mut found);
             }
@@ -59,7 +91,8 @@ pub async fn detect_crop_with_hwaccel(
                 warnings.push(format!(
                     "Hardware decoding ({accel}) unusable on this stream ({err}); fell back to CPU decoding"
                 ));
-                let mut found = sample_point(ffmpeg_bin, target, first_sec, None).await?;
+                let mut found =
+                    sample_point(ffmpeg_bin, target, first_sec, None, source_bit_depth).await?;
                 rectangles.append(&mut found);
             }
             Err(err) => {
@@ -83,7 +116,7 @@ pub async fn detect_crop_with_hwaccel(
             let accel = hwaccel_owned.clone();
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
-                let res = sample_point(&ff, &tgt, sec, accel.as_deref()).await;
+                let res = sample_point(&ff, &tgt, sec, accel.as_deref(), source_bit_depth).await;
                 (idx, sec, res)
             });
         }
@@ -201,12 +234,23 @@ async fn sample_point(
     target: &Path,
     seek_sec: f64,
     hwaccel: Option<&str>,
+    source_bit_depth: Option<u8>,
 ) -> Result<Vec<(u32, u32, u32, u32)>, AdapterError> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-v", "info"]);
 
     if let Some(accel) = hwaccel {
         cmd.args(["-hwaccel", accel]);
+        if accel.eq_ignore_ascii_case("qsv") {
+            // Intel QSV leaves decoded frames in QSV VRAM format by default, which breaks
+            // CPU filters like `cropdetect`. Transfer cleanly to system memory at native depth.
+            let sys_fmt = if source_bit_depth.unwrap_or(8) >= 10 {
+                "p010le"
+            } else {
+                "nv12"
+            };
+            cmd.args(["-hwaccel_output_format", sys_fmt]);
+        }
     }
 
     if seek_sec > 0.0 {

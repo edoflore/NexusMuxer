@@ -51,41 +51,43 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   const etaSec = etaValues.length > 0 ? Math.max(...etaValues) : null;
 
   const primaryGpu = hardware?.gpus?.[0];
-  const gpuText = primaryGpu
-    ? (() => {
-        const v = primaryGpu.vendor ?? "nvidia";
-        const encTag =
-          v === "nvidia"
-            ? hardware?.nvencc_available
-              ? "NVEncC"
-              : hardware?.nvenc_available
-                ? "NVENC"
-                : ""
-            : v === "intel"
-              ? hardware?.qsvencc_available
-                ? "QSVEncC"
-                : hardware?.qsv_available
-                  ? "QSV"
+  const gpuText = !hardware
+    ? t("status.detectingGpu")
+    : primaryGpu
+      ? (() => {
+          const v = primaryGpu.vendor ?? "nvidia";
+          const encTag =
+            v === "nvidia"
+              ? hardware?.nvencc_available
+                ? "NVEncC"
+                : hardware?.nvenc_available
+                  ? "NVENC"
                   : ""
-              : hardware?.vceencc_available
-                ? "VCEEncC"
-                : hardware?.amf_available
-                  ? "AMF"
-                  : "";
-        const extra =
-          hardware && hardware.gpus.length > 1
-            ? ` (+${hardware.gpus.length - 1})`
-            : "";
-        const tag = encTag ? ` (${encTag})` : "";
-        return t("status.gpuLabel", { label: `${primaryGpu.name}${tag}${extra}` });
-      })()
-    : hardware?.cuda_available
-      ? t("status.gpuLabel", { label: t("status.cudaActive") })
-      : hardware?.qsv_available
-        ? t("status.gpuLabel", { label: "QSV" })
-        : hardware?.amf_available
-          ? t("status.gpuLabel", { label: "AMF" })
-          : t("status.cpuOnly");
+              : v === "intel"
+                ? hardware?.qsvencc_available
+                  ? "QSVEncC"
+                  : hardware?.qsv_available
+                    ? "QSV"
+                    : ""
+                : hardware?.vceencc_available
+                  ? "VCEEncC"
+                  : hardware?.amf_available
+                    ? "AMF"
+                    : "";
+          const extra =
+            hardware && hardware.gpus.length > 1
+              ? ` (+${hardware.gpus.length - 1})`
+              : "";
+          const tag = encTag ? ` (${encTag})` : "";
+          return t("status.gpuLabel", { label: `${primaryGpu.name}${tag}${extra}` });
+        })()
+      : hardware?.cuda_available
+        ? t("status.gpuLabel", { label: t("status.cudaActive") })
+        : hardware?.qsv_available
+          ? t("status.gpuLabel", { label: "QSV" })
+          : hardware?.amf_available
+            ? t("status.gpuLabel", { label: "AMF" })
+            : t("status.cpuOnly");
 
   const gpuTooltip =
     hardware && hardware.gpus.length > 0

@@ -106,8 +106,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Step "Checking if release '$Tag' already exists on GitHub"
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & $GhExe release view $Tag *> $null
 $ReleaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
 
 Push-Location $RootDir
 try {

@@ -1,8 +1,8 @@
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, ContainerFormat, DolbyVisionProfile, HardwareCapabilities, HdrProcessingOp,
-    IssueSeverity, JobOutputMode, JobSpec, MediaGraph, TargetAudioCodec, TargetVideoCodec,
-    ToolKind, Track, TrackAction, TrackDetails, TrackKind, ValidationIssue, ValidationReport,
-    VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
+    AudioTranscodeSpec, ContainerFormat, DolbyVisionProfile, FelBakeEncoderBackend,
+    HardwareCapabilities, HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph,
+    TargetAudioCodec, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
+    ValidationIssue, ValidationReport, VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::free_disk_space_bytes;
 use std::collections::{HashMap, HashSet};
@@ -378,7 +378,8 @@ impl JobValidator {
                             HdrProcessingOp::ConvertDv7To81 {
                                 explicit_crop: None,
                                 ..
-                            } | HdrProcessingOp::StripDolbyVisionToHdr10
+                            } | HdrProcessingOp::BakeDv7FelTo81 { .. }
+                                | HdrProcessingOp::StripDolbyVisionToHdr10
                                 | HdrProcessingOp::StripHdr10Plus
                                 | HdrProcessingOp::ExtractRpuOnly { .. }
                         );
@@ -392,6 +393,7 @@ impl JobValidator {
                         hdr_op,
                         graphs,
                         track,
+                        hardware,
                         &mut required_tools,
                         &mut video_stages_multiplier,
                         &mut issues,
@@ -773,6 +775,7 @@ fn validate_hdr_op(
     hdr_op: &HdrProcessingOp,
     graphs: &[MediaGraph],
     track: &Track,
+    hardware: &HardwareCapabilities,
     required_tools: &mut HashSet<ToolKind>,
     video_stages_multiplier: &mut u64,
     issues: &mut Vec<ValidationIssue>,
@@ -809,6 +812,119 @@ fn validate_hdr_op(
                         "DV7 -> 8.1 conversion requested, but MediaInfo/ffprobe did not detect Dolby Vision on this track.",
                         None,
                     );
+                } else if let Some(dv) = &v.hdr.dolby_vision {
+                    if dv.profile == DolbyVisionProfile::Profile7
+                        && dv.enhancement_layer == Some(nexusmuxer_protocol::EnhancementLayerType::Fel)
+                    {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "DV7_FEL_DISCARD_WARNING",
+                            "This track is Dolby Vision Profile 7 FEL. Simple DV7 -> 8.1 conversion discards the Enhancement Layer, which can clip brightness/highlights on complex FEL titles.",
+                            Some("Run 'Inspect Complex FEL' or switch to 'Bake DV7 FEL -> 8.1' to preserve the Enhancement Layer."),
+                        );
+                    }
+                }
+            }
+        }
+        HdrProcessingOp::BakeDv7FelTo81 {
+            backend,
+            quality,
+            ..
+        } => {
+            required_tools.insert(ToolKind::DoviTool);
+            required_tools.insert(ToolKind::VsPipe);
+            required_tools.insert(ToolKind::FelBaker);
+            required_tools.insert(ToolKind::Ffms2);
+            *video_stages_multiplier += 2;
+
+            match backend {
+                FelBakeEncoderBackend::NvEncC => {
+                    required_tools.insert(ToolKind::NvEncC);
+                    if !hardware.nvencc_available && !hardware.nvenc_available {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "NVENC_UNAVAILABLE",
+                            "FEL baking with NVEncC requested, but no compatible NVIDIA GPU was detected.",
+                            Some("Switch the FEL baking backend to QSVEncC, VCEEncC, or x265."),
+                        );
+                    }
+                }
+                FelBakeEncoderBackend::QsvEncC => {
+                    required_tools.insert(ToolKind::QsvEncC);
+                    if !hardware.qsvencc_available && !hardware.qsv_available {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "QSVENC_UNAVAILABLE",
+                            "FEL baking with QSVEncC requested, but no compatible Intel Arc / QuickSync GPU was detected.",
+                            Some("Switch the FEL baking backend to NVEncC, VCEEncC, or x265."),
+                        );
+                    }
+                }
+                FelBakeEncoderBackend::VceEncC => {
+                    required_tools.insert(ToolKind::VceEncC);
+                    if !hardware.vceencc_available && !hardware.amf_available {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "VCEENC_UNAVAILABLE",
+                            "FEL baking with VCEEncC requested, but no compatible AMD Radeon GPU was detected.",
+                            Some("Switch the FEL baking backend to NVEncC, QSVEncC, or x265."),
+                        );
+                    }
+                }
+                FelBakeEncoderBackend::X265 => {
+                    required_tools.insert(ToolKind::Ffmpeg);
+                }
+            }
+
+            if !(0.0..=51.0).contains(quality) {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_FEL_QUALITY",
+                    format!("Invalid FEL baking quality value {quality} (expected 0.0..=51.0)."),
+                    Some("Use 14-20 for near-transparent quality."),
+                );
+            }
+
+            if let TrackDetails::Video(v) = &track.details {
+                match &v.hdr.dolby_vision {
+                    None => {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "NO_DV_DETECTED",
+                            "FEL baking requested, but MediaInfo/ffprobe did not detect Dolby Vision on this track.",
+                            None,
+                        );
+                    }
+                    Some(dv) if dv.profile != DolbyVisionProfile::Profile7 => {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "FEL_BAKE_NON_PROFILE7",
+                            format!(
+                                "FEL baking requested on Dolby Vision {:?}; only Profile 7 FEL requires baking.",
+                                dv.profile
+                            ),
+                            Some("Use Copy or standard DV processing for non-Profile 7 streams."),
+                        );
+                    }
+                    Some(dv)
+                        if dv.enhancement_layer == Some(nexusmuxer_protocol::EnhancementLayerType::Mel) =>
+                    {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "FEL_BAKE_ON_MEL",
+                            "This Profile 7 stream is MEL (Minimal Enhancement Layer). Re-encoding is unnecessary because MEL carries no picture data.",
+                            Some("Switch to lossless 'Convert DV7 -> 8.1' to save time and preserve exact video quality."),
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1190,8 +1306,17 @@ fn estimate_output_bytes(spec: &JobSpec, total_input_bytes: u64, audio_transcode
         .track_ops
         .iter()
         .any(|op| matches!(op.action, TrackAction::TranscodeVideo(_)));
+    let has_fel_bake = spec.track_ops.iter().any(|op| {
+        matches!(
+            op.action,
+            TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 { .. })
+        )
+    });
 
-    let base = if has_video_transcode {
+    let base = if has_fel_bake {
+        // High-quality Profile 8.1 bake estimate (~55% of source remux size)
+        (total_input_bytes as f64 * 0.55) as u64
+    } else if has_video_transcode {
         // Conservative estimate for GPU encoding (~45% of source remux size)
         (total_input_bytes as f64 * 0.45) as u64
     } else {
@@ -1748,5 +1873,91 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "FFMPEG_QSV_NO_DYNAMIC_HDR"));
+    }
+
+    #[test]
+    fn validates_dv7_fel_discard_warning_and_bake_requirements() {
+        let mut graph = sample_mkv_graph();
+        if let TrackDetails::Video(v) = &mut graph.tracks[0].details {
+            v.hdr.dolby_vision.as_mut().unwrap().enhancement_layer =
+                Some(nexusmuxer_protocol::EnhancementLayerType::Fel);
+        }
+
+        let mut tools = HashMap::new();
+        tools.insert(ToolKind::MkvMerge, PathBuf::from("mkvmerge.exe"));
+        tools.insert(ToolKind::Ffmpeg, PathBuf::from("ffmpeg.exe"));
+        tools.insert(ToolKind::DoviTool, PathBuf::from("dovi_tool.exe"));
+        let hw = HardwareCapabilities::default();
+
+        // Simple conversion on FEL emits DV7_FEL_DISCARD_WARNING
+        let conv_spec = JobSpec {
+            job_id: "fel_warn".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::ProcessHdr(HdrProcessingOp::ConvertDv7To81 {
+                    crop_rpu: true,
+                    explicit_crop: None,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let rep_warn = JobValidator::validate(&conv_spec, std::slice::from_ref(&graph), &tools, &hw, &std::env::temp_dir());
+        assert!(rep_warn.issues.iter().any(|i| i.code == "DV7_FEL_DISCARD_WARNING"));
+
+        // Baking without VapourSynth/felbaker/ffms2 reports missing tools
+        let bake_spec = JobSpec {
+            job_id: "fel_bake_missing".into(),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
+                    backend: FelBakeEncoderBackend::X265,
+                    gpu_device_id: None,
+                    quality: 18.0,
+                    preset: Some("slow".into()),
+                    crop: nexusmuxer_protocol::VideoCropMode::None,
+                    use_vs_resizer: true,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            ..conv_spec
+        };
+        let rep_missing = JobValidator::validate(&bake_spec, std::slice::from_ref(&graph), &tools, &hw, &std::env::temp_dir());
+        assert!(!rep_missing.is_valid);
+        assert!(rep_missing.issues.iter().any(|i| i.code == "MISSING_TOOL" && i.message.contains("vspipe.exe")));
+        assert!(rep_missing.issues.iter().any(|i| i.code == "MISSING_TOOL" && i.message.contains("felbaker.dll")));
+        assert!(rep_missing.issues.iter().any(|i| i.code == "MISSING_TOOL" && i.message.contains("ffms2.dll")));
+
+        // With all tools present and X265 backend, validation passes
+        tools.insert(ToolKind::VsPipe, PathBuf::from("vspipe.exe"));
+        tools.insert(ToolKind::FelBaker, PathBuf::from("felbaker.dll"));
+        tools.insert(ToolKind::Ffms2, PathBuf::from("ffms2.dll"));
+        let rep_ok = JobValidator::validate(&bake_spec, &[graph], &tools, &hw, &std::env::temp_dir());
+        assert!(rep_ok.is_valid, "Unexpected issues: {:?}", rep_ok.issues);
     }
 }

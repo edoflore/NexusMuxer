@@ -1,5 +1,6 @@
 pub mod events;
 pub mod hardware;
+pub mod hdr;
 pub mod ipc;
 pub mod job;
 pub mod media;
@@ -7,13 +8,14 @@ pub mod toolchain;
 
 pub use events::*;
 pub use hardware::*;
+pub use hdr::*;
 pub use ipc::*;
 pub use job::*;
 pub use media::*;
 pub use toolchain::*;
 
 /// Version of the shared IPC schema between back-end and GUI.
-pub const PROTOCOL_VERSION: &str = "1.6.0";
+pub const PROTOCOL_VERSION: &str = "1.7.0";
 
 /// Standard Windows Named Pipe path for GUI communication.
 pub const IPC_NAMED_PIPE: &str = r"\\.\pipe\nexusmuxer-ipc";

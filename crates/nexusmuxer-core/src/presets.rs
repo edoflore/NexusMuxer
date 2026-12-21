@@ -209,7 +209,9 @@ impl CustomPresetStore {
 pub fn custom_spec_to_info(spec: &CustomPresetSpec) -> PresetInfo {
     let requires_gpu = matches!(
         spec.video_rule,
-        CustomVideoRule::TranscodeNvEncC { .. } | CustomVideoRule::TranscodeGpu { .. }
+        CustomVideoRule::TranscodeNvEncC { .. }
+            | CustomVideoRule::TranscodeGpu { .. }
+            | CustomVideoRule::BakeDv7FelTo81 { .. }
     );
     let target_hint = if !spec.target_hint.trim().is_empty() {
         spec.target_hint.clone()
@@ -400,6 +402,75 @@ impl RuleEngine {
                                         crop_rpu: *crop_rpu,
                                         explicit_crop: None,
                                     })
+                                } else {
+                                    TrackAction::Copy
+                                }
+                            }
+                            CustomVideoRule::BakeDv7FelTo81 {
+                                backend,
+                                quality,
+                                preset,
+                                auto_crop,
+                                use_vs_resizer,
+                            } => {
+                                let dv_info = match &t.details {
+                                    TrackDetails::Video(v) => v.hdr.dolby_vision.as_ref(),
+                                    _ => None,
+                                };
+                                if let Some(dv) = dv_info.filter(|d| d.profile == DolbyVisionProfile::Profile7) {
+                                    let is_mel = dv.enhancement_layer
+                                        == Some(nexusmuxer_protocol::EnhancementLayerType::Mel);
+                                    if is_mel {
+                                        decisions.push(format!(
+                                            "Input #{in_idx} Video #{}: DV Profile 7 MEL detected -> lossless conversion to Profile 8.1.",
+                                            t.index
+                                        ));
+                                        TrackAction::ProcessHdr(HdrProcessingOp::ConvertDv7To81 {
+                                            crop_rpu: *auto_crop,
+                                            explicit_crop: None,
+                                        })
+                                    } else {
+                                        let resolved_backend = backend.unwrap_or_else(|| {
+                                            if let Some(hw) = options.hardware.as_ref() {
+                                                if hw.nvencc_available {
+                                                    nexusmuxer_protocol::FelBakeEncoderBackend::NvEncC
+                                                } else if hw.qsvencc_available {
+                                                    nexusmuxer_protocol::FelBakeEncoderBackend::QsvEncC
+                                                } else if hw.vceencc_available {
+                                                    nexusmuxer_protocol::FelBakeEncoderBackend::VceEncC
+                                                } else {
+                                                    nexusmuxer_protocol::FelBakeEncoderBackend::X265
+                                                }
+                                            } else {
+                                                nexusmuxer_protocol::FelBakeEncoderBackend::NvEncC
+                                            }
+                                        });
+                                        let resolved_device_id = resolved_backend.vendor().and_then(|v| {
+                                            options
+                                                .hardware
+                                                .as_ref()
+                                                .and_then(|hw| hw.find_gpu(v, None))
+                                                .map(|g| g.device_id)
+                                        });
+                                        decisions.push(format!(
+                                            "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={quality}).",
+                                            t.index
+                                        ));
+                                        TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
+                                            backend: resolved_backend,
+                                            gpu_device_id: resolved_device_id,
+                                            quality: *quality,
+                                            preset: preset
+                                                .clone()
+                                                .or_else(|| Some(resolved_backend.default_preset().into())),
+                                            crop: if *auto_crop {
+                                                VideoCropMode::AutoHw
+                                            } else {
+                                                VideoCropMode::None
+                                            },
+                                            use_vs_resizer: *use_vs_resizer,
+                                        })
+                                    }
                                 } else {
                                     TrackAction::Copy
                                 }

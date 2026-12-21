@@ -3,6 +3,7 @@ import type {
   AutoCropResult,
   ContainerFormat,
   DolbyVisionProfile,
+  FelBakeEncoderBackend,
   GpuDeviceInfo,
   GpuVendor,
   HardwareCapabilities,
@@ -331,6 +332,8 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
           return action.crop_rpu
             ? (t ? t("action.convertDv7To81Crop") : "DV P7 -> 8.1 (Crop L5)")
             : (t ? t("action.convertDv7To81") : "DV P7 -> 8.1");
+        case "bake_dv7_fel_to81":
+          return `Bake DV7 FEL -> 8.1 (${formatFelBackendLabel(action.backend)} Q=${action.quality})`;
         case "strip_dolby_vision_to_hdr10":
           return t ? t("action.stripDvToHdr10") : "Strip DV -> HDR10";
         case "strip_hdr10_plus":
@@ -513,6 +516,66 @@ export function formatBackendShortLabel(backend: VideoEncoderBackend): string {
     case "ffmpeg_amf":
       return "FFmpeg AMF";
   }
+}
+
+export function formatFelBackendLabel(backend: FelBakeEncoderBackend): string {
+  switch (backend) {
+    case "nv_enc_c":
+      return "NVEncC64";
+    case "qsv_enc_c":
+      return "QSVEncC64";
+    case "vce_enc_c":
+      return "VCEEncC64";
+    case "x265":
+      return "x265";
+  }
+}
+
+export function getDefaultFelBakePreset(backend: FelBakeEncoderBackend): string {
+  switch (backend) {
+    case "nv_enc_c":
+      return "P6";
+    case "qsv_enc_c":
+      return "higher";
+    case "vce_enc_c":
+      return "slow";
+    case "x265":
+      return "slow";
+  }
+}
+
+export function getFelBakePresets(backend: FelBakeEncoderBackend): string[] {
+  switch (backend) {
+    case "nv_enc_c":
+      return ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+    case "qsv_enc_c":
+      return ["fastest", "faster", "fast", "balanced", "high", "higher", "best"];
+    case "vce_enc_c":
+      return ["fast", "balanced", "slow", "slower"];
+    case "x265":
+      return ["fast", "medium", "slow", "slower", "veryslow"];
+  }
+}
+
+export function getPreferredFelBakeBackend(
+  hw: HardwareCapabilities | null | undefined
+): { backend: FelBakeEncoderBackend; gpuDeviceId: number | null } {
+  if (hw) {
+    if (hw.nvencc_available) {
+      const gpu = hw.gpus?.find((g) => g.vendor === "nvidia");
+      return { backend: "nv_enc_c", gpuDeviceId: gpu?.device_id ?? null };
+    }
+    if (hw.qsvencc_available) {
+      const gpu = hw.gpus?.find((g) => g.vendor === "intel");
+      return { backend: "qsv_enc_c", gpuDeviceId: gpu?.device_id ?? null };
+    }
+    if (hw.vceencc_available) {
+      const gpu = hw.gpus?.find((g) => g.vendor === "amd");
+      return { backend: "vce_enc_c", gpuDeviceId: gpu?.device_id ?? null };
+    }
+    return { backend: "x265", gpuDeviceId: null };
+  }
+  return { backend: "nv_enc_c", gpuDeviceId: null };
 }
 
 export function formatCropHwaccelLabel(crop: AutoCropResult): string {

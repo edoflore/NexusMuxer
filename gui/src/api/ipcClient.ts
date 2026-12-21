@@ -10,6 +10,10 @@ import type {
   DaemonConnectionInfo,
   DaemonStatusEvent,
   DagPlan,
+  DvFelAnalysis,
+  DynamicHdrPlotExportResult,
+  DynamicHdrPlotKind,
+  DynamicHdrStats,
   HardwareCapabilities,
   IpcRequest,
   IpcResult,
@@ -19,6 +23,8 @@ import type {
   MediaGraph,
   PresetApplyResult,
   PresetInfo,
+  RpuEditResult,
+  RpuStudioEditSpec,
   ThemePreference,
   ToolchainStatus,
   ValidationReport,
@@ -89,6 +95,51 @@ export const ipcApi = {
         },
       },
       "auto_crop"
+    ),
+
+  inspectDvFel: (
+    path: string,
+    deep_scan = false,
+    pixel_verify = false
+  ): Promise<DvFelAnalysis> =>
+    ipcCall(
+      {
+        method: "inspect_dv_fel",
+        params: { path, deep_scan, pixel_verify },
+      },
+      "dv_fel_analysis"
+    ),
+
+  inspectDynamicHdrStats: (
+    path: string,
+    max_points?: number | null
+  ): Promise<DynamicHdrStats> =>
+    ipcCall(
+      {
+        method: "inspect_dynamic_hdr_stats",
+        params: { path, max_points: max_points ?? null },
+      },
+      "dynamic_hdr_stats"
+    ),
+
+  editRpuMetadata: (spec: RpuStudioEditSpec): Promise<RpuEditResult> =>
+    ipcCall({ method: "edit_rpu_metadata", params: { spec } }, "rpu_edited"),
+
+  exportDynamicHdrPlot: (params: {
+    input_path: string;
+    output_path: string;
+    plot_kind: DynamicHdrPlotKind;
+    target_nits?: number | null;
+  }): Promise<DynamicHdrPlotExportResult> =>
+    ipcCall(
+      {
+        method: "export_dynamic_hdr_plot",
+        params: {
+          ...params,
+          target_nits: params.target_nits ?? null,
+        },
+      },
+      "dynamic_hdr_plot_exported"
     ),
 
   listPresets: (): Promise<PresetInfo[]> =>

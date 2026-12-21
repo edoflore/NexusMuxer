@@ -8,6 +8,7 @@ import type {
   CustomPresetSpec,
   CustomSubtitleRule,
   CustomVideoRule,
+  FelBakeEncoderBackend,
   HardwareCapabilities,
   PresetInfo,
   TargetAudioCodec,
@@ -298,6 +299,16 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                         case "convert_dv7_to81":
                           video_rule = { rule: "convert_dv7_to81", crop_rpu: true };
                           break;
+                        case "bake_dv7_fel_to81":
+                          video_rule = {
+                            rule: "bake_dv7_fel_to81",
+                            backend: null,
+                            quality: 18,
+                            preset: null,
+                            auto_crop: true,
+                            use_vs_resizer: true,
+                          };
+                          break;
                         case "strip_dv_to_hdr10":
                           video_rule = { rule: "strip_dv_to_hdr10" };
                           break;
@@ -336,6 +347,7 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                   >
                     <option value="copy">{t("presetEditor.video.copy")}</option>
                     <option value="convert_dv7_to81">{t("presetEditor.video.dv7To81")}</option>
+                    <option value="bake_dv7_fel_to81">{t("presetEditor.video.bakeDv7Fel")}</option>
                     <option value="strip_dv_to_hdr10">{t("presetEditor.video.stripDv")}</option>
                     <option value="strip_hdr10_plus">{t("presetEditor.video.stripHdr10Plus")}</option>
                     <option value="convert_hdr10_plus_to_dv81">
@@ -363,6 +375,98 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                     />
                     <span>{t("prop.applyCropL5Rpu")}</span>
                   </label>
+                )}
+
+                {draft.video_rule.rule === "bake_dv7_fel_to81" && (
+                  <>
+                    <div className="prop-grid-2">
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.fel.backend")}</label>
+                        <select
+                          value={draft.video_rule.backend ?? ""}
+                          onChange={(e) =>
+                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                backend:
+                                  e.target.value === ""
+                                    ? null
+                                    : (e.target.value as FelBakeEncoderBackend),
+                                preset: null,
+                              },
+                            })
+                          }
+                        >
+                          <option value="">{t("presetEditor.gpuBackendAuto")}</option>
+                          <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                          <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                          <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                          <option value="x265">libx265 (CPU)</option>
+                        </select>
+                      </div>
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.fel.quality")}</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={51}
+                          step={0.5}
+                          value={draft.video_rule.quality ?? 18}
+                          onChange={(e) =>
+                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                quality: Math.max(
+                                  0,
+                                  Math.min(51, Number.parseFloat(e.target.value) || 18)
+                                ),
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="prop-inline" style={{ gap: 16 }}>
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={draft.video_rule.auto_crop ?? true}
+                          onChange={(e) =>
+                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                auto_crop: e.target.checked,
+                              },
+                            })
+                          }
+                        />
+                        <span>{t("prop.crop.autoHw")}</span>
+                      </label>
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={draft.video_rule.use_vs_resizer ?? true}
+                          onChange={(e) =>
+                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                use_vs_resizer: e.target.checked,
+                              },
+                            })
+                          }
+                        />
+                        <span>{t("prop.fel.useVsResizer")}</span>
+                      </label>
+                    </div>
+                  </>
                 )}
 
                 {draft.video_rule.rule === "transcode_gpu" && (

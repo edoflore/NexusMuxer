@@ -2,7 +2,7 @@
 ; Automatically invoked by the release build workflow: scripts\build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #define MyAppName "NexusMuxer"

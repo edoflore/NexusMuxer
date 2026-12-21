@@ -1,0 +1,171 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RpuEditResult",
+  "description": "Result returned after applying RPU Metadata Studio edits atomically.",
+  "type": "object",
+  "required": [
+    "after",
+    "before",
+    "changes_applied",
+    "input_path",
+    "output_path",
+    "output_size_bytes",
+    "warnings"
+  ],
+  "properties": {
+    "after": {
+      "$ref": "#/definitions/RpuCompactSummary"
+    },
+    "before": {
+      "$ref": "#/definitions/RpuCompactSummary"
+    },
+    "changes_applied": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "input_path": {
+      "type": "string"
+    },
+    "output_path": {
+      "type": "string"
+    },
+    "output_size_bytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "RpuCompactSummary": {
+      "description": "Compact metadata snapshot used for before/after comparison in the RPU Studio.",
+      "type": "object",
+      "required": [
+        "cm_version",
+        "has_l2_trims",
+        "has_l8_trims",
+        "l9_primaries",
+        "scene_count",
+        "total_frames"
+      ],
+      "properties": {
+        "cm_version": {
+          "type": "string"
+        },
+        "el_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_l2_trims": {
+          "type": "boolean"
+        },
+        "has_l8_trims": {
+          "type": "boolean"
+        },
+        "l11_content_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "l5_bottom": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l5_left": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l5_right": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l5_top": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l6_max_cll": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l6_max_dml": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l6_max_fall": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l6_min_dml": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "l9_primaries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "profile": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "scene_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "total_frames": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}

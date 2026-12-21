@@ -7,6 +7,9 @@ use nexusmuxer_adapters::crop;
 use nexusmuxer_core::batch::BatchScanner;
 use nexusmuxer_core::dag::{DagExecutionPlan, DagExecutor, ExecutableNode};
 use nexusmuxer_core::hardware::HardwareProber;
+use nexusmuxer_core::hdr_analysis::{
+    edit_rpu_metadata, export_dynamic_hdr_plot, inspect_dv_fel, inspect_dynamic_hdr_stats,
+};
 use nexusmuxer_core::inspector::MediaInspector;
 use nexusmuxer_core::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
 use nexusmuxer_core::runner::{recommended_cpu_parallelism, JobRunError, JobRunner, PostMuxVerification};
@@ -14,10 +17,12 @@ use nexusmuxer_core::scratch::ScratchManager;
 use nexusmuxer_core::toolchain::{ToolchainConfig, ToolchainManager};
 use nexusmuxer_protocol::{
     AutoCropResult, BatchScanResult, BatchSubmitResult, CleanupPolicy, CustomPresetSpec, DagPlan,
+    DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind, DynamicHdrStats,
     HardwareCapabilities, IpcMessage, IpcRequest, IssueSeverity, JobEvent, JobOutputMode, JobSpec,
-    JobSummary, JobTerminalStatus, LogLevel, MediaGraph, NodeResource, PresetApplyResult,
-    PresetInfo, ToolKind, ToolchainStatus, TrackAction, TrackDetails, TrackKind, TrackOperation,
-    ValidationReport, IPC_NAMED_PIPE, PROTOCOL_VERSION,
+    JobSummary, JobTerminalStatus, L6MetadataOverride, LogLevel, MediaGraph, NodeResource,
+    PresetApplyResult, PresetInfo, RpuEditResult, RpuStudioEditSpec, ToolKind, ToolchainStatus,
+    TrackAction, TrackDetails, TrackKind, TrackOperation, ValidationReport, IPC_NAMED_PIPE,
+    PROTOCOL_VERSION,
 };
 use nexusmuxer_win32::{free_disk_space_bytes, ProcessPriority};
 use schemars::schema_for;
@@ -78,6 +83,83 @@ enum Commands {
         #[arg(long, alias = "no-hwaccel")]
         no_cuda: bool,
         /// Print AutoCropResult as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspects a Dolby Vision Profile 7 stream for complex FEL data requiring baking (VID-01).
+    InspectFel {
+        /// Input container (.mkv/.mp4/.ts), raw .hevc, or RPU .bin file.
+        file: PathBuf,
+        /// Scan every frame of the RPU instead of 10 sampled windows.
+        #[arg(long)]
+        deep: bool,
+        /// Run optional VapourSynth + felbaker pixel verification on the peak sample.
+        #[arg(long)]
+        pixel_verify: bool,
+        /// Print DvFelAnalysis as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyzes Dolby Vision RPU (L1/L2/L8/L5/L6/L9/L11 + Fake DV check) and/or HDR10+ metadata (VID-02).
+    HdrStats {
+        /// Input container (.mkv/.mp4/.ts), raw .hevc, RPU .bin, or HDR10+ .json file.
+        file: PathBuf,
+        /// Maximum number of downsampled plot points (default: 360).
+        #[arg(long)]
+        max_points: Option<usize>,
+        /// Print DynamicHdrStats as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Edits Dolby Vision RPU metadata via dovi_tool editor with atomic commit (VID-02).
+    EditRpu {
+        /// Input RPU .bin file.
+        input: PathBuf,
+        /// Output RPU .bin file (committed atomically via .part.bin).
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional conversion mode (0 = keep, 2 = P8.1, 3 = P5->8.1).
+        #[arg(long)]
+        mode: Option<u8>,
+        /// Remove CMv4.0 metadata blocks.
+        #[arg(long)]
+        remove_cmv4: bool,
+        /// Remove polynomial/MMR reshaping curves.
+        #[arg(long)]
+        remove_mapping: bool,
+        /// Zero out L5 active area borders.
+        #[arg(long)]
+        crop_l5: bool,
+        /// Drop L5 active area block.
+        #[arg(long)]
+        drop_l5: bool,
+        /// Set L6 static metadata (format: max_dml,min_dml,max_cll,max_fall).
+        #[arg(long)]
+        l6: Option<String>,
+        /// Set L9 mastering display primaries (e.g. DCIP3D65, BT2020).
+        #[arg(long)]
+        l9: Option<String>,
+        /// Set L11 content_type integer.
+        #[arg(long)]
+        l11: Option<u8>,
+        /// Print RpuEditResult as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exports a high-resolution PNG chart for Dolby Vision L1/L2/L8 or HDR10+ metadata (VID-02).
+    ExportHdrPlot {
+        /// Input container, raw .hevc, RPU .bin, or HDR10+ .json file.
+        input: PathBuf,
+        /// Output PNG file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Plot kind: dovi_l1, dovi_l2, dovi_l8, or hdr10_plus.
+        #[arg(long, default_value = "dovi_l1")]
+        kind: String,
+        /// Optional target display nits for L2/L8 plots (e.g. 100, 600, 1000).
+        #[arg(long)]
+        target_nits: Option<u32>,
+        /// Print DynamicHdrPlotExportResult as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -303,7 +385,7 @@ enum Commands {
         #[arg(long)]
         max_parallel_gpu: Option<usize>,
     },
-    /// Exports all 16 IPC protocol JSON schemas for the GUI project.
+    /// Exports all 20 IPC protocol JSON schemas for the GUI project.
     ExportSchema {
         /// Destination folder for the JSON schemas.
         #[arg(long, default_value = "schemas")]
@@ -833,9 +915,118 @@ pub async fn run() -> Result<()> {
         Commands::ExportSchema { out } => {
             export_all_schemas(&out)?;
             println!(
-                "Exported 16 protocol v{PROTOCOL_VERSION} schemas to: {}",
+                "Exported 20 protocol v{PROTOCOL_VERSION} schemas to: {}",
                 out.display()
             );
+        }
+        Commands::InspectFel {
+            file,
+            deep,
+            pixel_verify,
+            json,
+        } => {
+            let manager = ToolchainManager::new(tc_config);
+            let res = inspect_dv_fel(&file, deep, pixel_verify, &manager).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print_dv_fel_analysis(&res);
+            }
+        }
+        Commands::HdrStats {
+            file,
+            max_points,
+            json,
+        } => {
+            let manager = ToolchainManager::new(tc_config);
+            let res = inspect_dynamic_hdr_stats(&file, max_points, &manager).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print_dynamic_hdr_stats(&res);
+            }
+        }
+        Commands::EditRpu {
+            input,
+            out,
+            mode,
+            remove_cmv4,
+            remove_mapping,
+            crop_l5,
+            drop_l5,
+            l6,
+            l9,
+            l11,
+            json,
+        } => {
+            let l6_override = if let Some(s) = l6 {
+                let parts: Vec<u16> = s
+                    .split(',')
+                    .map(|p| p.trim().parse::<u16>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context("Invalid --l6 format; expected max_dml,min_dml,max_cll,max_fall")?;
+                if parts.len() != 4 {
+                    bail!("--l6 requires 4 comma-separated values: max_dml,min_dml,max_cll,max_fall");
+                }
+                Some(L6MetadataOverride {
+                    max_display_mastering_luminance: parts[0],
+                    min_display_mastering_luminance: parts[1],
+                    max_content_light_level: parts[2],
+                    max_frame_average_light_level: parts[3],
+                })
+            } else {
+                None
+            };
+            let spec = RpuStudioEditSpec {
+                input_path: input,
+                output_path: out,
+                mode,
+                remove_cmv4,
+                remove_mapping,
+                crop_l5,
+                drop_l5,
+                source_rpu_for_levels: None,
+                copy_rpu_levels: Vec::new(),
+                allow_cmv4_transfer: false,
+                add_cmv4_default_metadata: false,
+                l6: l6_override,
+                l9_primaries: l9,
+                l11_content_type: l11,
+            };
+            let manager = ToolchainManager::new(tc_config);
+            let res = edit_rpu_metadata(&spec, &manager).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print_rpu_edit_result(&res);
+            }
+        }
+        Commands::ExportHdrPlot {
+            input,
+            out,
+            kind,
+            target_nits,
+            json,
+        } => {
+            let plot_kind = match kind.trim().to_ascii_lowercase().as_str() {
+                "dovi_l1" | "l1" => DynamicHdrPlotKind::DoviL1,
+                "dovi_l2" | "l2" => DynamicHdrPlotKind::DoviL2,
+                "dovi_l8" | "l8" => DynamicHdrPlotKind::DoviL8,
+                "hdr10_plus" | "hdr10+" | "hdr10plus" => DynamicHdrPlotKind::Hdr10Plus,
+                other => bail!("Unsupported --kind '{other}'; expected dovi_l1, dovi_l2, dovi_l8, or hdr10_plus"),
+            };
+            let manager = ToolchainManager::new(tc_config);
+            let res = export_dynamic_hdr_plot(&input, &out, plot_kind, target_nits, &manager).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Exported {:?} chart to {} ({} bytes)",
+                    res.plot_kind,
+                    res.output_path.display(),
+                    res.file_size_bytes
+                );
+            }
         }
     }
 
@@ -1230,6 +1421,10 @@ fn export_all_schemas(out: &Path) -> Result<()> {
     write_schema_for::<BatchScanResult>(out, "BatchScanResult.schema.json")?;
     write_schema_for::<BatchSubmitResult>(out, "BatchSubmitResult.schema.json")?;
     write_schema_for::<JobSummary>(out, "JobSummary.schema.json")?;
+    write_schema_for::<DvFelAnalysis>(out, "DvFelAnalysis.schema.json")?;
+    write_schema_for::<DynamicHdrStats>(out, "DynamicHdrStats.schema.json")?;
+    write_schema_for::<RpuEditResult>(out, "RpuEditResult.schema.json")?;
+    write_schema_for::<DynamicHdrPlotExportResult>(out, "DynamicHdrPlotExportResult.schema.json")?;
     Ok(())
 }
 
@@ -1702,6 +1897,122 @@ fn print_media_graph(g: &MediaGraph) {
     if !g.probe_warnings.is_empty() {
         println!("\nProbe warnings:");
         for w in &g.probe_warnings {
+            println!("  - {w}");
+        }
+    }
+}
+
+fn print_dv_fel_analysis(r: &DvFelAnalysis) {
+    println!("=== NexusMuxer (NexMux) — DV Profile 7 FEL Analysis ===");
+    println!("File:            {}", r.path.display());
+    println!(
+        "Profile / EL:    {:?} / {}",
+        r.source_profile,
+        r.el_type.as_deref().unwrap_or("?")
+    );
+    println!("Classification:  {:?}", r.classification);
+    println!("Recommendation:  {:?}", r.recommended_action);
+    println!(
+        "Scan mode:       {} | Pixel verified: {} | Frames sampled: {}",
+        if r.deep_scan { "Deep (full RPU)" } else { "Quick (10 windows)" },
+        yes_no(r.pixel_verified),
+        r.total_frames_sampled
+    );
+    if let Some(peak) = r.global_l1_max_nits {
+        println!(
+            "Peak L1 / BL:    {peak:.1} nits / {:?} nits (excess: {:?} nits)",
+            r.bl_declared_peak_nits, r.peak_excess_nits
+        );
+    }
+    println!(
+        "Flags:           non_identity_mapping={} | mmr_chroma={} | active_nlq={}",
+        yes_no(r.has_non_identity_mapping),
+        yes_no(r.has_mmr_chroma),
+        yes_no(r.has_active_nlq)
+    );
+    println!("Summary:         {}", r.summary);
+    if !r.warnings.is_empty() {
+        println!("Warnings:");
+        for w in &r.warnings {
+            println!("  - {w}");
+        }
+    }
+}
+
+fn print_dynamic_hdr_stats(s: &DynamicHdrStats) {
+    println!("=== NexusMuxer (NexMux) — Dynamic HDR Diagnostics ===");
+    println!("File:      {}", s.path.display());
+    if let Some(dv) = &s.dovi_rpu {
+        println!(
+            "Dolby Vision: Profile {:?} ({}) | {} | {} frames | {} scenes",
+            dv.profile,
+            dv.el_type.as_deref().unwrap_or("SL"),
+            dv.cm_version,
+            dv.total_frames,
+            dv.scene_count
+        );
+        println!(
+            "Fake DV check: {:?} (L1 max range: {:.1} nits, avg range: {:.1} nits)",
+            dv.fake_dv.verdict, dv.fake_dv.l1_max_range_nits, dv.fake_dv.l1_avg_range_nits
+        );
+        if let Some(l1) = &dv.l1_summary {
+            println!(
+                "L1 Luminance:  min {:.2} / avg {:.2} / max {:.1} nits (p99: {:.1}, p99.9: {:.1})",
+                l1.min_nits, l1.avg_nits, l1.max_nits, l1.peak_99_nits, l1.peak_999_nits
+            );
+        }
+        println!("L2 targets:    {:?}", dv.l2_targets_nits);
+        println!("L8 targets:    {:?}", dv.l8_targets_nits);
+    }
+    if let Some(h) = &s.hdr10_plus {
+        println!(
+            "HDR10+:        {} frames | {} scenes | peak {:.1} nits | avg {:.1} nits | static={}",
+            h.total_frames,
+            h.scene_count,
+            h.max_scl_peak_nits,
+            h.avg_nits,
+            yes_no(h.is_likely_static)
+        );
+    }
+    if !s.warnings.is_empty() {
+        println!("Warnings:");
+        for w in &s.warnings {
+            println!("  - {w}");
+        }
+    }
+}
+
+fn print_rpu_edit_result(r: &RpuEditResult) {
+    println!("=== NexusMuxer (NexMux) — RPU Metadata Studio ===");
+    println!("Input:   {}", r.input_path.display());
+    println!("Output:  {} ({} bytes)", r.output_path.display(), r.output_size_bytes);
+    println!("Changes:");
+    for c in &r.changes_applied {
+        println!("  - {c}");
+    }
+    println!(
+        "Before:  P{:?} {} | {} frames | L6={:?}/{:?}/{:?}/{:?}",
+        r.before.profile,
+        r.before.cm_version,
+        r.before.total_frames,
+        r.before.l6_max_dml,
+        r.before.l6_min_dml,
+        r.before.l6_max_cll,
+        r.before.l6_max_fall
+    );
+    println!(
+        "After:   P{:?} {} | {} frames | L6={:?}/{:?}/{:?}/{:?}",
+        r.after.profile,
+        r.after.cm_version,
+        r.after.total_frames,
+        r.after.l6_max_dml,
+        r.after.l6_min_dml,
+        r.after.l6_max_cll,
+        r.after.l6_max_fall
+    );
+    if !r.warnings.is_empty() {
+        println!("Warnings:");
+        for w in &r.warnings {
             println!("  - {w}");
         }
     }

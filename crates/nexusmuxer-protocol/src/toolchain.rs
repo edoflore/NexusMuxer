@@ -22,6 +22,9 @@ pub enum ToolKind {
     QsvEncC,
     VceEncC,
     SubtitleEdit,
+    VsPipe,
+    FelBaker,
+    Ffms2,
 }
 
 impl ToolKind {
@@ -41,6 +44,9 @@ impl ToolKind {
         ToolKind::QsvEncC,
         ToolKind::VceEncC,
         ToolKind::SubtitleEdit,
+        ToolKind::VsPipe,
+        ToolKind::FelBaker,
+        ToolKind::Ffms2,
     ];
 
     pub fn windows_filename(self) -> &'static str {
@@ -60,6 +66,9 @@ impl ToolKind {
             ToolKind::QsvEncC => "QSVEncC64.exe",
             ToolKind::VceEncC => "VCEEncC64.exe",
             ToolKind::SubtitleEdit => "seconv.exe",
+            ToolKind::VsPipe => "vspipe.exe",
+            ToolKind::FelBaker => "felbaker.dll",
+            ToolKind::Ffms2 => "ffms2.dll",
         }
     }
 
@@ -72,18 +81,26 @@ impl ToolKind {
             ToolKind::QsvEncC => Some("qsvencc"),
             ToolKind::VceEncC => Some("vceencc"),
             ToolKind::SubtitleEdit => Some("subtitleedit"),
+            ToolKind::VsPipe => Some("vs/Lib/site-packages/vapoursynth"),
+            ToolKind::FelBaker | ToolKind::Ffms2 => Some("vs/plugins"),
             _ => None,
         }
     }
 
     pub fn is_library(self) -> bool {
-        matches!(self, ToolKind::MediaInfoDll)
+        matches!(
+            self,
+            ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2
+        )
     }
 
     /// True for hybrid GUI/CLI Windows binaries that must not be queried with `--version`
     /// to avoid triggering modal dialogs during availability checks.
     pub fn skip_version_spawn(self) -> bool {
-    matches!(self, ToolKind::MediaInfoDll)
+        matches!(
+            self,
+            ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2
+        )
     }
 
     /// Indicates whether the tool is required for core remuxing and Dolby Vision features.

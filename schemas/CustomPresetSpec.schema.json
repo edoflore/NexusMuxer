@@ -332,6 +332,52 @@
           }
         },
         {
+          "description": "Bakes Dolby Vision Profile 7 FEL -> Profile 8.1 when complex FEL is detected; falls back to lossless conversion for MEL.",
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "bake_dv7_fel_to81"
+              ]
+            },
+            "use_vs_resizer": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        },
+        {
           "type": "object",
           "required": [
             "rule"
@@ -474,6 +520,16 @@
             }
           }
         }
+      ]
+    },
+    "FelBakeEncoderBackend": {
+      "description": "Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.",
+      "type": "string",
+      "enum": [
+        "nv_enc_c",
+        "qsv_enc_c",
+        "vce_enc_c",
+        "x265"
       ]
     },
     "TargetAudioCodec": {

@@ -1,0 +1,199 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DvFelAnalysis",
+  "description": "Result of inspecting a media file or HEVC/RPU stream for complex Dolby Vision FEL brightness/residual data.",
+  "type": "object",
+  "required": [
+    "classification",
+    "deep_scan",
+    "has_active_nlq",
+    "has_mmr_chroma",
+    "has_non_identity_mapping",
+    "path",
+    "pixel_verified",
+    "recommended_action",
+    "samples",
+    "summary",
+    "total_frames_sampled",
+    "warnings"
+  ],
+  "properties": {
+    "bl_declared_peak_nits": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "classification": {
+      "$ref": "#/definitions/FelClassification"
+    },
+    "deep_scan": {
+      "type": "boolean"
+    },
+    "el_type": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "global_l1_max_nits": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "has_active_nlq": {
+      "type": "boolean"
+    },
+    "has_mmr_chroma": {
+      "type": "boolean"
+    },
+    "has_non_identity_mapping": {
+      "type": "boolean"
+    },
+    "max_pixel_delta": {
+      "default": null,
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "path": {
+      "type": "string"
+    },
+    "peak_excess_nits": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "pixel_verified": {
+      "type": "boolean"
+    },
+    "recommended_action": {
+      "$ref": "#/definitions/FelRecommendedAction"
+    },
+    "samples": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FelSamplePoint"
+      }
+    },
+    "source_profile": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint8",
+      "minimum": 0.0
+    },
+    "summary": {
+      "type": "string"
+    },
+    "total_frames_sampled": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "FelClassification": {
+      "description": "Verdict produced by the Dolby Vision Profile 7 Enhancement Layer complexity detector (VID-01).",
+      "type": "string",
+      "enum": [
+        "not_profile7",
+        "unknown",
+        "mel",
+        "simple_fel",
+        "complex_fel"
+      ]
+    },
+    "FelRecommendedAction": {
+      "description": "Recommended workflow action derived from `DvFelAnalysis`.",
+      "type": "string",
+      "enum": [
+        "none",
+        "convert_dv7_to81",
+        "bake_dv7_fel_to81"
+      ]
+    },
+    "FelSamplePoint": {
+      "description": "Metrics collected for a single sampled window or logical chunk during FEL analysis.",
+      "type": "object",
+      "required": [
+        "frame_count",
+        "has_active_nlq",
+        "has_mmr_chroma",
+        "has_non_identity_mapping",
+        "is_complex",
+        "l1_avg_nits",
+        "l1_max_nits",
+        "l1_min_nits"
+      ],
+      "properties": {
+        "frame_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "has_active_nlq": {
+          "type": "boolean"
+        },
+        "has_mmr_chroma": {
+          "type": "boolean"
+        },
+        "has_non_identity_mapping": {
+          "type": "boolean"
+        },
+        "is_complex": {
+          "type": "boolean"
+        },
+        "l1_avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "l1_max_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "l1_min_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "pixel_delta_avg": {
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "pixel_delta_max": {
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "timestamp_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    }
+  }
+}

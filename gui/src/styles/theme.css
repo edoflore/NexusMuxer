@@ -1757,3 +1757,101 @@ textarea:disabled {
 .chapters-preview-table td:last-child {
   border-right: none;
 }
+
+/* VID-01 & VID-02: Complex FEL Diagnostics, Dynamic HDR Charts & RPU Studio */
+.fel-card {
+  border-color: var(--border-strong);
+}
+
+.hdr-diag-panel {
+  border-color: var(--border-strong);
+}
+
+.hdr-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+}
+
+.hdr-chart-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.hdr-trim-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+}
+
+.hdr-svg-wrap {
+  position: relative;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 6px;
+  user-select: none;
+}
+
+.hdr-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.hdr-chart-tooltip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--text-primary);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+}
+
+.rpu-studio-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--bg-surface-alt);
+}
+
+.rpu-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.rpu-diff-card {
+  padding: 8px;
+  font-size: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.alert-box.err {
+  border-color: var(--accent-red);
+  color: var(--badge-err-fg);
+}

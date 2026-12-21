@@ -126,6 +126,16 @@
         }
       }
     },
+    "FelBakeEncoderBackend": {
+      "description": "Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.",
+      "type": "string",
+      "enum": [
+        "nv_enc_c",
+        "qsv_enc_c",
+        "vce_enc_c",
+        "x265"
+      ]
+    },
     "JobOutputMode": {
       "oneOf": [
         {
@@ -441,6 +451,54 @@
                   "enum": [
                     "convert_dv7_to81"
                   ]
+                }
+              }
+            },
+            {
+              "description": "Bakes Dolby Vision Profile 7 FEL (Base Layer + Enhancement Layer + RPU) into Profile 8.1 via VapourSynth + felbaker.",
+              "type": "object",
+              "required": [
+                "backend",
+                "crop",
+                "mode",
+                "quality"
+              ],
+              "properties": {
+                "backend": {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                "crop": {
+                  "$ref": "#/definitions/VideoCropMode"
+                },
+                "gpu_device_id": {
+                  "default": null,
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint32",
+                  "minimum": 0.0
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "bake_dv7_fel_to81"
+                  ]
+                },
+                "preset": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "quality": {
+                  "type": "number",
+                  "format": "float"
+                },
+                "use_vs_resizer": {
+                  "default": true,
+                  "type": "boolean"
                 }
               }
             },

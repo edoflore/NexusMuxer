@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DynamicHdrPlotExportResult",
+  "description": "Result returned after exporting a high-resolution dynamic HDR plot PNG.",
+  "type": "object",
+  "required": [
+    "file_size_bytes",
+    "input_path",
+    "output_path",
+    "plot_kind",
+    "warnings"
+  ],
+  "properties": {
+    "file_size_bytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "input_path": {
+      "type": "string"
+    },
+    "output_path": {
+      "type": "string"
+    },
+    "plot_kind": {
+      "$ref": "#/definitions/DynamicHdrPlotKind"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "DynamicHdrPlotKind": {
+      "description": "Chart type supported by `export_dynamic_hdr_plot`.",
+      "type": "string",
+      "enum": [
+        "dovi_l1",
+        "dovi_l2",
+        "dovi_l8",
+        "hdr10_plus"
+      ]
+    }
+  }
+}

@@ -104,6 +104,18 @@ pub enum HdrProcessingOp {
         /// If Some, manually sets L5 borders; if None with `crop_rpu: true`, uses NVDEC auto-crop.
         explicit_crop: Option<CropBox>,
     },
+    /// Bakes Dolby Vision Profile 7 FEL (Base Layer + Enhancement Layer + RPU) into Profile 8.1 via VapourSynth + felbaker.
+    BakeDv7FelTo81 {
+        backend: FelBakeEncoderBackend,
+        #[serde(default)]
+        gpu_device_id: Option<u32>,
+        quality: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        crop: VideoCropMode,
+        #[serde(default = "default_true")]
+        use_vs_resizer: bool,
+    },
     /// Completely strips EL + RPU leaving pure HDR10 (DDVT Remover equivalent).
     StripDolbyVisionToHdr10,
     /// Strips HDR10+ dynamic metadata.
@@ -129,6 +141,45 @@ pub enum HdrProcessingOp {
     DemuxDvLayers {
         include_el: bool,
     },
+}
+
+/// Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FelBakeEncoderBackend {
+    NvEncC,
+    QsvEncC,
+    VceEncC,
+    X265,
+}
+
+impl FelBakeEncoderBackend {
+    pub fn vendor(self) -> Option<crate::hardware::GpuVendor> {
+        match self {
+            FelBakeEncoderBackend::NvEncC => Some(crate::hardware::GpuVendor::Nvidia),
+            FelBakeEncoderBackend::QsvEncC => Some(crate::hardware::GpuVendor::Intel),
+            FelBakeEncoderBackend::VceEncC => Some(crate::hardware::GpuVendor::Amd),
+            FelBakeEncoderBackend::X265 => None,
+        }
+    }
+
+    pub fn default_preset(self) -> &'static str {
+        match self {
+            FelBakeEncoderBackend::NvEncC => "P6",
+            FelBakeEncoderBackend::QsvEncC => "higher",
+            FelBakeEncoderBackend::VceEncC => "slow",
+            FelBakeEncoderBackend::X265 => "slow",
+        }
+    }
+
+    pub fn is_gpu(self) -> bool {
+        !matches!(self, FelBakeEncoderBackend::X265)
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

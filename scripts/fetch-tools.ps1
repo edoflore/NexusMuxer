@@ -170,7 +170,8 @@ function Invoke-VerifyOnly {
         throw "Audit failed: duplicate FFmpeg DLL outside tools\ffmpeg\: $($dupAv[0].FullName)"
     }
 
-    Write-Host "`nSHA-256 verification and security audit passed for all 9 tools + vc_redist.x64.exe!" -ForegroundColor Green
+    $toolCount = @($Lock.tools.PSObject.Properties).Count
+    Write-Host "`nSHA-256 verification and security audit passed for all $toolCount tools + vc_redist.x64.exe!" -ForegroundColor Green
 }
 
 if ($VerifyOnly) {
@@ -665,6 +666,143 @@ try {
     }
     $seFiles = Get-ChildItem -Path $SeDir -File | ForEach-Object { "subtitleedit/$($_.Name)" }
     $Manifest.tools["subtitleedit_seconv"] = New-ManifestEntry "subtitleedit_seconv" $seSpec $seFiles
+
+    # ------------------------------------------------------------------
+    # 9b. Portable VapourSynth R82 + Python 3.12 Embeddable + felbaker + ffms2
+    # ------------------------------------------------------------------
+    $pySpec = $Lock.tools.python_embed
+    $vsSpec = $Lock.tools.vapoursynth
+    $felSpec = $Lock.tools.felbaker
+    $ffmsSpec = $Lock.tools.ffms2
+    $VsDir = Join-Path $ToolsDir "vs"
+    $VsSiteDir = Join-Path $VsDir "Lib\site-packages"
+    $VsPkgDir = Join-Path $VsSiteDir "vapoursynth"
+    $VsPluginsDir = Join-Path $VsDir "plugins"
+    $VsPipeExe = Join-Path $VsPkgDir "vspipe.exe"
+    $PyExe = Join-Path $VsDir "python.exe"
+    $FelDll = Join-Path $VsPluginsDir "felbaker.dll"
+    $FfmsDll = Join-Path $VsPluginsDir "ffms2.dll"
+
+    Write-Step "Python Embeddable ($($pySpec.version)) + VapourSynth Portable ($($vsSpec.version))"
+    $needVsBase = $Force -or -not (Test-Path $PyExe) -or -not (Test-Path $VsPipeExe)
+    if ($needVsBase) {
+        if (Test-Path $VsDir) { Remove-Item -Path $VsDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $VsDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $VsSiteDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $VsPluginsDir -Force | Out-Null
+
+        # Python 3.12.10 Embeddable
+        $pyZip = Join-Path $TempDir "python_embed.zip"
+        Download-Verified $pySpec.url $pyZip $pySpec.sha256 "python_embed"
+        Extract-Zip $pyZip $VsDir
+
+        # Enable Lib\site-packages and import site in python312._pth
+        $pthFile = Get-ChildItem -Path $VsDir -Filter "python*._pth" | Select-Object -First 1
+        if (-not $pthFile) { throw "python*._pth not found in Python embeddable archive." }
+        $pthLines = Get-Content -Path $pthFile.FullName | ForEach-Object {
+            if ($_ -match '^#\s*import site') { "import site" } else { $_ }
+        }
+        if ($pthLines -notcontains "Lib\site-packages") {
+            $pthLines += "Lib\site-packages"
+        }
+        if ($pthLines -notcontains "import site") {
+            $pthLines += "import site"
+        }
+        Set-Content -Path $pthFile.FullName -Value $pthLines -Encoding ASCII
+
+        # VapourSynth64 Portable R82 wheel extraction
+        $vsZip = Join-Path $TempDir "vapoursynth.zip"
+        $vsExt = Join-Path $TempDir "vapoursynth"
+        Download-Verified $vsSpec.url $vsZip $vsSpec.sha256 "vapoursynth"
+        Extract-Zip $vsZip $vsExt
+
+        $whl = Get-ChildItem -Path $vsExt -Recurse -Filter "vapoursynth-*.whl" | Select-Object -First 1
+        if ($whl) {
+            $whlZip = Join-Path $TempDir "vapoursynth_wheel.zip"
+            Copy-Item -Path $whl.FullName -Destination $whlZip -Force
+            Extract-Zip $whlZip $VsSiteDir
+        } else {
+            Copy-Item -Path (Join-Path $vsExt "*") -Destination $VsDir -Recurse -Force
+        }
+        if (-not (Test-Path $VsPipeExe)) {
+            $foundVp = Get-ChildItem -Path $VsDir -Recurse -Filter "vspipe.exe" | Select-Object -First 1
+            if (-not $foundVp) { throw "vspipe.exe not found after extracting VapourSynth portable." }
+        }
+    } else {
+        Write-Host "    Python + VapourSynth already present." -ForegroundColor Green
+    }
+
+    Write-Step "felbaker ($($felSpec.version))"
+    New-Item -ItemType Directory -Path $VsPluginsDir -Force | Out-Null
+    if ($Force -or -not (Test-Path $FelDll)) {
+        $felZip = Join-Path $TempDir "felbaker.zip"
+        $felExt = Join-Path $TempDir "felbaker"
+        Download-Verified $felSpec.url $felZip $felSpec.sha256 "felbaker"
+        Extract-Zip $felZip $felExt
+        $dll = Get-ChildItem -Path $felExt -Recurse -Filter "felbaker.dll" | Select-Object -First 1
+        if (-not $dll) { throw "felbaker.dll not found in felbaker archive." }
+        Copy-Item -Path $dll.FullName -Destination $FelDll -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+
+    Write-Step "ffms2 ($($ffmsSpec.version))"
+    if ($Force -or -not (Test-Path $FfmsDll)) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract ffms2 (.7z)."
+        }
+        $ffmsArch = Join-Path $TempDir "ffms2.7z"
+        $ffmsExt = Join-Path $TempDir "ffms2"
+        Download-Verified $ffmsSpec.url $ffmsArch $ffmsSpec.sha256 "ffms2"
+        Extract-7z $SevenZip $ffmsArch $ffmsExt
+        $dll = Get-ChildItem -Path $ffmsExt -Recurse -Filter "ffms2.dll" | Where-Object {
+            $_.FullName -match 'x64'
+        } | Select-Object -First 1
+        if (-not $dll) {
+            $dll = Get-ChildItem -Path $ffmsExt -Recurse -Filter "ffms2.dll" | Select-Object -First 1
+        }
+        if (-not $dll) { throw "ffms2.dll not found in ffms2 archive." }
+        Copy-Item -Path $dll.FullName -Destination $FfmsDll -Force
+    } else {
+        Write-Host "    Already present." -ForegroundColor Green
+    }
+
+    # Smoke tests for VapourSynth + plugins with isolated Python env
+    $oldPath = $env:PATH
+    $oldPyPath = $env:PYTHONPATH
+    $oldPyHome = $env:PYTHONHOME
+    $oldNoUser = $env:PYTHONNOUSERSITE
+    try {
+        $env:PATH = "$VsDir;$VsPkgDir;$oldPath"
+        $env:PYTHONPATH = $null
+        $env:PYTHONHOME = $null
+        $env:PYTHONNOUSERSITE = "1"
+        & $VsPipeExe --version | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check vspipe.exe --version failed (exit $LASTEXITCODE)"
+        }
+        $pyCheck = "import vapoursynth as vs; c=vs.core; c.std.LoadPlugin(r'$($FfmsDll.Replace("'", "\\'"))'); c.std.LoadPlugin(r'$($FelDll.Replace("'", "\\'"))'); assert hasattr(c, 'fel')"
+        & $PyExe -c $pyCheck | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check loading ffms2.dll + felbaker.dll in VapourSynth failed (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PATH = $oldPath
+        $env:PYTHONPATH = $oldPyPath
+        $env:PYTHONHOME = $oldPyHome
+        $env:PYTHONNOUSERSITE = $oldNoUser
+    }
+
+    # Non-overlapping manifest entries across python_embed, vapoursynth, felbaker, and ffms2
+    $pyRelFiles = Get-ChildItem -Path $VsDir -File | ForEach-Object { "vs/$($_.Name)" }
+    $vsRelFiles = Get-ChildItem -Path $VsSiteDir -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($ToolsDir.Length).TrimStart('\', '/').Replace('\', '/')
+        $rel
+    }
+    $Manifest.tools["python_embed"] = New-ManifestEntry "python_embed" $pySpec $pyRelFiles
+    $Manifest.tools["vapoursynth"] = New-ManifestEntry "vapoursynth" $vsSpec $vsRelFiles
+    $Manifest.tools["felbaker"] = New-ManifestEntry "felbaker" $felSpec @("vs/plugins/felbaker.dll")
+    $Manifest.tools["ffms2"] = New-ManifestEntry "ffms2" $ffmsSpec @("vs/plugins/ffms2.dll")
 
     # ------------------------------------------------------------------
     # 10. Microsoft Visual C++ 2015-2022 Redistributable (x64)

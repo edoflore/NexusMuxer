@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Scan } from "lucide-react";
+import { ChevronDown, ChevronRight, Scan, ShieldAlert } from "lucide-react";
+import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import type {
   AutoCropResult,
+  DvFelAnalysis,
+  FelBakeEncoderBackend,
   HardwareCapabilities,
   NormalizedTrackAction,
   NormalizedTrackOperation,
@@ -18,8 +21,11 @@ import {
   formatBitrate,
   formatDvProfile,
   formatRational,
+  getDefaultFelBakePreset,
   getDefaultPresetForBackend,
+  getFelBakePresets,
   getPreferredEncoderForWorkload,
+  getPreferredFelBakeBackend,
   getPresetsForBackend,
   getVendorForBackend,
   gpuSupportsCodecEncode,
@@ -57,6 +63,7 @@ type ActionSelectValue =
   | "copy"
   | "drop"
   | "hdr:convert_dv7_to81"
+  | "hdr:bake_dv7_fel_to81"
   | "hdr:strip_dolby_vision_to_hdr10"
   | "hdr:strip_hdr10_plus"
   | "hdr:convert_hdr10_plus_to_dv81"
@@ -89,6 +96,19 @@ function buildDefaultAction(
       return { op: "drop" };
     case "hdr:convert_dv7_to81":
       return { op: "process_hdr", mode: "convert_dv7_to81", crop_rpu: true, explicit_crop: null };
+    case "hdr:bake_dv7_fel_to81": {
+      const { backend, gpuDeviceId } = getPreferredFelBakeBackend(hardware);
+      return {
+        op: "process_hdr",
+        mode: "bake_dv7_fel_to81",
+        backend,
+        gpu_device_id: gpuDeviceId,
+        quality: 18,
+        preset: getDefaultFelBakePreset(backend),
+        crop: { mode: "auto_hw" },
+        use_vs_resizer: true,
+      };
+    }
     case "hdr:strip_dolby_vision_to_hdr10":
       return { op: "process_hdr", mode: "strip_dolby_vision_to_hdr10" };
     case "hdr:strip_hdr10_plus":
@@ -179,6 +199,9 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
     chapters_list: true,
     source_info: true,
   });
+  const [felCheckBusy, setFelCheckBusy] = useState(false);
+  const [felCheckResult, setFelCheckResult] = useState<DvFelAnalysis | null>(null);
+  const [felCheckError, setFelCheckError] = useState<string | null>(null);
 
   const ocrLanguages = useMemo(
     () => getLocalizedOcrLanguages(localeMeta.bcp47),
@@ -245,6 +268,11 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
         crop_rpu: true,
         explicit_crop: res.crop,
       });
+    } else if (action.op === "process_hdr" && action.mode === "bake_dv7_fel_to81") {
+      updateAction({
+        ...action,
+        crop: { mode: "manual", ...res.crop },
+      });
     } else if (action.op === "transcode_video") {
       updateAction({
         ...action,
@@ -298,6 +326,7 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   {track.kind === "video" && (
                     <>
                       <option value="hdr:convert_dv7_to81">{t("prop.action.dv7To81")}</option>
+                      <option value="hdr:bake_dv7_fel_to81">{t("prop.action.bakeDv7Fel")}</option>
                       <option value="hdr:strip_dolby_vision_to_hdr10">
                         {t("prop.action.stripDv")}
                       </option>
@@ -620,6 +649,217 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                         ))}
                       </div>
                     )}
+
+                    {action.mode === "convert_dv7_to81" &&
+                      track.details.type === "video" &&
+                      track.details.hdr.dolby_vision?.profile === "profile7" && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                          <button
+                            className="btn btn-sm"
+                            disabled={isBusy || felCheckBusy}
+                            onClick={async () => {
+                              const srcPath = sources[selectedRow.sourceInputIndex]?.path;
+                              if (!srcPath) return;
+                              setFelCheckBusy(true);
+                              setFelCheckError(null);
+                              try {
+                                const res = await ipcApi.inspectDvFel(srcPath, false, false);
+                                setFelCheckResult(res);
+                              } catch (err) {
+                                setFelCheckError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setFelCheckBusy(false);
+                              }
+                            }}
+                          >
+                            <ShieldAlert size={13} />
+                            <span>
+                              {felCheckBusy ? t("info.felChecking") : t("info.checkComplexFel")}
+                            </span>
+                          </button>
+                          {felCheckError && <div className="alert-box warn">{felCheckError}</div>}
+                          {felCheckResult &&
+                            felCheckResult.classification === "complex_fel" && (
+                              <div className="alert-box warn">
+                                <div style={{ fontSize: 12 }}>{felCheckResult.summary}</div>
+                                <button
+                                  className="btn btn-sm btn-primary"
+                                  style={{ marginTop: 6 }}
+                                  onClick={() => {
+                                    const { backend, gpuDeviceId } =
+                                      getPreferredFelBakeBackend(hardware);
+                                    updateAction({
+                                      op: "process_hdr",
+                                      mode: "bake_dv7_fel_to81",
+                                      backend,
+                                      gpu_device_id: gpuDeviceId,
+                                      quality: 18,
+                                      preset: getDefaultFelBakePreset(backend),
+                                      crop: { mode: "auto_hw" },
+                                      use_vs_resizer: true,
+                                    });
+                                  }}
+                                >
+                                  <span>{t("prop.fel.switchToBake")}</span>
+                                </button>
+                              </div>
+                            )}
+                          {felCheckResult &&
+                            felCheckResult.classification !== "complex_fel" && (
+                              <div className="alert-box ok" style={{ fontSize: 12 }}>
+                                {felCheckResult.summary}
+                              </div>
+                            )}
+                        </div>
+                      )}
+                  </>
+                )}
+
+                {action.mode === "bake_dv7_fel_to81" && (
+                  <>
+                    <div className="prop-row">
+                      <label className="prop-label">{t("prop.fel.backend")}</label>
+                      <select
+                        value={action.backend}
+                        onChange={(e) => {
+                          const nextBe = e.target.value as FelBakeEncoderBackend;
+                          const matchingGpu =
+                            nextBe === "x265"
+                              ? null
+                              : hardware?.gpus?.find(
+                                  (g) =>
+                                    g.vendor ===
+                                    (nextBe === "nv_enc_c"
+                                      ? "nvidia"
+                                      : nextBe === "qsv_enc_c"
+                                        ? "intel"
+                                        : "amd")
+                                )?.device_id ?? null;
+                          updateAction({
+                            ...action,
+                            backend: nextBe,
+                            gpu_device_id: matchingGpu,
+                            preset: getDefaultFelBakePreset(nextBe),
+                          });
+                        }}
+                      >
+                        <option value="nv_enc_c">
+                          NVEncC64 (NVIDIA){hardware?.nvencc_available ? " ✓" : ""}
+                        </option>
+                        <option value="qsv_enc_c">
+                          QSVEncC64 (Intel){hardware?.qsvencc_available ? " ✓" : ""}
+                        </option>
+                        <option value="vce_enc_c">
+                          VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
+                        </option>
+                        <option value="x265">libx265 (CPU)</option>
+                      </select>
+                    </div>
+
+                    <div className="prop-grid-2">
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.fel.quality")}</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={51}
+                          step={0.5}
+                          value={action.quality}
+                          onChange={(e) =>
+                            updateAction({
+                              ...action,
+                              quality: Math.max(0, Math.min(51, Number.parseFloat(e.target.value) || 18)),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.fel.preset")}</label>
+                        <select
+                          value={action.preset ?? getDefaultFelBakePreset(action.backend)}
+                          onChange={(e) => updateAction({ ...action, preset: e.target.value })}
+                        >
+                          {getFelBakePresets(action.backend).map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="prop-row">
+                      <label className="prop-label">{t("prop.blackBarCrop")}</label>
+                      <div className="prop-inline">
+                        <select
+                          style={{ flex: 1 }}
+                          value={action.crop.mode === "auto_cuda" ? "auto_hw" : action.crop.mode}
+                          onChange={(e) => {
+                            const m = e.target.value;
+                            updateAction({
+                              ...action,
+                              crop:
+                                m === "manual"
+                                  ? { mode: "manual", top: 0, bottom: 0, left: 0, right: 0 }
+                                  : m === "auto_hw"
+                                    ? { mode: "auto_hw" }
+                                    : { mode: "none" },
+                            });
+                          }}
+                        >
+                          <option value="none">{t("prop.crop.none")}</option>
+                          <option value="auto_hw">{t("prop.crop.autoHw")}</option>
+                          <option value="manual">{t("prop.crop.manual")}</option>
+                        </select>
+                        <button
+                          className="btn btn-sm"
+                          disabled={isBusy}
+                          onClick={handleAutoCrop}
+                          title={t("prop.detectBlackBarsTooltip")}
+                        >
+                          <Scan size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {action.crop.mode === "manual" && (
+                      <div className="prop-grid-4">
+                        {(["top", "bottom", "left", "right"] as const).map((side) => (
+                          <div key={side}>
+                            <div className="prop-label" style={{ marginBottom: 2 }}>
+                              {side.toUpperCase()}
+                            </div>
+                            <input
+                              type="number"
+                              min={0}
+                              style={{ width: "100%" }}
+                              value={action.crop.mode === "manual" ? action.crop[side] : 0}
+                              onChange={(e) => {
+                                if (action.crop.mode !== "manual") return;
+                                updateAction({
+                                  ...action,
+                                  crop: {
+                                    ...action.crop,
+                                    [side]: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                                  },
+                                });
+                              }}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <label className="prop-inline">
+                      <input
+                        type="checkbox"
+                        checked={action.use_vs_resizer}
+                        onChange={(e) =>
+                          updateAction({ ...action, use_vs_resizer: e.target.checked })
+                        }
+                      />
+                      <span>{t("prop.fel.useVsResizer")}</span>
+                    </label>
                   </>
                 )}
 

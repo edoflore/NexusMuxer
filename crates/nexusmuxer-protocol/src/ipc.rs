@@ -1,8 +1,12 @@
 use crate::events::JobEvent;
 use crate::hardware::{AutoCropResult, HardwareCapabilities};
+use crate::hdr::{
+    DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind, DynamicHdrStats, RpuEditResult,
+    RpuStudioEditSpec,
+};
 use crate::job::{
-    DagPlan, JobSpec, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
-    VideoEncoderBackend,
+    DagPlan, FelBakeEncoderBackend, JobSpec, TargetAudioCodec, TargetSubtitleFormat,
+    TargetVideoCodec, ValidationReport, VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
 use crate::toolchain::ToolchainStatus;
@@ -44,6 +48,32 @@ pub enum IpcMethod {
         prefer_cuda: Option<bool>,
         #[serde(default)]
         prefer_hwaccel: Option<bool>,
+    },
+    /// Detects whether a Dolby Vision Profile 7 stream contains complex FEL data requiring baking (VID-01).
+    InspectDvFel {
+        path: PathBuf,
+        #[serde(default)]
+        deep_scan: bool,
+        #[serde(default)]
+        pixel_verify: bool,
+    },
+    /// Extracts L1/L2/L8 Dolby Vision RPU and/or HDR10+ dynamic metadata charts and static/fake DV diagnostics (VID-02).
+    InspectDynamicHdrStats {
+        path: PathBuf,
+        #[serde(default)]
+        max_points: Option<usize>,
+    },
+    /// Edits Dolby Vision RPU metadata via `dovi_tool editor` with atomic commit and before/after summary (VID-02).
+    EditRpuMetadata {
+        spec: RpuStudioEditSpec,
+    },
+    /// Exports a high-resolution PNG chart for Dolby Vision L1/L2/L8 or HDR10+ dynamic metadata (VID-02).
+    ExportDynamicHdrPlot {
+        input_path: PathBuf,
+        output_path: PathBuf,
+        plot_kind: DynamicHdrPlotKind,
+        #[serde(default)]
+        target_nits: Option<u32>,
     },
     /// Lists all available Smart Presets (built-in + user-saved custom presets).
     ListPresets,
@@ -168,6 +198,10 @@ pub enum IpcResult {
     Hardware(HardwareCapabilities),
     MediaGraph(MediaGraph),
     AutoCrop(AutoCropResult),
+    DvFelAnalysis(DvFelAnalysis),
+    DynamicHdrStats(DynamicHdrStats),
+    RpuEdited(RpuEditResult),
+    DynamicHdrPlotExported(DynamicHdrPlotExportResult),
     Presets(Vec<PresetInfo>),
     CustomPreset(Option<CustomPresetSpec>),
     CustomPresetSaved(PresetInfo),
@@ -266,6 +300,19 @@ pub enum CustomVideoRule {
     ConvertDv7To81 {
         #[serde(default = "default_true")]
         crop_rpu: bool,
+    },
+    /// Bakes Dolby Vision Profile 7 FEL -> Profile 8.1 when complex FEL is detected; falls back to lossless conversion for MEL.
+    BakeDv7FelTo81 {
+        #[serde(default)]
+        backend: Option<FelBakeEncoderBackend>,
+        #[serde(default = "default_qvbr_20")]
+        quality: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default = "default_true")]
+        auto_crop: bool,
+        #[serde(default = "default_true")]
+        use_vs_resizer: bool,
     },
     StripDvToHdr10,
     StripHdr10Plus,
@@ -488,8 +535,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.6.0".into(),
-                daemon_version: "1.0.1".into(),
+                protocol_version: "1.7.0".into(),
+                daemon_version: "1.1.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };
@@ -542,5 +589,48 @@ mod tests {
         let _ = serde_json::to_string(&schema_for!(BatchScanResult)).unwrap();
         let _ = serde_json::to_string(&schema_for!(BatchSubmitResult)).unwrap();
         let _ = serde_json::to_string(&schema_for!(JobSummary)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(DvFelAnalysis)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(DynamicHdrStats)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(RpuEditResult)).unwrap();
+        let _ = serde_json::to_string(&schema_for!(DynamicHdrPlotExportResult)).unwrap();
+    }
+
+    #[test]
+    fn vid01_vid02_ipc_roundtrip() {
+        let fel_req = IpcRequest {
+            id: "req-fel".into(),
+            method: IpcMethod::InspectDvFel {
+                path: PathBuf::from(r"D:\Movies\sample.mkv"),
+                deep_scan: true,
+                pixel_verify: false,
+            },
+        };
+        let fel_json = serde_json::to_string(&fel_req).unwrap();
+        let parsed: IpcRequest = serde_json::from_str(&fel_json).unwrap();
+        assert!(matches!(
+            parsed.method,
+            IpcMethod::InspectDvFel {
+                deep_scan: true,
+                pixel_verify: false,
+                ..
+            }
+        ));
+
+        let bake_rule = CustomVideoRule::BakeDv7FelTo81 {
+            backend: Some(FelBakeEncoderBackend::NvEncC),
+            quality: 18.0,
+            preset: Some("P6".into()),
+            auto_crop: true,
+            use_vs_resizer: true,
+        };
+        let rule_json = serde_json::to_string(&bake_rule).unwrap();
+        let parsed_rule: CustomVideoRule = serde_json::from_str(&rule_json).unwrap();
+        assert!(matches!(
+            parsed_rule,
+            CustomVideoRule::BakeDv7FelTo81 {
+                backend: Some(FelBakeEncoderBackend::NvEncC),
+                ..
+            }
+        ));
     }
 }

@@ -5,6 +5,7 @@ import type {
   ContainerFormat,
   CropBox,
   DagPlan,
+  FelBakeEncoderBackend,
   JobOutputMode,
   JobSpec,
   MediaGraph,
@@ -27,6 +28,16 @@ export type HdrProcessingAction =
       mode: "convert_dv7_to81";
       crop_rpu: boolean;
       explicit_crop?: CropBox | null;
+    }
+  | {
+      op: "process_hdr";
+      mode: "bake_dv7_fel_to81";
+      backend: FelBakeEncoderBackend;
+      gpu_device_id?: number | null;
+      quality: number;
+      preset?: string | null;
+      crop: VideoCropMode;
+      use_vs_resizer: boolean;
     }
   | {
       op: "process_hdr";

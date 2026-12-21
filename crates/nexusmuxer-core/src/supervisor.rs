@@ -477,6 +477,12 @@ pub async fn run_supervised_pipe(
     if let Some(dir) = &spec.producer.working_dir {
         prod_cmd.current_dir(dir);
     }
+    crate::toolchain::apply_tool_runtime_env(
+        &mut prod_cmd,
+        spec.producer.tool,
+        &spec.producer.program,
+        None,
+    );
     #[cfg(windows)]
     prod_cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
@@ -489,6 +495,12 @@ pub async fn run_supervised_pipe(
     if let Some(dir) = &spec.consumer.working_dir {
         cons_cmd.current_dir(dir);
     }
+    crate::toolchain::apply_tool_runtime_env(
+        &mut cons_cmd,
+        spec.consumer.tool,
+        &spec.consumer.program,
+        None,
+    );
     #[cfg(windows)]
     cons_cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
@@ -1008,6 +1020,20 @@ pub fn parse_progress_percent(
             let num_str = line[open + 1..open + close].trim();
             num_str.parse::<f32>().ok()
         }
+        ToolKind::VsPipe => {
+            // Format: "Frame: 1234/172800 (42.50 fps)"
+            let idx = line.find("Frame:")?;
+            let after = line[idx + "Frame:".len()..].trim();
+            let ratio = after.split_whitespace().next()?;
+            let (cur, tot) = ratio.split_once('/')?;
+            let cur_f = cur.trim().parse::<f64>().ok()?;
+            let tot_f = tot.trim().parse::<f64>().ok()?;
+            if tot_f > 0.0 {
+                Some(((cur_f / tot_f) * 100.0).clamp(0.0, 100.0) as f32)
+            } else {
+                None
+            }
+        }
         ToolKind::DoviTool | ToolKind::Hdr10PlusTool | ToolKind::SubtitleEdit => {
             let pct_idx = line.find('%')?;
             let before = line[..pct_idx].trim();
@@ -1077,6 +1103,14 @@ mod tests {
                 None
             ),
             Some(88.9)
+        );
+        assert_eq!(
+            parse_progress_percent(
+                ToolKind::VsPipe,
+                "Frame: 500/2000 (42.50 fps)",
+                None
+            ),
+            Some(25.0)
         );
     }
 

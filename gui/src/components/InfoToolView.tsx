@@ -1,10 +1,26 @@
 import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ChevronDown, ChevronRight, Copy, FileSearch, FolderOpen, Scan } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileSearch,
+  FolderOpen,
+  Scan,
+  ShieldAlert,
+} from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
-import type { AutoCropResult, MediaGraph, Track } from "../types/ipc";
+import type {
+  AutoCropResult,
+  DvFelAnalysis,
+  DynamicHdrStats,
+  MediaGraph,
+  Track,
+} from "../types/ipc";
+import { DynamicHdrDiagnosticsPanel } from "./DynamicHdrDiagnosticsPanel";
 import {
   extractErrorMessage,
   formatBitrate,
@@ -156,6 +172,11 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   const [targetPath, setTargetPath] = useState("");
   const [graph, setGraph] = useState<MediaGraph | null>(null);
   const [cropResult, setCropResult] = useState<AutoCropResult | null>(null);
+  const [hdrStats, setHdrStats] = useState<DynamicHdrStats | null>(null);
+  const [felResult, setFelResult] = useState<DvFelAnalysis | null>(null);
+  const [felDeepScan, setFelDeepScan] = useState(false);
+  const [felPixelVerify, setFelPixelVerify] = useState(false);
+  const [felSamplesOpen, setFelSamplesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [expandedTracks, setExpandedTracks] = useState<Set<number>>(() => new Set());
   const [showGeneralDetails, setShowGeneralDetails] = useState(false);
@@ -164,6 +185,9 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     if (!path.trim()) return;
     setTargetPath(path);
     setCropResult(null);
+    setHdrStats(null);
+    setFelResult(null);
+    setFelSamplesOpen(false);
     setExpandedTracks(new Set());
     setShowGeneralDetails(false);
     setBusy(true);
@@ -217,6 +241,32 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     try {
       const res = await ipcApi.cropDetect(targetPath);
       setCropResult(res);
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runDynamicHdrStats = async () => {
+    if (!targetPath.trim()) return;
+    setBusy(true);
+    try {
+      const res = await ipcApi.inspectDynamicHdrStats(targetPath);
+      setHdrStats(res);
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runFelCheck = async () => {
+    if (!targetPath.trim()) return;
+    setBusy(true);
+    try {
+      const res = await ipcApi.inspectDvFel(targetPath, felDeepScan, felPixelVerify);
+      setFelResult(res);
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
@@ -279,6 +329,38 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             <Scan size={14} />
             <span>{t("info.autoCropCuda")}</span>
           </button>
+          <button
+            className="btn"
+            disabled={busy || !targetPath.trim()}
+            onClick={() => void runDynamicHdrStats()}
+          >
+            <Activity size={14} />
+            <span>{t("info.dynamicHdrStats")}</span>
+          </button>
+          <button
+            className="btn"
+            disabled={busy || !targetPath.trim()}
+            onClick={() => void runFelCheck()}
+          >
+            <ShieldAlert size={14} />
+            <span>{t("info.checkComplexFel")}</span>
+          </button>
+          <label className="prop-inline" style={{ fontSize: 11 }}>
+            <input
+              type="checkbox"
+              checked={felDeepScan}
+              onChange={(e) => setFelDeepScan(e.target.checked)}
+            />
+            <span>{t("info.felDeepScan")}</span>
+          </label>
+          <label className="prop-inline" style={{ fontSize: 11 }}>
+            <input
+              type="checkbox"
+              checked={felPixelVerify}
+              onChange={(e) => setFelPixelVerify(e.target.checked)}
+            />
+            <span>{t("info.felPixelVerify")}</span>
+          </label>
         </div>
       </div>
 
@@ -297,6 +379,126 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             samples: cropResult.samples_analyzed,
           })}
         </div>
+      )}
+
+      {felResult && (
+        <div className="panel-box fel-card">
+          <div className="panel-header">
+            <div className="prop-inline">
+              <ShieldAlert size={14} />
+              <span>{t("info.felCardTitle")}</span>
+              <span
+                className={`badge ${
+                  felResult.classification === "complex_fel"
+                    ? "badge-err"
+                    : felResult.classification === "simple_fel" || felResult.classification === "mel"
+                      ? "badge-hdr"
+                      : "badge-info"
+                }`}
+              >
+                {felResult.classification === "complex_fel"
+                  ? "Complex FEL"
+                  : felResult.classification === "simple_fel"
+                    ? "Simple FEL"
+                    : felResult.classification === "mel"
+                      ? "MEL"
+                      : felResult.classification === "not_profile7"
+                        ? "Not P7"
+                        : "Unknown"}
+              </span>
+            </div>
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {felResult.deep_scan ? "Deep Scan" : "Quick (10 windows)"}
+              {felResult.pixel_verified ? " · Pixel Verified" : ""} ·{" "}
+              {felResult.total_frames_sampled} frames
+            </span>
+          </div>
+          <div className="prop-section-body">
+            <div>{felResult.summary}</div>
+            <div className="hdr-meta-strip mono">
+              <span>Profile: {felResult.source_profile ?? "?"}</span>
+              <span>EL: {felResult.el_type ?? "-"}</span>
+              <span>
+                Peak L1: {felResult.global_l1_max_nits?.toFixed(0) ?? "-"} nits
+              </span>
+              <span>
+                BL Peak: {felResult.bl_declared_peak_nits?.toFixed(0) ?? "1000"} nits
+              </span>
+              <span>
+                Excess: {felResult.peak_excess_nits?.toFixed(0) ?? "0"} nits
+              </span>
+              <span>Mapping: {felResult.has_non_identity_mapping ? "YES" : "NO"}</span>
+              <span>MMR: {felResult.has_mmr_chroma ? "YES" : "NO"}</span>
+              <span>Active NLQ: {felResult.has_active_nlq ? "YES" : "NO"}</span>
+              {felResult.max_pixel_delta != null && (
+                <span>Pixel Delta: {felResult.max_pixel_delta.toFixed(4)}</span>
+              )}
+            </div>
+            {felResult.warnings.length > 0 && (
+              <div className="alert-box warn">{felResult.warnings.join(" | ")}</div>
+            )}
+            {felResult.samples.length > 0 && (
+              <div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setFelSamplesOpen((prev) => !prev)}
+                >
+                  {felSamplesOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    {t("info.felSamplesToggle", { count: felResult.samples.length })}
+                  </span>
+                </button>
+                {felSamplesOpen && (
+                  <div className="table-scroll" style={{ maxHeight: 200, marginTop: 6 }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Time (s)</th>
+                          <th>Frames</th>
+                          <th>L1 Min</th>
+                          <th>L1 Avg</th>
+                          <th>L1 Max</th>
+                          <th>Map / MMR / NLQ</th>
+                          <th>Complex</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {felResult.samples.map((s, idx) => (
+                          <tr key={idx}>
+                            <td className="mono">{s.timestamp_sec?.toFixed(1) ?? "-"}</td>
+                            <td className="mono">{s.frame_count}</td>
+                            <td className="mono">{s.l1_min_nits.toFixed(2)}</td>
+                            <td className="mono">{s.l1_avg_nits.toFixed(2)}</td>
+                            <td className="mono">{s.l1_max_nits.toFixed(1)}</td>
+                            <td className="mono">
+                              {s.has_non_identity_mapping ? "M" : "-"} /{" "}
+                              {s.has_mmr_chroma ? "R" : "-"} / {s.has_active_nlq ? "N" : "-"}
+                            </td>
+                            <td>
+                              <span
+                                className={`badge ${s.is_complex ? "badge-err" : "badge-hdr"}`}
+                              >
+                                {s.is_complex ? "YES" : "NO"}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {hdrStats && (
+        <DynamicHdrDiagnosticsPanel
+          filePath={targetPath}
+          stats={hdrStats}
+          onNotify={onNotify}
+        />
       )}
 
       {!graph ? (

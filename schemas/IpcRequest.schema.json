@@ -133,6 +133,148 @@
       }
     },
     {
+      "description": "Detects whether a Dolby Vision Profile 7 stream contains complex FEL data requiring baking (VID-01).",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "inspect_dv_fel"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "deep_scan": {
+              "default": false,
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            },
+            "pixel_verify": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Extracts L1/L2/L8 Dolby Vision RPU and/or HDR10+ dynamic metadata charts and static/fake DV diagnostics (VID-02).",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "inspect_dynamic_hdr_stats"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "max_points": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "path": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Edits Dolby Vision RPU metadata via `dovi_tool editor` with atomic commit and before/after summary (VID-02).",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "edit_rpu_metadata"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "spec"
+          ],
+          "properties": {
+            "spec": {
+              "$ref": "#/definitions/RpuStudioEditSpec"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Exports a high-resolution PNG chart for Dolby Vision L1/L2/L8 or HDR10+ dynamic metadata (VID-02).",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "export_dynamic_hdr_plot"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "input_path",
+            "output_path",
+            "plot_kind"
+          ],
+          "properties": {
+            "input_path": {
+              "type": "string"
+            },
+            "output_path": {
+              "type": "string"
+            },
+            "plot_kind": {
+              "$ref": "#/definitions/DynamicHdrPlotKind"
+            },
+            "target_nits": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        }
+      }
+    },
+    {
       "description": "Lists all available Smart Presets (built-in + user-saved custom presets).",
       "type": "object",
       "required": [
@@ -1062,6 +1204,52 @@
           }
         },
         {
+          "description": "Bakes Dolby Vision Profile 7 FEL -> Profile 8.1 when complex FEL is detected; falls back to lossless conversion for MEL.",
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "bake_dv7_fel_to81"
+              ]
+            },
+            "use_vs_resizer": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        },
+        {
           "type": "object",
           "required": [
             "rule"
@@ -1204,6 +1392,26 @@
             }
           }
         }
+      ]
+    },
+    "DynamicHdrPlotKind": {
+      "description": "Chart type supported by `export_dynamic_hdr_plot`.",
+      "type": "string",
+      "enum": [
+        "dovi_l1",
+        "dovi_l2",
+        "dovi_l8",
+        "hdr10_plus"
+      ]
+    },
+    "FelBakeEncoderBackend": {
+      "description": "Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.",
+      "type": "string",
+      "enum": [
+        "nv_enc_c",
+        "qsv_enc_c",
+        "vce_enc_c",
+        "x265"
       ]
     },
     "JobOutputMode": {
@@ -1370,6 +1578,38 @@
         }
       }
     },
+    "L6MetadataOverride": {
+      "description": "Static mastering and light level metadata overrides for Dolby Vision Level 6.",
+      "type": "object",
+      "required": [
+        "max_content_light_level",
+        "max_display_mastering_luminance",
+        "max_frame_average_light_level",
+        "min_display_mastering_luminance"
+      ],
+      "properties": {
+        "max_content_light_level": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "max_display_mastering_luminance": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "max_frame_average_light_level": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "min_display_mastering_luminance": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        }
+      }
+    },
     "Rational": {
       "description": "Exact rational fraction to avoid rounding errors (e.g. 24000/1001).",
       "type": "object",
@@ -1387,6 +1627,100 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        }
+      }
+    },
+    "RpuStudioEditSpec": {
+      "description": "Declarative edit request for the RPU Metadata Studio (`dovi_tool editor`).",
+      "type": "object",
+      "required": [
+        "input_path",
+        "output_path"
+      ],
+      "properties": {
+        "add_cmv4_default_metadata": {
+          "default": false,
+          "type": "boolean"
+        },
+        "allow_cmv4_transfer": {
+          "default": false,
+          "type": "boolean"
+        },
+        "copy_rpu_levels": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0.0
+          }
+        },
+        "crop_l5": {
+          "default": false,
+          "type": "boolean"
+        },
+        "drop_l5": {
+          "default": false,
+          "type": "boolean"
+        },
+        "input_path": {
+          "type": "string"
+        },
+        "l11_content_type": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "l6": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/L6MetadataOverride"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "l9_primaries": {
+          "description": "Mastering display primaries enum name accepted by `dovi_tool` (e.g. \"DCIP3D65\", \"BT2020\").",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "description": "Optional profile conversion mode (0 = parse/keep, 2 = P8.1, 3 = P5->8.1).",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "output_path": {
+          "type": "string"
+        },
+        "remove_cmv4": {
+          "default": false,
+          "type": "boolean"
+        },
+        "remove_mapping": {
+          "default": false,
+          "type": "boolean"
+        },
+        "source_rpu_for_levels": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -1568,6 +1902,54 @@
                   "enum": [
                     "convert_dv7_to81"
                   ]
+                }
+              }
+            },
+            {
+              "description": "Bakes Dolby Vision Profile 7 FEL (Base Layer + Enhancement Layer + RPU) into Profile 8.1 via VapourSynth + felbaker.",
+              "type": "object",
+              "required": [
+                "backend",
+                "crop",
+                "mode",
+                "quality"
+              ],
+              "properties": {
+                "backend": {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                "crop": {
+                  "$ref": "#/definitions/VideoCropMode"
+                },
+                "gpu_device_id": {
+                  "default": null,
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint32",
+                  "minimum": 0.0
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "bake_dv7_fel_to81"
+                  ]
+                },
+                "preset": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "quality": {
+                  "type": "number",
+                  "format": "float"
+                },
+                "use_vs_resizer": {
+                  "default": true,
+                  "type": "boolean"
                 }
               }
             },

@@ -1,0 +1,818 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DynamicHdrStats",
+  "description": "Combined dynamic HDR diagnostics returned by `inspect_dynamic_hdr_stats` (VID-02).",
+  "type": "object",
+  "required": [
+    "path",
+    "warnings"
+  ],
+  "properties": {
+    "dovi_rpu": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DolbyVisionRpuStats"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "duration_sec": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "fps": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "hdr10_plus": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Hdr10PlusStats"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "path": {
+      "type": "string"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "DolbyVisionRpuStats": {
+      "description": "Comprehensive diagnostics extracted from a Dolby Vision binary RPU stream.",
+      "type": "object",
+      "required": [
+        "bl_bit_depth",
+        "cm_version",
+        "fake_dv",
+        "has_active_nlq",
+        "has_mmr_chroma",
+        "has_non_identity_mapping",
+        "l11_content_types",
+        "l1_plot",
+        "l2_plot",
+        "l2_summaries",
+        "l2_targets_nits",
+        "l6_entries",
+        "l8_plot",
+        "l8_summaries",
+        "l8_targets_nits",
+        "l9_primaries",
+        "scene_count",
+        "scene_cut_frames",
+        "source_max_nits",
+        "source_max_pq",
+        "source_min_nits",
+        "source_min_pq",
+        "total_frames",
+        "vdr_bit_depth"
+      ],
+      "properties": {
+        "bl_bit_depth": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "cm_version": {
+          "type": "string"
+        },
+        "el_bit_depth": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "el_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fake_dv": {
+          "$ref": "#/definitions/FakeDvAssessment"
+        },
+        "has_active_nlq": {
+          "type": "boolean"
+        },
+        "has_mmr_chroma": {
+          "type": "boolean"
+        },
+        "has_non_identity_mapping": {
+          "type": "boolean"
+        },
+        "l11_content_types": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "l1_plot": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/L1PlotPoint"
+          }
+        },
+        "l1_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/L1SummaryStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "l2_plot": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TrimPlotPoint"
+          }
+        },
+        "l2_summaries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TrimAggregateSummary"
+          }
+        },
+        "l2_targets_nits": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "l5_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/L5ActiveAreaSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "l6_entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/L6StaticMetadataEntry"
+          }
+        },
+        "l8_plot": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TrimPlotPoint"
+          }
+        },
+        "l8_summaries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TrimAggregateSummary"
+          }
+        },
+        "l8_targets_nits": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "l9_primaries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "profile": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "scene_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "scene_cut_frames": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        },
+        "source_max_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "source_max_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "source_min_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "source_min_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "sub_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_frames": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "vdr_bit_depth": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "FakeDvAssessment": {
+      "description": "Assessment explaining whether a Dolby Vision RPU carries genuine dynamic metadata.",
+      "type": "object",
+      "required": [
+        "has_cmv40",
+        "has_l2_trims",
+        "has_l8_trims",
+        "has_mapping_curves",
+        "l1_avg_range_nits",
+        "l1_max_range_nits",
+        "l1_max_std_dev_nits",
+        "l1_min_range_nits",
+        "reasons",
+        "scene_count",
+        "total_frames",
+        "unique_l1_avg_values",
+        "unique_l1_max_values",
+        "verdict"
+      ],
+      "properties": {
+        "has_cmv40": {
+          "type": "boolean"
+        },
+        "has_l2_trims": {
+          "type": "boolean"
+        },
+        "has_l8_trims": {
+          "type": "boolean"
+        },
+        "has_mapping_curves": {
+          "type": "boolean"
+        },
+        "l1_avg_range_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "l1_max_range_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "l1_max_std_dev_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "l1_min_range_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scene_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "total_frames": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "unique_l1_avg_values": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "unique_l1_max_values": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "verdict": {
+          "$ref": "#/definitions/FakeDvVerdict"
+        }
+      }
+    },
+    "FakeDvVerdict": {
+      "description": "Verdict produced by the static/fake Dolby Vision detector (VID-02).",
+      "type": "string",
+      "enum": [
+        "genuine_dynamic",
+        "likely_static_or_fake",
+        "empty_or_constant_l1",
+        "unknown"
+      ]
+    },
+    "Hdr10PlusPlotPoint": {
+      "description": "Downsampled HDR10+ dynamic metadata point for chart rendering.",
+      "type": "object",
+      "required": [
+        "avg_nits",
+        "frame_end",
+        "frame_start",
+        "is_scene_cut",
+        "max_scl_nits"
+      ],
+      "properties": {
+        "avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "distribution_99_nits": {
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "frame_end": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "frame_start": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "is_scene_cut": {
+          "type": "boolean"
+        },
+        "max_scl_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "timestamp_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "Hdr10PlusStats": {
+      "description": "Aggregate diagnostics extracted from an HDR10+ JSON stream.",
+      "type": "object",
+      "required": [
+        "avg_nits",
+        "is_likely_static",
+        "max_scl_peak_nits",
+        "max_scl_range_nits",
+        "plot",
+        "scene_count",
+        "total_frames"
+      ],
+      "properties": {
+        "avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "is_likely_static": {
+          "type": "boolean"
+        },
+        "max_scl_peak_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "max_scl_range_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "plot": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Hdr10PlusPlotPoint"
+          }
+        },
+        "scene_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "total_frames": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "L1PlotPoint": {
+      "description": "Downsampled L1 point for chart rendering in the GUI.",
+      "type": "object",
+      "required": [
+        "avg_nits",
+        "avg_pq",
+        "frame_end",
+        "frame_start",
+        "is_scene_cut",
+        "max_nits",
+        "max_pq",
+        "min_nits",
+        "min_pq"
+      ],
+      "properties": {
+        "avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "avg_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "frame_end": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "frame_start": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "is_scene_cut": {
+          "type": "boolean"
+        },
+        "max_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "max_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "min_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "min_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "timestamp_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "L1SummaryStats": {
+      "description": "Aggregate L1 luminance statistics in both 12-bit PQ code values and linear nits.",
+      "type": "object",
+      "required": [
+        "avg_nits",
+        "avg_pq",
+        "max_nits",
+        "max_pq",
+        "median_avg_nits",
+        "min_nits",
+        "min_pq",
+        "peak_999_nits",
+        "peak_99_nits"
+      ],
+      "properties": {
+        "avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "avg_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "max_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "max_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "median_avg_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "min_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "min_pq": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "peak_999_nits": {
+          "type": "number",
+          "format": "double"
+        },
+        "peak_99_nits": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "L5ActiveAreaSummary": {
+      "description": "Dominant Level 5 active area offset summary.",
+      "type": "object",
+      "required": [
+        "bottom",
+        "frame_count",
+        "has_variable_crops",
+        "left",
+        "right",
+        "top"
+      ],
+      "properties": {
+        "bottom": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "frame_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "has_variable_crops": {
+          "type": "boolean"
+        },
+        "left": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "right": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "top": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        }
+      }
+    },
+    "L6StaticMetadataEntry": {
+      "description": "Distinct Level 6 static HDR10 fallback metadata entry found across frames.",
+      "type": "object",
+      "required": [
+        "frame_count",
+        "max_content_light_level",
+        "max_display_mastering_luminance",
+        "max_frame_average_light_level",
+        "min_display_mastering_luminance"
+      ],
+      "properties": {
+        "frame_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "max_content_light_level": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "max_display_mastering_luminance": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "max_frame_average_light_level": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "min_display_mastering_luminance": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        }
+      }
+    },
+    "TrimAggregateSummary": {
+      "description": "Aggregate L2 or L8 trim statistics for one target peak luminance (e.g. 100, 600, 1000 nits).",
+      "type": "object",
+      "required": [
+        "chroma_weight",
+        "gain",
+        "gamma",
+        "lift",
+        "ms_weight",
+        "sample_count",
+        "saturation",
+        "target_nits"
+      ],
+      "properties": {
+        "chroma_weight": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "clip_trim": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TrimChannelStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gain": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "gamma": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "lift": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "mid_contrast": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TrimChannelStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ms_weight": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "saturation": {
+          "$ref": "#/definitions/TrimChannelStats"
+        },
+        "target_nits": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "TrimChannelStats": {
+      "description": "Min/max/mean summary for a single trim control channel.",
+      "type": "object",
+      "required": [
+        "is_constant",
+        "max",
+        "mean",
+        "min"
+      ],
+      "properties": {
+        "is_constant": {
+          "type": "boolean"
+        },
+        "max": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "mean": {
+          "type": "number",
+          "format": "double"
+        },
+        "min": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "TrimPlotPoint": {
+      "description": "Downsampled L2 (CMv2.9) or L8 (CMv4.0) creative trim point for a specific target display peak.",
+      "type": "object",
+      "required": [
+        "chroma_weight",
+        "frame_end",
+        "frame_start",
+        "gain",
+        "gamma",
+        "lift",
+        "ms_weight",
+        "saturation",
+        "target_nits"
+      ],
+      "properties": {
+        "chroma_weight": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "clip_trim": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "frame_end": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "frame_start": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "gain": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "gamma": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "lift": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "mid_contrast": {
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "ms_weight": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "saturation": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "target_nits": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "timestamp_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    }
+  }
+}

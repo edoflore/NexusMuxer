@@ -293,6 +293,9 @@ impl JobRunner {
                     crop_rpu: true,
                     explicit_crop: None,
                 }) => true,
+                TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 { crop, .. }) => {
+                    matches!(crop, VideoCropMode::AutoCuda | VideoCropMode::AutoHw)
+                }
                 TrackAction::ProcessHdr(HdrProcessingOp::InjectRpu {
                     crop_rpu: true,
                     explicit_crop: None,
@@ -410,6 +413,7 @@ impl JobRunner {
                         if let Some(v) = out_vid {
                             match hdr_op {
                                 HdrProcessingOp::ConvertDv7To81 { .. }
+                                | HdrProcessingOp::BakeDv7FelTo81 { .. }
                                 | HdrProcessingOp::ConvertHdr10PlusToDv81
                                 | HdrProcessingOp::InjectRpu { .. } => {
                                     if v.hdr.dolby_vision.is_none() {

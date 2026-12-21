@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.0.0 - Third-Party Open-Source Notices
+# NexusMuxer (NexMux) v1.1.0 - Third-Party Open-Source Notices
 
 NexusMuxer distributes unmodified external command-line tools inside the isolated `tools/`
 directory (and Microsoft Visual C++ Redistributable x64 for Windows runtime support).
@@ -8,7 +8,7 @@ Full license texts and the Written Offer for Corresponding Source Code are bundl
 the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache-2.0.txt`,
 `MIT.txt`, `BSD-2-Clause.txt`, `SOURCE_OFFER.txt`).
 
-## Bundled Open-Source Tools (Pinned Versions in v1.0.0)
+## Bundled Open-Source Tools (Pinned Versions in v1.1.0)
 
 1. **FFmpeg & FFprobe** (BtbN Win64 GPL Shared Build, `n9.1-7-gb19b76de55`)
    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
@@ -54,9 +54,31 @@ the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache
     - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
     - Project: https://github.com/SubtitleEdit/subtitleedit/releases/tag/v5.4.0
 
+12. **Python Embeddable (Windows x64)** (version `3.12.10`, isolated in `tools/vs/`)
+    - License: Python Software Foundation License v2 (`PSF-2.0`)
+    - Project: https://www.python.org/downloads/release/python-31210/ | https://www.python.org/ftp/python/3.12.10/Python-3.12.10.tar.xz
+
+13. **VapourSynth Portable** (version `R82`, isolated in `tools/vs/Lib/site-packages/`)
+    - License: GNU Lesser General Public License v2.1 (`licenses/LGPL-2.1.txt`)
+    - Project: https://www.vapoursynth.com/ | https://github.com/vapoursynth/vapoursynth/archive/refs/tags/R82.tar.gz
+
+14. **felbaker** (`bbeny123/felbaker`, version `1.0.0`, isolated in `tools/vs/plugins/`)
+    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
+    - Project: https://github.com/bbeny123/felbaker/releases/tag/1.0.0
+
+15. **FFMS2** (`FFMS/ffms2`, version `5.0`, isolated in `tools/vs/plugins/`)
+    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
+    - Project: https://github.com/FFMS/ffms2/releases/tag/5.0
+
+## Linked Open-Source Rust Libraries
+
+16. **dolby_vision** (`quietvoid/dovi_tool` crate, version `3.4.0`)
+    - License: MIT License (`licenses/MIT.txt`)
+    - Project: https://crates.io/crates/dolby_vision
+
 ## Windows Runtime Redistributable
 
-12. **Microsoft Visual C++ 2015-2022 Redistributable (x64)**
+17. **Microsoft Visual C++ 2015-2022 Redistributable (x64)**
     - Distributed unmodified (`vc_redist.x64.exe`) and installed silently if missing on target Windows systems.
     - Subject to Microsoft Software License Terms for Microsoft Visual Studio.
 

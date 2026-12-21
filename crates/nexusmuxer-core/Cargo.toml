@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+dolby_vision.workspace = true
 nexusmuxer-adapters.workspace = true
 nexusmuxer-protocol.workspace = true
 nexusmuxer-win32.workspace = true

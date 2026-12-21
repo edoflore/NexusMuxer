@@ -1,9 +1,9 @@
 use crate::dag::{DagExecutionPlan, ExecutableNode, PipeProducerSpec};
 use crate::scratch::ScratchManager;
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, HardwareCapabilities,
-    HdrProcessingOp, JobOutputMode, JobSpec, MediaGraph, NodeResource, Rational,
-    SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
+    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, FelBakeEncoderBackend,
+    HardwareCapabilities, HdrProcessingOp, JobOutputMode, JobSpec, MediaGraph, NodeResource,
+    Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
     TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
     TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode, VideoRateControl,
     VideoTranscodeSpec,
@@ -124,6 +124,7 @@ pub(crate) fn needs_mp4box_for_mp4(spec: &JobSpec, graphs: &[MediaGraph]) -> boo
         let outputs_dv = match &op.action {
             TrackAction::ProcessHdr(
                 HdrProcessingOp::ConvertDv7To81 { .. }
+                | HdrProcessingOp::BakeDv7FelTo81 { .. }
                 | HdrProcessingOp::ConvertHdr10PlusToDv81
                 | HdrProcessingOp::InjectRpu { .. },
             ) => true,
@@ -970,6 +971,342 @@ impl<'a> PlanBuilder<'a> {
 
         // In-RAM Streaming Pipe fast-path (no raw .hevc file written to scratch)
         match hdr_op {
+            HdrProcessingOp::BakeDv7FelTo81 {
+                backend,
+                gpu_device_id,
+                quality,
+                preset,
+                crop,
+                use_vs_resizer,
+            } => {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let vspipe_bin = self.tool(ToolKind::VsPipe)?;
+                let felbaker_bin = self.tool(ToolKind::FelBaker)?;
+                let ffms2_bin = self.tool(ToolKind::Ffms2)?;
+
+                let bl_hevc = self.workspace.join(format!("fel_op{op_idx}_BL.hevc"));
+                let el_hevc = self.workspace.join(format!("fel_op{op_idx}_EL.hevc"));
+                let bl_part = ScratchManager::part_path_preserving_ext(&bl_hevc);
+                let el_part = ScratchManager::part_path_preserving_ext(&el_hevc);
+
+                let n_demux = format!("fel_demux_op{op_idx}");
+                let (demux_producer, demux_input_arg, demux_deps) =
+                    if let Some(producer) = self.try_hevc_pipe_producer(op.source_input_index, op.source_track_index)? {
+                        (Some(producer), "-".to_string(), Vec::new())
+                    } else {
+                        let (raw_dep, raw_hevc) =
+                            self.ensure_raw_extracted(op.source_input_index, op.source_track_index, None)?;
+                        (None, raw_hevc.display().to_string(), raw_dep.into_iter().collect())
+                    };
+
+                self.nodes.push(ExecutableNode {
+                    id: n_demux.clone(),
+                    label: "Demux DV Profile 7 layers (BL.hevc + EL.hevc) for FEL baking".into(),
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin.clone(),
+                    args: vec![
+                        "demux".into(),
+                        demux_input_arg,
+                        "--bl-out".into(),
+                        bl_part.display().to_string(),
+                        "--el-out".into(),
+                        el_part.display().to_string(),
+                    ],
+                    working_dir: Some(self.workspace.clone()),
+                    pipe_producer: demux_producer,
+                    depends_on: demux_deps,
+                    expected_outputs: vec![bl_hevc.clone(), el_hevc.clone()],
+                    atomic_commits: vec![
+                        (bl_part, bl_hevc.clone()),
+                        (el_part, el_hevc.clone()),
+                    ],
+                    duration_hint_ms: duration_ms,
+                });
+
+                let resolved_crop = match crop {
+                    VideoCropMode::None => None,
+                    VideoCropMode::Manual(c) if !c.is_zero() => Some(*c),
+                    VideoCropMode::Manual(_) => None,
+                    VideoCropMode::AutoCuda | VideoCropMode::AutoHw => self
+                        .options
+                        .detected_crops
+                        .get(&(op.source_input_index, op.source_track_index))
+                        .map(|r| r.crop)
+                        .filter(|c| !c.is_zero()),
+                };
+
+                let rpu_81 = self.workspace.join(format!("fel_op{op_idx}_rpu81.bin"));
+                let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_81);
+                let mut rpu_args = Vec::new();
+                if resolved_crop.is_some() {
+                    rpu_args.push("-c".into());
+                }
+                rpu_args.extend([
+                    "-m".into(),
+                    "2".into(),
+                    "extract-rpu".into(),
+                    el_hevc.display().to_string(),
+                    "-o".into(),
+                    rpu_part.display().to_string(),
+                ]);
+                let n_rpu = format!("fel_extract_rpu_op{op_idx}");
+                self.nodes.push(ExecutableNode {
+                    id: n_rpu.clone(),
+                    label: "Extract and convert DV Profile 7 RPU -> 8.1 (dovi_tool)".into(),
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin.clone(),
+                    args: rpu_args,
+                    working_dir: None,
+                    pipe_producer: None,
+                    depends_on: vec![n_demux.clone()],
+                    expected_outputs: vec![rpu_81.clone()],
+                    atomic_commits: vec![(rpu_part, rpu_81.clone())],
+                    duration_hint_ms: duration_ms,
+                });
+
+                let vpy_path = self.workspace.join(format!("bake_fel_op{op_idx}.vpy"));
+                let ffms2_lit = serde_json::to_string(&ffms2_bin.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "\"ffms2.dll\"".into());
+                let fel_lit = serde_json::to_string(&felbaker_bin.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "\"felbaker.dll\"".into());
+                let bl_lit = serde_json::to_string(&bl_hevc.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "\"BL.hevc\"".into());
+                let el_lit = serde_json::to_string(&el_hevc.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "\"EL.hevc\"".into());
+
+                let bake_block = if *use_vs_resizer {
+                    "if el.width != bl.width or el.height != bl.height:\n\
+                         el_up = core.resize.Bicubic(el, width=bl.width, height=bl.height, format=vs.YUV420P10)\n\
+                     else:\n\
+                         el_up = el\n\
+                     baked_yuv = core.fel.Bake(bl, el_up, no_resample=1, dovi_metadata=0)\n\
+                     baked_444 = core.resize.Bicubic(baked_yuv, format=vs.YUV444P12)\n\
+                     baked_rgb = core.fel.ToRGB(baked_444)"
+                } else {
+                    "baked_rgb = core.fel.Bake(bl, el, no_resample=0, dovi_metadata=0)"
+                };
+
+                let crop_line = match resolved_crop {
+                    Some(c) => format!(
+                        "\nout = core.std.Crop(out, left={}, right={}, top={}, bottom={})",
+                        c.left, c.right, c.top, c.bottom
+                    ),
+                    None => String::new(),
+                };
+
+                let vpy_content = format!(
+                    "import vapoursynth as vs\n\
+                     core = vs.core\n\
+                     core.std.LoadPlugin({ffms2_lit})\n\
+                     core.std.LoadPlugin({fel_lit})\n\
+                     bl = core.ffms2.Source({bl_lit})\n\
+                     el = core.ffms2.Source({el_lit})\n\
+                     {bake_block}\n\
+                     out = core.resize.Bilinear(\n\
+                         baked_rgb,\n\
+                         format=vs.YUV420P10,\n\
+                         matrix_in_s=\"rgb\",\n\
+                         transfer_in_s=\"st2084\",\n\
+                         primaries_in_s=\"2020\",\n\
+                         range_in_s=\"full\",\n\
+                         matrix_s=\"2020ncl\",\n\
+                         transfer_s=\"st2084\",\n\
+                         primaries_s=\"2020\",\n\
+                         range_s=\"limited\",\n\
+                         dither_type=\"error_diffusion\",\n\
+                     ){crop_line}\n\
+                     out.set_output()\n"
+                );
+
+                self.prep_files.push(PreparedFile {
+                    path: vpy_path.clone(),
+                    content: vpy_content,
+                });
+
+                let vs_producer = PipeProducerSpec {
+                    tool: ToolKind::VsPipe,
+                    program: vspipe_bin,
+                    args: vec![
+                        "-c".into(),
+                        "y4m".into(),
+                        "--progress".into(),
+                        vpy_path.display().to_string(),
+                        "-".into(),
+                    ],
+                    working_dir: Some(self.workspace.clone()),
+                };
+
+                let out_hevc = dest_hevc("fel_baked_dv81");
+                let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+                let enc_preset = preset
+                    .clone()
+                    .unwrap_or_else(|| backend.default_preset().to_string());
+
+                match backend {
+                    FelBakeEncoderBackend::NvEncC
+                    | FelBakeEncoderBackend::QsvEncC
+                    | FelBakeEncoderBackend::VceEncC => {
+                        let (enc_tool, enc_label) = match backend {
+                            FelBakeEncoderBackend::NvEncC => (ToolKind::NvEncC, "NVEncC64"),
+                            FelBakeEncoderBackend::QsvEncC => (ToolKind::QsvEncC, "QSVEncC64"),
+                            FelBakeEncoderBackend::VceEncC => (ToolKind::VceEncC, "VCEEncC64"),
+                            FelBakeEncoderBackend::X265 => unreachable!(),
+                        };
+                        let enc_bin = self.tool(enc_tool)?;
+                        let mut enc_args = vec![
+                            "--y4m".into(),
+                            "-i".into(),
+                            "-".into(),
+                        ];
+                        if let Some(dev_id) = gpu_device_id {
+                            if !(matches!(backend, FelBakeEncoderBackend::QsvEncC) && *dev_id == 0) {
+                                enc_args.extend(["-d".into(), dev_id.to_string()]);
+                            }
+                        }
+                        enc_args.extend([
+                            "-c".into(),
+                            "hevc".into(),
+                            "--output-depth".into(),
+                            "10".into(),
+                        ]);
+                        match backend {
+                            FelBakeEncoderBackend::NvEncC => {
+                                enc_args.extend([
+                                    "--preset".into(),
+                                    enc_preset,
+                                    "--qvbr".into(),
+                                    format!("{quality:.1}"),
+                                ]);
+                            }
+                            FelBakeEncoderBackend::QsvEncC => {
+                                enc_args.extend([
+                                    "--quality".into(),
+                                    enc_preset,
+                                    "--icq".into(),
+                                    format!("{}", quality.round() as i32),
+                                ]);
+                            }
+                            FelBakeEncoderBackend::VceEncC => {
+                                let q_int = quality.round() as i32;
+                                enc_args.extend([
+                                    "--preset".into(),
+                                    enc_preset,
+                                    "--cqp".into(),
+                                    format!("{q_int}:{q_int}:{q_int}"),
+                                ]);
+                            }
+                            FelBakeEncoderBackend::X265 => unreachable!(),
+                        }
+                        enc_args.extend([
+                            "--colorprim".into(),
+                            "bt2020".into(),
+                            "--transfer".into(),
+                            "smpte2084".into(),
+                            "--colormatrix".into(),
+                            "bt2020nc".into(),
+                            "--colorrange".into(),
+                            "limited".into(),
+                            "--dolby-vision-profile".into(),
+                            "8.1".into(),
+                            "--dolby-vision-rpu".into(),
+                            rpu_81.display().to_string(),
+                            "--repeat-headers".into(),
+                            "--aud".into(),
+                            "-o".into(),
+                            out_part.display().to_string(),
+                        ]);
+
+                        let n_bake = format!("fel_bake_encode_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_bake.clone(),
+                            label: format!(
+                                "Bake DV7 FEL -> Profile 8.1 (vspipe + felbaker | {enc_label})"
+                            ),
+                            tool: enc_tool,
+                            resource: NodeResource::Gpu,
+                            program: enc_bin,
+                            args: enc_args,
+                            working_dir: Some(self.workspace.clone()),
+                            pipe_producer: Some(vs_producer),
+                            depends_on: vec![n_demux, n_rpu],
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        return Ok((out_hevc, vec![n_bake], true));
+                    }
+                    FelBakeEncoderBackend::X265 => {
+                        let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
+                        let baked_raw = self.workspace.join(format!("fel_op{op_idx}_x265_raw.hevc"));
+                        let baked_raw_part = ScratchManager::part_path_preserving_ext(&baked_raw);
+                        let n_enc = format!("fel_bake_x265_op{op_idx}");
+                        let x265_args = vec![
+                            "-hide_banner".into(),
+                            "-loglevel".into(),
+                            "warning".into(),
+                            "-f".into(),
+                            "yuv4mpegpipe".into(),
+                            "-i".into(),
+                            "-".into(),
+                            "-c:v".into(),
+                            "libx265".into(),
+                            "-pix_fmt".into(),
+                            "yuv420p10le".into(),
+                            "-preset".into(),
+                            enc_preset,
+                            "-crf".into(),
+                            format!("{quality:.1}"),
+                            "-x265-params".into(),
+                            "hdr10=1:repeat-headers=1:aud=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited".into(),
+                            "-f".into(),
+                            "hevc".into(),
+                            "-y".into(),
+                            baked_raw_part.display().to_string(),
+                        ];
+                        self.nodes.push(ExecutableNode {
+                            id: n_enc.clone(),
+                            label: "Bake DV7 FEL via VapourSynth + felbaker | libx265".into(),
+                            tool: ToolKind::Ffmpeg,
+                            resource: NodeResource::CpuIo,
+                            program: ffmpeg_bin,
+                            args: x265_args,
+                            working_dir: Some(self.workspace.clone()),
+                            pipe_producer: Some(vs_producer),
+                            depends_on: vec![n_demux],
+                            expected_outputs: vec![baked_raw.clone()],
+                            atomic_commits: vec![(baked_raw_part, baked_raw.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+
+                        let n_inj = format!("fel_inject_rpu_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_inj.clone(),
+                            label: "Inject Profile 8.1 RPU into baked x265 HEVC (dovi_tool)".into(),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args: vec![
+                                "inject-rpu".into(),
+                                "-i".into(),
+                                baked_raw.display().to_string(),
+                                "--rpu-in".into(),
+                                rpu_81.display().to_string(),
+                                "-o".into(),
+                                out_part.display().to_string(),
+                            ],
+                            working_dir: Some(self.workspace.clone()),
+                            pipe_producer: None,
+                            depends_on: vec![n_enc, n_rpu],
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        return Ok((out_hevc, vec![n_inj], true));
+                    }
+                }
+            }
             HdrProcessingOp::ConvertDv7To81 {
                 crop_rpu,
                 explicit_crop,
@@ -1714,6 +2051,9 @@ impl<'a> PlanBuilder<'a> {
                     });
                     Ok((bl_out, vec![n_bl, n_rpu], !is_demux_mode))
                 }
+            }
+            HdrProcessingOp::BakeDv7FelTo81 { .. } => {
+                unreachable!("BakeDv7FelTo81 is always planned before ensure_raw_extracted")
             }
         }
     }
@@ -6654,5 +6994,63 @@ mod tests {
         assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel", "qsv"]));
         assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel_output_format", "p010le"]));
         assert!(node_ff.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+    }
+
+    #[test]
+    fn plans_dv7_fel_baking_with_escaped_vpy_and_y4m_conversion() {
+        let mut tools = all_tools();
+        tools.insert(ToolKind::VsPipe, PathBuf::from(r"C:\tools\vs\Lib\site-packages\vapoursynth\vspipe.exe"));
+        tools.insert(ToolKind::FelBaker, PathBuf::from(r"C:\tools\vs\plugins\felbaker.dll"));
+        tools.insert(ToolKind::Ffms2, PathBuf::from(r"C:\tools\vs\plugins\ffms2.dll"));
+
+        let graph = sample_graph();
+        let spec = JobSpec {
+            job_id: "fel_bake_plan".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\out\baked.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
+                    backend: FelBakeEncoderBackend::NvEncC,
+                    gpu_device_id: Some(0),
+                    quality: 18.0,
+                    preset: Some("P6".into()),
+                    crop: VideoCropMode::None,
+                    use_vs_resizer: true,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let opts = PlannerOptions::default();
+        let planned = JobPlanner::plan(&spec, &[graph], &tools, &opts).unwrap();
+        let vpy = planned.prep_files.iter().find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("vpy")).expect("vpy script generated");
+        assert!(vpy.content.contains("core.fel.Bake("));
+        assert!(vpy.content.contains("core.fel.ToRGB("));
+        assert!(vpy.content.contains("vs.YUV420P10"));
+        assert!(!vpy.content.contains("core.felbaker."));
+        assert!(!vpy.content.contains("r\""));
+
+        let bake_node = planned.dag.nodes.iter().find(|n| n.id == "fel_bake_encode_op0").expect("bake node");
+        assert_eq!(bake_node.resource, NodeResource::Gpu);
+        assert!(bake_node.pipe_producer.as_ref().is_some_and(|p| p.tool == ToolKind::VsPipe));
+        assert!(bake_node.args.windows(2).any(|w| w == ["--dolby-vision-profile", "8.1"]));
     }
 }

@@ -418,15 +418,43 @@ fn find_in_system_path(filename: &str) -> Option<PathBuf> {
     None
 }
 
-/// If `tool` is one of the rigaya GPU encoders (`NVEncC`, `QSVEncC`, `VCEEncC`),
-/// prepends the shared FFmpeg DLL directory (`tools\ffmpeg`) to the child process `PATH`,
-/// eliminating duplicate `avcodec-*.dll` / `avformat-*.dll` copies in `tools\<encoder>\`.
+/// Applies tool-specific runtime environment tweaks:
+/// - For rigaya GPU encoders (`NVEncC`, `QSVEncC`, `VCEEncC`), prepends `tools\ffmpeg` to `PATH`.
+/// - For VapourSynth `vspipe.exe`, prepends both the VapourSynth package dir and `tools\vs`
+///   (containing `python312.dll`) to `PATH` and isolates Python from host user-site packages.
 pub fn apply_tool_runtime_env(
     cmd: &mut Command,
     tool: ToolKind,
     program: &Path,
     ffmpeg_bin_hint: Option<&Path>,
 ) {
+    if tool == ToolKind::VsPipe {
+        let mut paths = Vec::new();
+        if let Some(vp_dir) = program.parent() {
+            paths.push(vp_dir.to_path_buf());
+            // tools\vs\Lib\site-packages\vapoursynth\vspipe.exe -> tools\vs
+            if let Some(vs_root) = vp_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                if vs_root.is_dir() && !paths.contains(&vs_root.to_path_buf()) {
+                    paths.push(vs_root.to_path_buf());
+                }
+            }
+        }
+        if let Some(existing) = std::env::var_os("PATH") {
+            for p in std::env::split_paths(&existing) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+        cmd.env_remove("PYTHONPATH");
+        cmd.env_remove("PYTHONHOME");
+        return;
+    }
+
     if !matches!(
         tool,
         ToolKind::NvEncC | ToolKind::QsvEncC | ToolKind::VceEncC
@@ -476,9 +504,10 @@ async fn query_tool_version(kind: ToolKind, bin_path: &Path) -> Result<String, S
         | ToolKind::VceEncC
         | ToolKind::SubtitleEdit => &["--version"],
         ToolKind::MediaInfoCli => &["--Version"],
+        ToolKind::VsPipe => &["--version"],
         // tsMuxeR prints its version when invoked with no arguments.
         ToolKind::TsMuxer => &[],
-        ToolKind::MediaInfoDll => unreachable!(),
+        ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2 => unreachable!(),
     };
 
     let mut cmd = Command::new(bin_path);
@@ -533,6 +562,11 @@ fn extract_version_line(kind: ToolKind, text: &str) -> Option<String> {
             .find(|l| l.to_ascii_lowercase().contains("tsmuxer") || l.contains("version"))
             .or_else(|| lines.first())
             .map(|s| (*s).to_string()),
+        ToolKind::VsPipe => lines
+            .iter()
+            .find(|l| l.to_ascii_lowercase().contains("vapoursynth") || l.contains("Core R"))
+            .or_else(|| lines.first())
+            .map(|s| (*s).to_string()),
         _ => Some(lines[0].to_string()),
     }
 }
@@ -562,6 +596,39 @@ mod tests {
         let (src, found) = resolve_binary_path(ToolKind::Mp4Box, &cfg);
         assert_eq!(src, ToolSource::PortableDir);
         assert_eq!(found.as_deref(), Some(fake_mp4box.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_vapoursynth_and_plugins_in_isolated_vs_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "nexmux_vs_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let vs_vp = root.join("vs").join("Lib").join("site-packages").join("vapoursynth");
+        let vs_plugins = root.join("vs").join("plugins");
+        std::fs::create_dir_all(&vs_vp).unwrap();
+        std::fs::create_dir_all(&vs_plugins).unwrap();
+        let fake_vspipe = vs_vp.join("vspipe.exe");
+        let fake_fel = vs_plugins.join("felbaker.dll");
+        let fake_ffms2 = vs_plugins.join("ffms2.dll");
+        std::fs::write(&fake_vspipe, b"stub").unwrap();
+        std::fs::write(&fake_fel, b"stub").unwrap();
+        std::fs::write(&fake_ffms2, b"stub").unwrap();
+
+        let cfg = ToolchainConfig {
+            portable_tools_dir: Some(root.clone()),
+            overrides: HashMap::new(),
+            allow_system_path: false,
+        };
+
+        assert_eq!(resolve_binary_path(ToolKind::VsPipe, &cfg).1.as_deref(), Some(fake_vspipe.as_path()));
+        assert_eq!(resolve_binary_path(ToolKind::FelBaker, &cfg).1.as_deref(), Some(fake_fel.as_path()));
+        assert_eq!(resolve_binary_path(ToolKind::Ffms2, &cfg).1.as_deref(), Some(fake_ffms2.as_path()));
+        assert!(!ToolKind::VsPipe.is_required_core());
+        assert!(!ToolKind::FelBaker.is_required_core());
+        assert!(!ToolKind::Ffms2.is_required_core());
 
         let _ = std::fs::remove_dir_all(&root);
     }

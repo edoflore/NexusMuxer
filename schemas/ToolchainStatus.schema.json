@@ -87,7 +87,10 @@
         "nv_enc_c",
         "qsv_enc_c",
         "vce_enc_c",
-        "subtitle_edit"
+        "subtitle_edit",
+        "vs_pipe",
+        "fel_baker",
+        "ffms2"
       ]
     },
     "ToolSource": {

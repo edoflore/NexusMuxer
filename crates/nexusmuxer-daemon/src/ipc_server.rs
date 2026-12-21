@@ -2,6 +2,9 @@ use anyhow::Result;
 use nexusmuxer_adapters::crop;
 use nexusmuxer_core::batch::BatchScanner;
 use nexusmuxer_core::hardware::HardwareProber;
+use nexusmuxer_core::hdr_analysis::{
+    edit_rpu_metadata, export_dynamic_hdr_plot, inspect_dv_fel, inspect_dynamic_hdr_stats,
+};
 use nexusmuxer_core::inspector::{MediaGraphCache, MediaInspector};
 use nexusmuxer_core::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
 use nexusmuxer_core::queue::{JobManager, SubmitJobError};
@@ -459,6 +462,59 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
                     result: IpcResult::AutoCrop(res),
                 },
                 Err(e) => err_msg(id, -32004, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::InspectDvFel {
+            path,
+            deep_scan,
+            pixel_verify,
+        } => {
+            let manager = ToolchainManager::new(state.tc_config.clone());
+            match inspect_dv_fel(&path, deep_scan, pixel_verify, &manager).await {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::DvFelAnalysis(res),
+                },
+                Err(e) => err_msg(id, -32014, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::InspectDynamicHdrStats { path, max_points } => {
+            let manager = ToolchainManager::new(state.tc_config.clone());
+            match inspect_dynamic_hdr_stats(&path, max_points, &manager).await {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::DynamicHdrStats(res),
+                },
+                Err(e) => err_msg(id, -32015, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::EditRpuMetadata { spec } => {
+            let manager = ToolchainManager::new(state.tc_config.clone());
+            match edit_rpu_metadata(&spec, &manager).await {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::RpuEdited(res),
+                },
+                Err(e) => err_msg(id, -32016, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::ExportDynamicHdrPlot {
+            input_path,
+            output_path,
+            plot_kind,
+            target_nits,
+        } => {
+            let manager = ToolchainManager::new(state.tc_config.clone());
+            match export_dynamic_hdr_plot(&input_path, &output_path, plot_kind, target_nits, &manager).await {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::DynamicHdrPlotExported(res),
+                },
+                Err(e) => err_msg(id, -32017, e.to_string(), None),
             }
         }
 

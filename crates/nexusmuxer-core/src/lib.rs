@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod dag;
 pub mod hardware;
+pub mod hdr_analysis;
 pub mod inspector;
 pub mod planner;
 pub mod presets;

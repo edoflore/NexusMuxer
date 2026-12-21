@@ -1855,3 +1855,89 @@ textarea:disabled {
   border-color: var(--accent-red);
   color: var(--badge-err-fg);
 }
+
+/* Live progress card for long-running Info Tool operations */
+.analysis-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-blue, #3b82f6);
+  border-radius: 6px;
+}
+
+.analysis-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.analysis-progress-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.analysis-progress-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.analysis-progress-track {
+  position: relative;
+  width: 100%;
+  height: 7px;
+  background: var(--bg-input);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.analysis-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-blue, #3b82f6);
+  transition: width 0.25s ease;
+}
+
+.analysis-progress-fill.indeterminate {
+  position: absolute;
+  width: 34%;
+  animation: nexus-indeterminate 1.25s ease-in-out infinite;
+}
+
+@keyframes nexus-indeterminate {
+  0% {
+    left: -35%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+.analysis-progress-msg {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.icon-spin {
+  animation: nexus-spin 1s linear infinite;
+}
+
+@keyframes nexus-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}

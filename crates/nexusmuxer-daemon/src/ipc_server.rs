@@ -3,7 +3,8 @@ use nexusmuxer_adapters::crop;
 use nexusmuxer_core::batch::BatchScanner;
 use nexusmuxer_core::hardware::HardwareProber;
 use nexusmuxer_core::hdr_analysis::{
-    edit_rpu_metadata, export_dynamic_hdr_plot, inspect_dv_fel, inspect_dynamic_hdr_stats,
+    edit_rpu_metadata_with_progress, export_dynamic_hdr_plot, inspect_dv_fel_with_progress,
+    inspect_dynamic_hdr_stats_with_progress, HdrProgressCallback,
 };
 use nexusmuxer_core::inspector::{MediaGraphCache, MediaInspector};
 use nexusmuxer_core::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
@@ -11,8 +12,8 @@ use nexusmuxer_core::queue::{JobManager, SubmitJobError};
 use nexusmuxer_core::runner::JobRunner;
 use nexusmuxer_core::toolchain::{ToolchainConfig, ToolchainManager};
 use nexusmuxer_protocol::{
-    HardwareCapabilities, IpcMessage, IpcMethod, IpcRequest, IpcResult, JobQueueStatus, ToolKind,
-    TrackDetails, APP_MUTEX_NAME, PROTOCOL_VERSION,
+    AnalysisProgressEvent, HardwareCapabilities, IpcMessage, IpcMethod, IpcRequest, IpcResult,
+    JobQueueStatus, ToolKind, TrackDetails, APP_MUTEX_NAME, PROTOCOL_VERSION,
 };
 use nexusmuxer_win32::{CurrentUserPipeSecurity, Win32AppMutex};
 use std::collections::HashMap;
@@ -315,7 +316,7 @@ where
                 let st = Arc::clone(&state);
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let resp = dispatch_request(req, &st).await;
+                    let resp = dispatch_request(req, &st, &tx).await;
                     let _ = tx.send(resp);
                 });
             }
@@ -360,7 +361,34 @@ async fn get_or_probe_hardware(
     hw
 }
 
-async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage {
+fn make_progress_cb(
+    request_id: &str,
+    operation: &str,
+    out_tx: &mpsc::UnboundedSender<IpcMessage>,
+) -> HdrProgressCallback {
+    let req_id = request_id.to_string();
+    let op = operation.to_string();
+    let tx = out_tx.clone();
+    Arc::new(move |u| {
+        let _ = tx.send(IpcMessage::AnalysisProgress {
+            progress: AnalysisProgressEvent {
+                request_id: req_id.clone(),
+                operation: op.clone(),
+                stage: u.stage,
+                message: u.message,
+                percent: u.percent,
+                throughput_mb_s: u.throughput_mb_s,
+                eta_seconds: u.eta_seconds,
+            },
+        });
+    })
+}
+
+async fn dispatch_request(
+    req: IpcRequest,
+    state: &IpcServerState,
+    out_tx: &mpsc::UnboundedSender<IpcMessage>,
+) -> IpcMessage {
     let id = req.id;
 
     match req.method {
@@ -471,7 +499,10 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
             pixel_verify,
         } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
-            match inspect_dv_fel(&path, deep_scan, pixel_verify, &manager).await {
+            let cb = make_progress_cb(&id, "inspect_dv_fel", out_tx);
+            match inspect_dv_fel_with_progress(&path, deep_scan, pixel_verify, &manager, Some(cb))
+                .await
+            {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::DvFelAnalysis(res),
@@ -482,7 +513,10 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
 
         IpcMethod::InspectDynamicHdrStats { path, max_points } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
-            match inspect_dynamic_hdr_stats(&path, max_points, &manager).await {
+            let cb = make_progress_cb(&id, "inspect_dynamic_hdr_stats", out_tx);
+            match inspect_dynamic_hdr_stats_with_progress(&path, max_points, &manager, Some(cb))
+                .await
+            {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::DynamicHdrStats(res),
@@ -493,7 +527,8 @@ async fn dispatch_request(req: IpcRequest, state: &IpcServerState) -> IpcMessage
 
         IpcMethod::EditRpuMetadata { spec } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
-            match edit_rpu_metadata(&spec, &manager).await {
+            let cb = make_progress_cb(&id, "edit_rpu_metadata", out_tx);
+            match edit_rpu_metadata_with_progress(&spec, &manager, Some(cb)).await {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::RpuEdited(res),

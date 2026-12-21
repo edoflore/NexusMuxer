@@ -8,12 +8,14 @@ import {
   Copy,
   FileSearch,
   FolderOpen,
+  Loader2,
   Scan,
   ShieldAlert,
 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import type {
+  AnalysisProgressEvent,
   AutoCropResult,
   DvFelAnalysis,
   DynamicHdrStats,
@@ -28,6 +30,8 @@ import {
   formatContainerLabel,
   formatCropHwaccelLabel,
   formatDurationMs,
+  formatElapsedMs,
+  formatEta,
   formatRational,
   getTrackBadges,
 } from "../utils/format";
@@ -178,8 +182,51 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   const [felPixelVerify, setFelPixelVerify] = useState(false);
   const [felSamplesOpen, setFelSamplesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [activeOp, setActiveOp] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<AnalysisProgressEvent | null>(null);
+  const [opStartedAt, setOpStartedAt] = useState<number | null>(null);
+  const [opElapsedMs, setOpElapsedMs] = useState(0);
   const [expandedTracks, setExpandedTracks] = useState<Set<number>>(() => new Set());
   const [showGeneralDetails, setShowGeneralDetails] = useState(false);
+
+  const beginOp = (opKey: string) => {
+    setBusy(true);
+    setActiveOp(opKey);
+    setLiveProgress(null);
+    setOpStartedAt(Date.now());
+    setOpElapsedMs(0);
+  };
+
+  const endOp = () => {
+    setBusy(false);
+    setActiveOp(null);
+    setLiveProgress(null);
+    setOpStartedAt(null);
+    setOpElapsedMs(0);
+  };
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    ipcApi
+      .onAnalysisProgress((ev) => {
+        setLiveProgress(ev);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!busy || opStartedAt == null) return;
+    const id = window.setInterval(() => {
+      setOpElapsedMs(Date.now() - opStartedAt);
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [busy, opStartedAt]);
 
   const inspectFile = async (path: string) => {
     if (!path.trim()) return;
@@ -190,14 +237,14 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     setFelSamplesOpen(false);
     setExpandedTracks(new Set());
     setShowGeneralDetails(false);
-    setBusy(true);
+    beginOp("probe");
     try {
       const res = await ipcApi.probe(path);
       setGraph(res);
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
-      setBusy(false);
+      endOp();
     }
   };
 
@@ -237,40 +284,40 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
 
   const runCropDetect = async () => {
     if (!targetPath.trim()) return;
-    setBusy(true);
+    beginOp("crop_detect");
     try {
       const res = await ipcApi.cropDetect(targetPath);
       setCropResult(res);
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
-      setBusy(false);
+      endOp();
     }
   };
 
   const runDynamicHdrStats = async () => {
     if (!targetPath.trim()) return;
-    setBusy(true);
+    beginOp("inspect_dynamic_hdr_stats");
     try {
       const res = await ipcApi.inspectDynamicHdrStats(targetPath);
       setHdrStats(res);
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
-      setBusy(false);
+      endOp();
     }
   };
 
   const runFelCheck = async () => {
     if (!targetPath.trim()) return;
-    setBusy(true);
+    beginOp("inspect_dv_fel");
     try {
       const res = await ipcApi.inspectDvFel(targetPath, felDeepScan, felPixelVerify);
       setFelResult(res);
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
-      setBusy(false);
+      endOp();
     }
   };
 
@@ -334,7 +381,11 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             disabled={busy || !targetPath.trim()}
             onClick={() => void runDynamicHdrStats()}
           >
-            <Activity size={14} />
+            {activeOp === "inspect_dynamic_hdr_stats" ? (
+              <Loader2 size={14} className="icon-spin" />
+            ) : (
+              <Activity size={14} />
+            )}
             <span>{t("info.dynamicHdrStats")}</span>
           </button>
           <button
@@ -342,12 +393,21 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             disabled={busy || !targetPath.trim()}
             onClick={() => void runFelCheck()}
           >
-            <ShieldAlert size={14} />
-            <span>{t("info.checkComplexFel")}</span>
+            {activeOp === "inspect_dv_fel" ? (
+              <Loader2 size={14} className="icon-spin" />
+            ) : (
+              <ShieldAlert size={14} />
+            )}
+            <span>
+              {activeOp === "inspect_dv_fel"
+                ? t("info.felChecking")
+                : t("info.checkComplexFel")}
+            </span>
           </button>
           <label className="prop-inline" style={{ fontSize: 11 }}>
             <input
               type="checkbox"
+              disabled={busy}
               checked={felDeepScan}
               onChange={(e) => setFelDeepScan(e.target.checked)}
             />
@@ -356,6 +416,7 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
           <label className="prop-inline" style={{ fontSize: 11 }}>
             <input
               type="checkbox"
+              disabled={busy}
               checked={felPixelVerify}
               onChange={(e) => setFelPixelVerify(e.target.checked)}
             />
@@ -363,6 +424,55 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
           </label>
         </div>
       </div>
+
+      {busy && activeOp && (
+        <div className="analysis-progress-card">
+          <div className="analysis-progress-top">
+            <div className="analysis-progress-title">
+              <Loader2 size={14} className="icon-spin" />
+              <span>
+                {activeOp === "inspect_dv_fel"
+                  ? t("info.checkComplexFel")
+                  : activeOp === "inspect_dynamic_hdr_stats"
+                    ? t("info.dynamicHdrStats")
+                    : activeOp === "crop_detect"
+                      ? t("info.autoCropCuda")
+                      : t("info.analyze")}
+              </span>
+            </div>
+            <div className="analysis-progress-stats mono">
+              {liveProgress?.percent != null && (
+                <strong>{liveProgress.percent.toFixed(1)}%</strong>
+              )}
+              {liveProgress?.throughput_mb_s != null &&
+                liveProgress.throughput_mb_s > 0 && (
+                  <span>{liveProgress.throughput_mb_s.toFixed(1)} MB/s</span>
+                )}
+              {liveProgress?.eta_seconds != null && (
+                <span>ETA {formatEta(liveProgress.eta_seconds)}</span>
+              )}
+              <span>
+                {t("info.progressElapsed", {
+                  elapsed: formatElapsedMs(opElapsedMs, true),
+                })}
+              </span>
+            </div>
+          </div>
+          <div className="analysis-progress-track">
+            {liveProgress?.percent != null ? (
+              <div
+                className="analysis-progress-fill"
+                style={{ width: `${Math.min(100, Math.max(0, liveProgress.percent))}%` }}
+              />
+            ) : (
+              <div className="analysis-progress-fill indeterminate" />
+            )}
+          </div>
+          <div className="analysis-progress-msg mono">
+            {liveProgress?.message ?? t("info.progressWorking")}
+          </div>
+        </div>
+      )}
 
       {cropResult && (
         <div className="alert-box ok">

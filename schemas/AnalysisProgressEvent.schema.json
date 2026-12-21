@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AnalysisProgressEvent",
+  "description": "Real-time progress update emitted while long-running inspection or RPU editing requests run (e.g. `inspect_dv_fel`, `inspect_dynamic_hdr_stats`, `edit_rpu_metadata`).",
+  "type": "object",
+  "required": [
+    "message",
+    "operation",
+    "request_id",
+    "stage"
+  ],
+  "properties": {
+    "eta_seconds": {
+      "description": "Optional estimated time remaining in seconds.",
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "message": {
+      "description": "Human-readable status text in English.",
+      "type": "string"
+    },
+    "operation": {
+      "description": "Operation identifier (`inspect_dv_fel`, `inspect_dynamic_hdr_stats`, `edit_rpu_metadata`).",
+      "type": "string"
+    },
+    "percent": {
+      "description": "Optional completion percentage in `[0.0, 100.0]`; `None` indicates an indeterminate phase.",
+      "default": null,
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    },
+    "request_id": {
+      "description": "Matches the `IpcRequest.id` of the active operation.",
+      "type": "string"
+    },
+    "stage": {
+      "description": "Current phase (`probing`, `extracting_rpu`, `sampling`, `parsing_rpu`, `extracting_hdr10plus`, `pixel_verify`, `editing_rpu`).",
+      "type": "string"
+    },
+    "throughput_mb_s": {
+      "description": "Optional stream read throughput in MB/s.",
+      "default": null,
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    }
+  }
+}

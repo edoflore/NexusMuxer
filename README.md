@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.1.0
+# NexusMuxer (NexMux) v1.1.1
 
 **NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
 
@@ -10,8 +10,8 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 
 Pre-built Windows x64 binaries are available on the [Releases page](https://github.com/edoflore/nexusmuxer/releases/latest):
 
-- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.1.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
-- **Portable (`.zip`):** `NexusMuxer-v1.1.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.1.0.exe` directly (no installation required).
+- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.1.1-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
+- **Portable (`.zip`):** `NexusMuxer-v1.1.1-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.1.1.exe` directly (no installation required).
 - **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
 
 ---

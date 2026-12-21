@@ -1730,7 +1730,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexusmuxer-gui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "nexusmuxer-protocol",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-protocol"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-win32"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]

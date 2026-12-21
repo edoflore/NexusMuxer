@@ -672,6 +672,8 @@ export const de: TranslationDictionary = {
   "info.checkComplexFel": "Komplexes FEL prüfen",
   "info.felChecking": "FEL wird geprüft...",
   "info.felDeepScan": "Tiefenscan",
+  "info.progressWorking": "Wird verarbeitet...",
+  "info.progressElapsed": "Verstrichen {elapsed}",
   "info.felPixelVerify": "Pixel-Prüfung",
   "info.felCardTitle": "Dolby Vision Profil 7 FEL-Analyse",
   "info.felSamplesToggle": "Stichproben-Fenster ({count})",

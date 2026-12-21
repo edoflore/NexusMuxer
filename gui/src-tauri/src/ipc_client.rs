@@ -503,6 +503,9 @@ impl IpcClientManager {
                                 IpcMessage::Event { event } => {
                                     let _ = app_handle.emit("nexusmuxer://job-event", &event);
                                 }
+                                IpcMessage::AnalysisProgress { progress } => {
+                                    let _ = app_handle.emit("nexusmuxer://analysis-progress", &progress);
+                                }
                             }
                         }
                     }

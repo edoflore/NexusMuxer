@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AnalysisProgressEvent,
   AppMeta,
   AppSettings,
   AutoCropResult,
@@ -233,6 +234,8 @@ export const ipcApi = {
 
   onJobEvent: (cb: (ev: JobEvent) => void): Promise<UnlistenFn> =>
     listen<JobEvent>("nexusmuxer://job-event", (event) => cb(event.payload)),
+  onAnalysisProgress: (cb: (ev: AnalysisProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<AnalysisProgressEvent>("nexusmuxer://analysis-progress", (event) => cb(event.payload)),
   onDaemonStatus: (cb: (status: DaemonStatusEvent) => void): Promise<UnlistenFn> =>
     listen<DaemonStatusEvent>("nexusmuxer://daemon-status", (event) => cb(event.payload)),
 };

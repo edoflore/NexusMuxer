@@ -675,6 +675,8 @@ export const ru: TranslationDictionary = {
   "info.felPixelVerify": "Проверка пикселей",
   "info.felCardTitle": "Анализ FEL Dolby Vision Profile 7",
   "info.felSamplesToggle": "Выборочные окна ({count})",
+  "info.progressWorking": "Выполняется...",
+  "info.progressElapsed": "Прошло {elapsed}",
   "prop.action.bakeDv7Fel": "Запечь DV P7 FEL -> Profile 8.1 (VapourSynth)",
   "prop.fel.switchToBake": "Переключить на FEL Baking (Profile 8.1)",
   "prop.fel.backend": "Бэкенд кодировщика",

@@ -694,6 +694,8 @@ export const it: TranslationDictionary = {
   "info.felPixelVerify": "Verifica Pixel",
   "info.felCardTitle": "Analisi FEL Dolby Vision Profilo 7",
   "info.felSamplesToggle": "Finestre Campionate ({count})",
+  "info.progressWorking": "Elaborazione in corso...",
+  "info.progressElapsed": "Trascorso {elapsed}",
   "prop.action.bakeDv7Fel": "Bake DV P7 FEL -> Profilo 8.1 (VapourSynth)",
   "prop.fel.switchToBake": "Passa a FEL Baking (Profilo 8.1)",
   "prop.fel.backend": "Backend Encoder",

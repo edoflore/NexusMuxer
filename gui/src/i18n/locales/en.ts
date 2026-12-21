@@ -692,6 +692,8 @@ export const en = {
   "info.felPixelVerify": "Pixel Verify",
   "info.felCardTitle": "Dolby Vision Profile 7 FEL Analysis",
   "info.felSamplesToggle": "Sampled Windows ({count})",
+  "info.progressWorking": "Working...",
+  "info.progressElapsed": "Elapsed {elapsed}",
   "prop.action.bakeDv7Fel": "Bake DV P7 FEL -> Profile 8.1 (VapourSynth)",
   "prop.fel.switchToBake": "Switch to FEL Baking (Profile 8.1)",
   "prop.fel.backend": "Encoder Backend",

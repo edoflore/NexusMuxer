@@ -662,6 +662,8 @@ export const zh: TranslationDictionary = {
   "info.checkComplexFel": "检测复杂 FEL",
   "info.felChecking": "正在扫描 FEL...",
   "info.felDeepScan": "深度扫描",
+  "info.progressWorking": "正在处理...",
+  "info.progressElapsed": "已用时间 {elapsed}",
   "info.felPixelVerify": "像素验证",
   "info.felCardTitle": "Dolby Vision Profile 7 FEL 分析",
   "info.felSamplesToggle": "采样窗口 ({count})",

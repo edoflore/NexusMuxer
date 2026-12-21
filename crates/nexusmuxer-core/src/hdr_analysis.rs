@@ -24,11 +24,45 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+
+/// Real-time progress snapshot emitted during long-running HDR/RPU analysis operations.
+#[derive(Debug, Clone)]
+pub struct HdrProgressUpdate {
+    pub stage: String,
+    pub message: String,
+    pub percent: Option<f32>,
+    pub throughput_mb_s: Option<f32>,
+    pub eta_seconds: Option<u64>,
+}
+
+/// Optional thread-safe callback receiving live `HdrProgressUpdate` snapshots.
+pub type HdrProgressCallback = Arc<dyn Fn(HdrProgressUpdate) + Send + Sync>;
+
+fn emit_progress(
+    cb: Option<&HdrProgressCallback>,
+    stage: &str,
+    message: impl Into<String>,
+    percent: Option<f32>,
+    throughput_mb_s: Option<f32>,
+    eta_seconds: Option<u64>,
+) {
+    if let Some(f) = cb {
+        f(HdrProgressUpdate {
+            stage: stage.to_string(),
+            message: message.into(),
+            percent: percent.map(|p| p.clamp(0.0, 100.0)),
+            throughput_mb_s,
+            eta_seconds,
+        });
+    }
+}
 
 const DEFAULT_MAX_PLOT_POINTS: usize = 360;
 const FEL_PEAK_EXCESS_THRESHOLD_NITS: f64 = 50.0;
@@ -203,6 +237,120 @@ async fn run_tool_capture(
     })
 }
 
+#[derive(Default)]
+struct FfmpegProgressTracker {
+    out_time_us: Option<u64>,
+    total_size: Option<u64>,
+    speed: Option<String>,
+}
+
+fn is_ffmpeg_progress_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    match k.trim() {
+        "frame" | "fps" | "stream_0_0_q" | "bitrate" | "total_size" | "out_time_us"
+        | "out_time_ms" | "out_time" | "dup_frames" | "drop_frames" | "speed" | "progress" => {
+            Some((k.trim(), v.trim()))
+        }
+        _ => None,
+    }
+}
+
+async fn read_ffmpeg_stderr_with_progress(
+    stderr: Option<tokio::process::ChildStderr>,
+    total_duration_sec: Option<f64>,
+    stage: &str,
+    label: &str,
+    progress_cb: Option<HdrProgressCallback>,
+) -> String {
+    let Some(r) = stderr else {
+        return String::new();
+    };
+    let mut lines = BufReader::new(r).lines();
+    let mut err_lines = Vec::new();
+    let mut tracker = FfmpegProgressTracker::default();
+    let started = Instant::now();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some((k, v)) = is_ffmpeg_progress_kv(&line) {
+            match k {
+                "out_time_us" => {
+                    if let Ok(us) = v.parse::<u64>() {
+                        tracker.out_time_us = Some(us);
+                    }
+                }
+                "out_time_ms" => {
+                    if tracker.out_time_us.is_none() {
+                        if let Ok(us) = v.parse::<u64>() {
+                            // ffmpeg actually emits microseconds in out_time_ms
+                            tracker.out_time_us = Some(us);
+                        }
+                    }
+                }
+                "total_size" => {
+                    if let Ok(sz) = v.parse::<u64>() {
+                        tracker.total_size = Some(sz);
+                    }
+                }
+                "speed" => {
+                    if v != "N/A" && !v.is_empty() {
+                        tracker.speed = Some(v.to_string());
+                    }
+                }
+                "progress" => {
+                    let elapsed_sec = started.elapsed().as_secs_f64().max(0.05);
+                    let out_sec = tracker.out_time_us.map(|us| us as f64 / 1_000_000.0);
+                    let percent = match (out_sec, total_duration_sec) {
+                        (Some(o), Some(tot)) if tot > 0.0 => {
+                            let pct = (o / tot * 100.0) as f32;
+                            Some(if v == "end" {
+                                100.0
+                            } else {
+                                pct.clamp(0.0, 99.9)
+                            })
+                        }
+                        _ if v == "end" => Some(100.0),
+                        _ => None,
+                    };
+                    let throughput_mb_s = tracker
+                        .total_size
+                        .map(|bytes| ((bytes as f64 / elapsed_sec) / 1_000_000.0) as f32);
+                    let eta_seconds = match (out_sec, total_duration_sec) {
+                        (Some(o), Some(tot)) if o > 1.0 && tot > o && v != "end" => {
+                            let rate = o / elapsed_sec;
+                            if rate > 0.0 {
+                                Some(((tot - o) / rate).round() as u64)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    let msg = match (out_sec, total_duration_sec, tracker.speed.as_deref()) {
+                        (Some(o), Some(tot), Some(sp)) if tot > 0.0 => {
+                            format!("{label} ({o:.0}s / {tot:.0}s, {sp})")
+                        }
+                        (Some(o), _, Some(sp)) => format!("{label} ({o:.0}s, {sp})"),
+                        (Some(o), _, None) => format!("{label} ({o:.0}s)"),
+                        _ => label.to_string(),
+                    };
+                    emit_progress(
+                        progress_cb.as_ref(),
+                        stage,
+                        msg,
+                        percent,
+                        throughput_mb_s,
+                        eta_seconds,
+                    );
+                }
+                _ => {}
+            }
+        } else if !line.trim().is_empty() {
+            err_lines.push(line);
+        }
+    }
+    err_lines.join("\n")
+}
+
 /// Runs `producer | consumer` via a Win32 OS pipe (or fallback userspace pump) with `CREATE_NO_WINDOW`.
 async fn run_piped_extract(
     producer_bin: &Path,
@@ -211,11 +359,18 @@ async fn run_piped_extract(
     consumer_bin: &Path,
     consumer_tool: ToolKind,
     consumer_args: &[String],
+    progress_ctx: Option<(&str, &str, Option<f64>, Option<&HdrProgressCallback>)>,
 ) -> Result<(), HdrAnalysisError> {
     #[cfg(windows)]
     let pipe = nexusmuxer_win32::create_large_pipe(4 * 1024 * 1024).ok();
     #[cfg(not(windows))]
     let pipe: Option<(Stdio, Stdio)> = None;
+
+    let stage_owned = progress_ctx.map(|c| c.0.to_string());
+    let label_owned = progress_ctx.map(|c| c.1.to_string());
+    let dur_opt = progress_ctx.and_then(|c| c.2);
+    let cb_owned = progress_ctx.and_then(|c| c.3.cloned());
+    let track_ffmpeg = producer_tool == ToolKind::Ffmpeg && cb_owned.is_some();
 
     if let Some((read_end, write_end)) = pipe {
         let mut prod_cmd = build_hidden_command(producer_bin, producer_tool);
@@ -248,13 +403,21 @@ async fn run_piped_extract(
         let mut prod_err = prod.stderr.take();
         let mut cons_err = cons.stderr.take();
 
-        let p_err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = prod_err {
-                let _ = r.read_to_end(&mut buf).await;
-            }
-            String::from_utf8_lossy(&buf).to_string()
-        });
+        let p_err_task = if track_ffmpeg {
+            let st = stage_owned.unwrap_or_default();
+            let lb = label_owned.unwrap_or_default();
+            tokio::spawn(async move {
+                read_ffmpeg_stderr_with_progress(prod_err, dur_opt, &st, &lb, cb_owned).await
+            })
+        } else {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = prod_err {
+                    let _ = r.read_to_end(&mut buf).await;
+                }
+                String::from_utf8_lossy(&buf).to_string()
+            })
+        };
         let c_err_task = tokio::spawn(async move {
             let mut buf = Vec::new();
             if let Some(ref mut r) = cons_err {
@@ -323,13 +486,21 @@ async fn run_piped_extract(
 
     let mut prod_err = prod.stderr.take();
     let mut cons_err = cons.stderr.take();
-    let p_err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = prod_err {
-            let _ = r.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
+    let p_err_task = if track_ffmpeg {
+        let st = stage_owned.unwrap_or_default();
+        let lb = label_owned.unwrap_or_default();
+        tokio::spawn(async move {
+            read_ffmpeg_stderr_with_progress(prod_err, dur_opt, &st, &lb, cb_owned).await
+        })
+    } else {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = prod_err {
+                let _ = r.read_to_end(&mut buf).await;
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        })
+    };
     let c_err_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(ref mut r) = cons_err {
@@ -368,12 +539,22 @@ async fn extract_rpu_to_file(
     seek_sec: Option<f64>,
     duration_sec: Option<f64>,
     tools: &HashMap<ToolKind, PathBuf>,
+    total_duration_sec: Option<f64>,
+    progress_cb: Option<&HdrProgressCallback>,
 ) -> Result<(), HdrAnalysisError> {
     let dovi = tools
         .get(&ToolKind::DoviTool)
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::DoviTool))?;
 
     if is_raw_hevc_file(input_path) && seek_sec.is_none() && duration_sec.is_none() {
+        emit_progress(
+            progress_cb,
+            "extracting_rpu",
+            "Extracting Dolby Vision RPU from raw HEVC stream...",
+            None,
+            None,
+            None,
+        );
         let args = vec![
             "extract-rpu".to_string(),
             input_path.to_string_lossy().to_string(),
@@ -389,6 +570,12 @@ async fn extract_rpu_to_file(
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::Ffmpeg))?;
 
     let mut ff_args = vec!["-hide_banner".to_string(), "-loglevel".to_string(), "error".to_string()];
+    if progress_cb.is_some() {
+        ff_args.push("-progress".to_string());
+        ff_args.push("pipe:2".to_string());
+        ff_args.push("-stats_period".to_string());
+        ff_args.push("0.5".to_string());
+    }
     if let Some(ss) = seek_sec {
         ff_args.push("-ss".to_string());
         ff_args.push(format!("{ss:.3}"));
@@ -418,6 +605,15 @@ async fn extract_rpu_to_file(
         out_rpu.to_string_lossy().to_string(),
     ];
 
+    let progress_ctx = progress_cb.map(|cb| {
+        (
+            "extracting_rpu",
+            "Extracting Dolby Vision RPU",
+            total_duration_sec.or(duration_sec),
+            Some(cb),
+        )
+    });
+
     run_piped_extract(
         ffmpeg,
         ToolKind::Ffmpeg,
@@ -425,6 +621,7 @@ async fn extract_rpu_to_file(
         dovi,
         ToolKind::DoviTool,
         &dovi_args,
+        progress_ctx,
     )
     .await
 }
@@ -433,12 +630,22 @@ async fn extract_hdr10plus_to_file(
     input_path: &Path,
     out_json: &Path,
     tools: &HashMap<ToolKind, PathBuf>,
+    total_duration_sec: Option<f64>,
+    progress_cb: Option<&HdrProgressCallback>,
 ) -> Result<(), HdrAnalysisError> {
     let hdr_tool = tools
         .get(&ToolKind::Hdr10PlusTool)
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::Hdr10PlusTool))?;
 
     if is_raw_hevc_file(input_path) {
+        emit_progress(
+            progress_cb,
+            "extracting_hdr10plus",
+            "Extracting HDR10+ metadata from raw HEVC stream...",
+            None,
+            None,
+            None,
+        );
         let args = vec![
             "extract".to_string(),
             input_path.to_string_lossy().to_string(),
@@ -453,10 +660,18 @@ async fn extract_hdr10plus_to_file(
         .get(&ToolKind::Ffmpeg)
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::Ffmpeg))?;
 
-    let ff_args = vec![
+    let mut ff_args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+    ];
+    if progress_cb.is_some() {
+        ff_args.push("-progress".to_string());
+        ff_args.push("pipe:2".to_string());
+        ff_args.push("-stats_period".to_string());
+        ff_args.push("0.5".to_string());
+    }
+    ff_args.extend([
         "-i".to_string(),
         input_path.to_string_lossy().to_string(),
         "-map".to_string(),
@@ -468,7 +683,7 @@ async fn extract_hdr10plus_to_file(
         "-f".to_string(),
         "hevc".to_string(),
         "pipe:1".to_string(),
-    ];
+    ]);
 
     let tool_args = vec![
         "extract".to_string(),
@@ -477,6 +692,15 @@ async fn extract_hdr10plus_to_file(
         out_json.to_string_lossy().to_string(),
     ];
 
+    let progress_ctx = progress_cb.map(|cb| {
+        (
+            "extracting_hdr10plus",
+            "Extracting HDR10+ dynamic metadata",
+            total_duration_sec,
+            Some(cb),
+        )
+    });
+
     run_piped_extract(
         ffmpeg,
         ToolKind::Ffmpeg,
@@ -484,6 +708,7 @@ async fn extract_hdr10plus_to_file(
         hdr_tool,
         ToolKind::Hdr10PlusTool,
         &tool_args,
+        progress_ctx,
     )
     .await
 }
@@ -1620,6 +1845,17 @@ pub async fn inspect_dv_fel(
     pixel_verify: bool,
     toolchain: &ToolchainManager,
 ) -> Result<DvFelAnalysis, HdrAnalysisError> {
+    inspect_dv_fel_with_progress(path, deep_scan, pixel_verify, toolchain, None).await
+}
+
+/// Same as [`inspect_dv_fel`] with an optional live progress callback.
+pub async fn inspect_dv_fel_with_progress(
+    path: &Path,
+    deep_scan: bool,
+    pixel_verify: bool,
+    toolchain: &ToolchainManager,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DvFelAnalysis, HdrAnalysisError> {
     if !path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(path.to_path_buf()));
     }
@@ -1632,6 +1868,14 @@ pub async fn inspect_dv_fel(
     let mut el_type: Option<String> = None;
 
     if !is_rpu_bin_file(path) && !is_raw_hevc_file(path) {
+        emit_progress(
+            progress.as_ref(),
+            "probing",
+            "Inspecting container metadata...",
+            None,
+            None,
+            None,
+        );
         let inspector = MediaInspector::new(tools.clone());
         match inspector.inspect(path).await {
             Ok(graph) => {
@@ -1639,15 +1883,16 @@ pub async fn inspect_dv_fel(
                 if let Some(video) = graph.tracks.iter().find(|t| t.kind == TrackKind::Video) {
                     if let TrackDetails::Video(v) = &video.details {
                         if let Some(dv) = &v.hdr.dolby_vision {
-                            source_profile = Some(match dv.profile {
-                                nexusmuxer_protocol::DolbyVisionProfile::Profile4 => 4,
-                                nexusmuxer_protocol::DolbyVisionProfile::Profile5 => 5,
-                                nexusmuxer_protocol::DolbyVisionProfile::Profile7 => 7,
+                            source_profile = match dv.profile {
+                                nexusmuxer_protocol::DolbyVisionProfile::Profile4 => Some(4),
+                                nexusmuxer_protocol::DolbyVisionProfile::Profile5 => Some(5),
+                                nexusmuxer_protocol::DolbyVisionProfile::Profile7 => Some(7),
                                 nexusmuxer_protocol::DolbyVisionProfile::Profile8_1
                                 | nexusmuxer_protocol::DolbyVisionProfile::Profile8_2
-                                | nexusmuxer_protocol::DolbyVisionProfile::Profile8_4 => 8,
-                                nexusmuxer_protocol::DolbyVisionProfile::Other(p) => p,
-                            });
+                                | nexusmuxer_protocol::DolbyVisionProfile::Profile8_4 => Some(8),
+                                nexusmuxer_protocol::DolbyVisionProfile::Other(0) => None,
+                                nexusmuxer_protocol::DolbyVisionProfile::Other(p) => Some(p),
+                            };
                             el_type = dv.enhancement_layer.map(|el| match el {
                                 EnhancementLayerType::Mel => "MEL".to_string(),
                                 EnhancementLayerType::Fel => "FEL".to_string(),
@@ -1682,10 +1927,35 @@ pub async fn inspect_dv_fel(
             path.to_path_buf()
         } else {
             let tmp_rpu = work_dir.path().join("full_rpu.bin");
-            extract_rpu_to_file(path, &tmp_rpu, None, None, &tools).await?;
+            emit_progress(
+                progress.as_ref(),
+                "extracting_rpu",
+                "Extracting full Dolby Vision RPU stream...",
+                Some(0.0),
+                None,
+                None,
+            );
+            extract_rpu_to_file(
+                path,
+                &tmp_rpu,
+                None,
+                None,
+                &tools,
+                duration_sec,
+                progress.as_ref(),
+            )
+            .await?;
             tmp_rpu
         };
 
+        emit_progress(
+            progress.as_ref(),
+            "parsing_rpu",
+            "Parsing extracted RPU frames...",
+            None,
+            None,
+            None,
+        );
         let rpus = tokio::task::spawn_blocking(move || parse_rpu_file(&rpu_path))
             .await
             .map_err(|e| HdrAnalysisError::RpuParseFailed(e.to_string()))?
@@ -1711,7 +1981,17 @@ pub async fn inspect_dv_fel(
     } else {
         let dur = duration_sec.unwrap_or(60.0);
         let sem = Arc::new(Semaphore::new(QUICK_SCAN_CONCURRENCY));
+        let completed = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::with_capacity(QUICK_SCAN_SAMPLE_COUNT);
+
+        emit_progress(
+            progress.as_ref(),
+            "sampling",
+            format!("Sampling 0/{QUICK_SCAN_SAMPLE_COUNT} windows..."),
+            Some(0.0),
+            None,
+            None,
+        );
 
         for i in 0..QUICK_SCAN_SAMPLE_COUNT {
             let pct = 0.05 + (i as f64) * 0.10;
@@ -1720,23 +2000,40 @@ pub async fn inspect_dv_fel(
             let input_owned = path.to_path_buf();
             let tools_clone = tools.clone();
             let sem_clone = Arc::clone(&sem);
+            let done_clone = Arc::clone(&completed);
+            let cb_clone = progress.clone();
 
             tasks.push(tokio::spawn(async move {
                 let _permit = sem_clone.acquire_owned().await.ok()?;
-                if extract_rpu_to_file(&input_owned, &sample_rpu, Some(ts), Some(1.0), &tools_clone)
-                    .await
-                    .is_err()
-                {
-                    return None;
-                }
-                let rpus = tokio::task::spawn_blocking(move || parse_rpu_file(&sample_rpu))
-                    .await
-                    .ok()?
-                    .ok()?;
-                if rpus.is_empty() {
-                    return None;
-                }
-                Some((ts, rpus))
+                let res = extract_rpu_to_file(
+                    &input_owned,
+                    &sample_rpu,
+                    Some(ts),
+                    Some(1.0),
+                    &tools_clone,
+                    None,
+                    None,
+                )
+                .await;
+                let parsed = if res.is_ok() {
+                    tokio::task::spawn_blocking(move || parse_rpu_file(&sample_rpu))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .filter(|v| !v.is_empty())
+                } else {
+                    None
+                };
+                let finished = done_clone.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                emit_progress(
+                    cb_clone.as_ref(),
+                    "sampling",
+                    format!("Sampling {finished}/{QUICK_SCAN_SAMPLE_COUNT} windows..."),
+                    Some((finished as f32 / QUICK_SCAN_SAMPLE_COUNT as f32) * 100.0),
+                    None,
+                    None,
+                );
+                parsed.map(|rpus| (ts, rpus))
             }));
         }
 
@@ -1799,6 +2096,14 @@ pub async fn inspect_dv_fel(
                 .or_else(|| duration_sec.map(|d| d * 0.5))
                 .unwrap_or(0.0);
 
+            emit_progress(
+                progress.as_ref(),
+                "pixel_verify",
+                format!("Running VapourSynth pixel verification at {best_ts:.1}s..."),
+                None,
+                None,
+                None,
+            );
             match run_pixel_verify(path, best_ts, &tools, work_dir.path()).await {
                 Ok((max_d, avg_d)) => {
                     pixel_verified = true;
@@ -1893,6 +2198,16 @@ pub async fn inspect_dynamic_hdr_stats(
     max_points: Option<usize>,
     toolchain: &ToolchainManager,
 ) -> Result<DynamicHdrStats, HdrAnalysisError> {
+    inspect_dynamic_hdr_stats_with_progress(path, max_points, toolchain, None).await
+}
+
+/// Same as [`inspect_dynamic_hdr_stats`] with an optional live progress callback.
+pub async fn inspect_dynamic_hdr_stats_with_progress(
+    path: &Path,
+    max_points: Option<usize>,
+    toolchain: &ToolchainManager,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DynamicHdrStats, HdrAnalysisError> {
     if !path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(path.to_path_buf()));
     }
@@ -1939,6 +2254,14 @@ pub async fn inspect_dynamic_hdr_stats(
     let mut try_hdr10p = true;
 
     if !is_raw_hevc_file(path) {
+        emit_progress(
+            progress.as_ref(),
+            "probing",
+            "Inspecting container metadata...",
+            None,
+            None,
+            None,
+        );
         let inspector = MediaInspector::new(tools.clone());
         match inspector.inspect(path).await {
             Ok(graph) => {
@@ -1967,8 +2290,34 @@ pub async fn inspect_dynamic_hdr_stats(
 
     if try_dv && tools.contains_key(&ToolKind::DoviTool) {
         let tmp_rpu = work_dir.path().join("stats_rpu.bin");
-        match extract_rpu_to_file(path, &tmp_rpu, None, None, &tools).await {
+        emit_progress(
+            progress.as_ref(),
+            "extracting_rpu",
+            "Extracting Dolby Vision RPU...",
+            Some(0.0),
+            None,
+            None,
+        );
+        match extract_rpu_to_file(
+            path,
+            &tmp_rpu,
+            None,
+            None,
+            &tools,
+            duration_sec,
+            progress.as_ref(),
+        )
+        .await
+        {
             Ok(()) if tmp_rpu.is_file() && std::fs::metadata(&tmp_rpu).is_ok_and(|m| m.len() > 0) => {
+                emit_progress(
+                    progress.as_ref(),
+                    "parsing_rpu",
+                    "Analyzing Dolby Vision RPU statistics...",
+                    None,
+                    None,
+                    None,
+                );
                 match tokio::task::spawn_blocking(move || parse_rpu_file(&tmp_rpu)).await {
                     Ok(Ok(rpus)) if !rpus.is_empty() => {
                         dovi_rpu = Some(analyze_rpus(&rpus, fps, cap));
@@ -1985,7 +2334,17 @@ pub async fn inspect_dynamic_hdr_stats(
 
     if try_hdr10p && tools.contains_key(&ToolKind::Hdr10PlusTool) {
         let tmp_json = work_dir.path().join("stats_hdr10plus.json");
-        match extract_hdr10plus_to_file(path, &tmp_json, &tools).await {
+        emit_progress(
+            progress.as_ref(),
+            "extracting_hdr10plus",
+            "Extracting HDR10+ metadata...",
+            Some(0.0),
+            None,
+            None,
+        );
+        match extract_hdr10plus_to_file(path, &tmp_json, &tools, duration_sec, progress.as_ref())
+            .await
+        {
             Ok(()) if tmp_json.is_file() && std::fs::metadata(&tmp_json).is_ok_and(|m| m.len() > 0) => {
                 match std::fs::read_to_string(&tmp_json) {
                     Ok(text) => match analyze_hdr10plus_json(&text, fps, cap) {
@@ -2020,6 +2379,15 @@ pub async fn edit_rpu_metadata(
     spec: &RpuStudioEditSpec,
     toolchain: &ToolchainManager,
 ) -> Result<RpuEditResult, HdrAnalysisError> {
+    edit_rpu_metadata_with_progress(spec, toolchain, None).await
+}
+
+/// Same as [`edit_rpu_metadata`] with an optional live progress callback.
+pub async fn edit_rpu_metadata_with_progress(
+    spec: &RpuStudioEditSpec,
+    toolchain: &ToolchainManager,
+    progress: Option<HdrProgressCallback>,
+) -> Result<RpuEditResult, HdrAnalysisError> {
     if !spec.input_path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(spec.input_path.clone()));
     }
@@ -2036,10 +2404,51 @@ pub async fn edit_rpu_metadata(
     let source_rpu_path = if is_rpu_bin_file(&spec.input_path) {
         spec.input_path.clone()
     } else {
+        let mut dur = None;
+        if !is_raw_hevc_file(&spec.input_path) {
+            emit_progress(
+                progress.as_ref(),
+                "probing",
+                "Inspecting container metadata...",
+                None,
+                None,
+                None,
+            );
+            let inspector = MediaInspector::new(tools.clone());
+            if let Ok(graph) = inspector.inspect(&spec.input_path).await {
+                dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
+            }
+        }
         let extracted = work_dir.path().join("source_rpu.bin");
-        extract_rpu_to_file(&spec.input_path, &extracted, None, None, &tools).await?;
+        emit_progress(
+            progress.as_ref(),
+            "extracting_rpu",
+            "Extracting Dolby Vision RPU from source...",
+            Some(0.0),
+            None,
+            None,
+        );
+        extract_rpu_to_file(
+            &spec.input_path,
+            &extracted,
+            None,
+            None,
+            &tools,
+            dur,
+            progress.as_ref(),
+        )
+        .await?;
         extracted
     };
+
+    emit_progress(
+        progress.as_ref(),
+        "parsing_rpu",
+        "Reading RPU metadata snapshot...",
+        None,
+        None,
+        None,
+    );
 
     // Parse "before" snapshot
     let in_path = source_rpu_path.clone();
@@ -2167,6 +2576,14 @@ pub async fn edit_rpu_metadata(
         part_out.to_string_lossy().to_string(),
     ];
 
+    emit_progress(
+        progress.as_ref(),
+        "editing_rpu",
+        "Applying RPU metadata edits with dovi_tool...",
+        None,
+        None,
+        None,
+    );
     if let Err(err) = run_tool_capture(dovi, ToolKind::DoviTool, &args, Some(work_dir.path())).await {
         let _ = std::fs::remove_file(&part_out);
         return Err(err);
@@ -2234,7 +2651,7 @@ pub async fn export_dynamic_hdr_plot(
                 input_path.to_path_buf()
             } else {
                 let tmp = work_dir.path().join("plot_hdr10plus.json");
-                extract_hdr10plus_to_file(input_path, &tmp, &tools).await?;
+                extract_hdr10plus_to_file(input_path, &tmp, &tools, None, None).await?;
                 tmp
             };
             let args = vec![
@@ -2256,7 +2673,7 @@ pub async fn export_dynamic_hdr_plot(
                 input_path.to_path_buf()
             } else {
                 let tmp = work_dir.path().join("plot_rpu.bin");
-                extract_rpu_to_file(input_path, &tmp, None, None, &tools).await?;
+                extract_rpu_to_file(input_path, &tmp, None, None, &tools, None, None).await?;
                 tmp
             };
 

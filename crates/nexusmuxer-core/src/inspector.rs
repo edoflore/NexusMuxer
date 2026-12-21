@@ -981,11 +981,15 @@ fn parse_hdr_info(
     if let Some(t) = mi {
         let hdr_fmt = t.get_str("HDR_Format").unwrap_or_default();
         let hdr_profile = t.get_str("HDR_Format_Profile").unwrap_or_default();
+        let hdr_level = t.get_str("HDR_Format_Level").unwrap_or_default();
         let hdr_settings = t.get_str("HDR_Format_Settings").unwrap_or_default();
         let hdr_compat = t.get_str("HDR_Format_Compatibility").unwrap_or_default();
         let hdr_string = t.get_str("HDR_Format_String").unwrap_or_default();
-        let combined = format!("{hdr_fmt} {hdr_profile} {hdr_settings} {hdr_compat} {hdr_string}");
+        let combined = format!(
+            "{hdr_fmt} {hdr_profile} {hdr_level} {hdr_settings} {hdr_compat} {hdr_string}"
+        );
         let low = combined.to_ascii_lowercase();
+        let extra_dv_profile = extract_mediainfo_extra_dv_profile(t);
 
         if low.contains("hdr10+") || low.contains("smpte st 2094 app 4") {
             hdr.has_hdr10_plus = true;
@@ -994,12 +998,19 @@ fn parse_hdr_info(
         if low.contains("hdr10") || low.contains("smpte st 2086") {
             hdr.is_hdr10 = true;
         }
-        if low.contains("dolby vision") || low.contains("dvhe.") || low.contains("dvh1.") {
+        if low.contains("dolby vision")
+            || low.contains("dvhe.")
+            || low.contains("dvh1.")
+            || low.contains("dav1.")
+            || extra_dv_profile.is_some()
+        {
             hdr.dolby_vision = Some(parse_dv_from_mediainfo(
                 &hdr_profile,
+                &hdr_level,
                 &hdr_settings,
                 &hdr_compat,
                 &combined,
+                extra_dv_profile.as_deref(),
             ));
         }
 
@@ -1082,36 +1093,121 @@ fn parse_hdr_info(
     hdr
 }
 
+fn extract_mediainfo_extra_dv_profile(t: &MediaInfoTrack) -> Option<String> {
+    let extra = t.fields.get("extra")?.as_object()?;
+    let dv = extra.get("DolbyVision")?;
+    let obj = dv.as_array().and_then(|a| a.first()).or(Some(dv))?.as_object()?;
+    let prof = obj.get("Profile")?;
+    match prof {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn parse_dv_from_mediainfo(
     hdr_profile: &str,
+    hdr_level: &str,
     hdr_settings: &str,
     hdr_compat: &str,
     combined: &str,
+    extra_profile: Option<&str>,
 ) -> DolbyVisionInfo {
     let low = combined.to_ascii_lowercase();
+    let prof_low = hdr_profile.to_ascii_lowercase();
+    let extra_low = extra_profile.map(|s| s.trim().to_ascii_lowercase());
 
-    let codec_string = combined
+    let mut codec_string = combined
         .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
         .find(|tok| {
             let t = tok.to_ascii_lowercase();
-            t.starts_with("dvhe.") || t.starts_with("dvh1.") || t.starts_with("dav1.")
+            t.starts_with("dvhe.")
+                || t.starts_with("dvh1.")
+                || t.starts_with("dav1.")
+                || t.starts_with("dvav.")
         })
         .map(ToString::to_string);
 
-    let profile = if low.contains("07.") || low.contains("profile 7") {
+    // MediaInfo v25+ splits `HDR_Format_Profile` ("dvhe.08 / ") and `HDR_Format_Level` ("06 / ")
+    if let Some(cs) = codec_string.as_mut() {
+        if cs.matches('.').count() == 1 {
+            if let Some(level_tok) = hdr_level
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+                .map(str::trim)
+                .find(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_digit()))
+            {
+                cs.push('.');
+                cs.push_str(level_tok);
+            }
+        }
+    }
+
+    let cs_low = codec_string.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let has_codec_prefix = |code: &str| {
+        let p_he = format!("dvhe.{code}");
+        let p_h1 = format!("dvh1.{code}");
+        let p_av = format!("dvav.{code}");
+        let p_a1 = format!("dav1.{code}");
+        cs_low.starts_with(&p_he)
+            || cs_low.starts_with(&p_h1)
+            || cs_low.starts_with(&p_av)
+            || cs_low.starts_with(&p_a1)
+            || prof_low.contains(&p_he)
+            || prof_low.contains(&p_h1)
+            || prof_low.contains(&p_av)
+            || prof_low.contains(&p_a1)
+    };
+    let is_extra = |expected: &str| {
+        extra_low
+            .as_deref()
+            .is_some_and(|p| p == expected || p.starts_with(&format!("{expected}.")))
+    };
+
+    let profile = if has_codec_prefix("07")
+        || low.contains("07.")
+        || low.contains("profile 7")
+        || is_extra("7")
+    {
         DolbyVisionProfile::Profile7
-    } else if low.contains("08.06") || low.contains("profile 8.1") || (low.contains("08.") && low.contains("hdr10")) {
-        DolbyVisionProfile::Profile8_1
-    } else if low.contains("profile 8.2") {
-        DolbyVisionProfile::Profile8_2
-    } else if low.contains("profile 8.4") || (low.contains("08.") && low.contains("hlg")) {
-        DolbyVisionProfile::Profile8_4
-    } else if low.contains("05.") || low.contains("profile 5") {
+    } else if has_codec_prefix("08")
+        || low.contains("08.")
+        || low.contains("profile 8")
+        || is_extra("8")
+    {
+        if cs_low.starts_with("dvhe.08.06")
+            || cs_low.starts_with("dvh1.08.06")
+            || low.contains("08.06")
+            || low.contains("profile 8.1")
+            || extra_low.as_deref() == Some("8.1")
+            || hdr_compat.to_ascii_lowercase().contains("hdr10")
+        {
+            DolbyVisionProfile::Profile8_1
+        } else if low.contains("profile 8.2") || extra_low.as_deref() == Some("8.2") {
+            DolbyVisionProfile::Profile8_2
+        } else if low.contains("profile 8.4")
+            || extra_low.as_deref() == Some("8.4")
+            || hdr_compat.to_ascii_lowercase().contains("hlg")
+        {
+            DolbyVisionProfile::Profile8_4
+        } else {
+            DolbyVisionProfile::Profile8_1
+        }
+    } else if has_codec_prefix("05")
+        || low.contains("05.")
+        || low.contains("profile 5")
+        || is_extra("5")
+    {
         DolbyVisionProfile::Profile5
-    } else if low.contains("04.") || low.contains("profile 4") {
+    } else if has_codec_prefix("04")
+        || low.contains("04.")
+        || low.contains("profile 4")
+        || is_extra("4")
+    {
         DolbyVisionProfile::Profile4
-    } else if low.contains("08.") || low.contains("profile 8") {
-        DolbyVisionProfile::Profile8_1
+    } else if has_codec_prefix("09") || low.contains("profile 9") || is_extra("9") {
+        DolbyVisionProfile::Other(9)
+    } else if has_codec_prefix("10") || low.contains("profile 10") || is_extra("10") {
+        DolbyVisionProfile::Other(10)
     } else {
         DolbyVisionProfile::Other(0)
     };
@@ -1641,5 +1737,60 @@ mod tests {
         assert_eq!(ogm_ch.len(), 2);
         assert_eq!(ogm_ch[1].start_ms, 310_250);
         assert_eq!(ogm_ch[1].title, "Middle");
+    }
+
+    #[test]
+    fn parse_hdr_info_handles_mediainfo_split_profile_and_level() {
+        let json = serde_json::json!({
+            "@type": "Video",
+            "HDR_Format": "Dolby Vision / SMPTE ST 2094 App 4",
+            "HDR_Format_Version": "1.0 / 1",
+            "HDR_Format_Profile": "dvhe.08 / ",
+            "HDR_Format_Level": "06 / ",
+            "HDR_Format_Settings": "BL+RPU / ",
+            "HDR_Format_Compression": "None / ",
+            "HDR_Format_Compatibility": "HDR10 / HDR10+ Profile B",
+            "extra": {
+                "DolbyVision": [{ "Profile": "8" }]
+            }
+        });
+        let mi: MediaInfoTrack = serde_json::from_value(json).unwrap();
+        let hdr = parse_hdr_info(None, Some(&mi), Some("PQ"));
+        let dv = hdr.dolby_vision.expect("expected Dolby Vision info");
+        assert_eq!(dv.profile, DolbyVisionProfile::Profile8_1);
+        assert_eq!(dv.codec_string.as_deref(), Some("dvhe.08.06"));
+        assert!(hdr.has_hdr10_plus);
+        assert!(hdr.is_hdr10);
+    }
+
+    #[test]
+    fn parse_hdr_info_handles_split_profile7_and_profile5() {
+        let p7_json = serde_json::json!({
+            "@type": "Video",
+            "HDR_Format": "Dolby Vision",
+            "HDR_Format_Profile": "dvhe.07",
+            "HDR_Format_Level": "06",
+            "HDR_Format_Settings": "BL+EL+RPU / FEL",
+            "HDR_Format_Compatibility": "Blu-ray"
+        });
+        let p7_mi: MediaInfoTrack = serde_json::from_value(p7_json).unwrap();
+        let p7 = parse_hdr_info(None, Some(&p7_mi), Some("PQ"));
+        let dv7 = p7.dolby_vision.expect("expected DV P7");
+        assert_eq!(dv7.profile, DolbyVisionProfile::Profile7);
+        assert_eq!(dv7.codec_string.as_deref(), Some("dvhe.07.06"));
+        assert_eq!(dv7.enhancement_layer, Some(EnhancementLayerType::Fel));
+
+        let p5_json = serde_json::json!({
+            "@type": "Video",
+            "HDR_Format": "Dolby Vision",
+            "HDR_Format_Profile": "dvhe.05",
+            "HDR_Format_Level": "06",
+            "HDR_Format_Settings": "BL+RPU"
+        });
+        let p5_mi: MediaInfoTrack = serde_json::from_value(p5_json).unwrap();
+        let p5 = parse_hdr_info(None, Some(&p5_mi), None);
+        let dv5 = p5.dolby_vision.expect("expected DV P5");
+        assert_eq!(dv5.profile, DolbyVisionProfile::Profile5);
+        assert_eq!(dv5.codec_string.as_deref(), Some("dvhe.05.06"));
     }
 }

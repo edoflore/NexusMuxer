@@ -163,8 +163,8 @@ pub enum IpcMethod {
     ClearFinishedJobs,
 }
 
-/// NDJSON message emitted by the daemon to the GUI: either a response to a request
-/// or an asynchronous progress/log event.
+/// NDJSON message emitted by the daemon to the GUI: either a response to a request,
+/// a job progress/log event, or a live progress event for long-running analysis tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -183,6 +183,33 @@ pub enum IpcMessage {
     Event {
         event: JobEvent,
     },
+    AnalysisProgress {
+        progress: AnalysisProgressEvent,
+    },
+}
+
+/// Real-time progress update emitted while long-running inspection or RPU editing requests run
+/// (e.g. `inspect_dv_fel`, `inspect_dynamic_hdr_stats`, `edit_rpu_metadata`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct AnalysisProgressEvent {
+    /// Matches the `IpcRequest.id` of the active operation.
+    pub request_id: String,
+    /// Operation identifier (`inspect_dv_fel`, `inspect_dynamic_hdr_stats`, `edit_rpu_metadata`).
+    pub operation: String,
+    /// Current phase (`probing`, `extracting_rpu`, `sampling`, `parsing_rpu`, `extracting_hdr10plus`, `pixel_verify`, `editing_rpu`).
+    pub stage: String,
+    /// Human-readable status text in English.
+    pub message: String,
+    /// Optional completion percentage in `[0.0, 100.0]`; `None` indicates an indeterminate phase.
+    #[serde(default)]
+    pub percent: Option<f32>,
+    /// Optional stream read throughput in MB/s.
+    #[serde(default)]
+    pub throughput_mb_s: Option<f32>,
+    /// Optional estimated time remaining in seconds.
+    #[serde(default)]
+    pub eta_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

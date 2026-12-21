@@ -16,13 +16,13 @@ use nexusmuxer_core::runner::{recommended_cpu_parallelism, JobRunError, JobRunne
 use nexusmuxer_core::scratch::ScratchManager;
 use nexusmuxer_core::toolchain::{ToolchainConfig, ToolchainManager};
 use nexusmuxer_protocol::{
-    AutoCropResult, BatchScanResult, BatchSubmitResult, CleanupPolicy, CustomPresetSpec, DagPlan,
-    DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind, DynamicHdrStats,
-    HardwareCapabilities, IpcMessage, IpcRequest, IssueSeverity, JobEvent, JobOutputMode, JobSpec,
-    JobSummary, JobTerminalStatus, L6MetadataOverride, LogLevel, MediaGraph, NodeResource,
-    PresetApplyResult, PresetInfo, RpuEditResult, RpuStudioEditSpec, ToolKind, ToolchainStatus,
-    TrackAction, TrackDetails, TrackKind, TrackOperation, ValidationReport, IPC_NAMED_PIPE,
-    PROTOCOL_VERSION,
+    AnalysisProgressEvent, AutoCropResult, BatchScanResult, BatchSubmitResult, CleanupPolicy,
+    CustomPresetSpec, DagPlan, DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind,
+    DynamicHdrStats, HardwareCapabilities, IpcMessage, IpcRequest, IssueSeverity, JobEvent,
+    JobOutputMode, JobSpec, JobSummary, JobTerminalStatus, L6MetadataOverride, LogLevel,
+    MediaGraph, NodeResource, PresetApplyResult, PresetInfo, RpuEditResult, RpuStudioEditSpec,
+    ToolKind, ToolchainStatus, TrackAction, TrackDetails, TrackKind, TrackOperation,
+    ValidationReport, IPC_NAMED_PIPE, PROTOCOL_VERSION,
 };
 use nexusmuxer_win32::{free_disk_space_bytes, ProcessPriority};
 use schemars::schema_for;
@@ -915,7 +915,7 @@ pub async fn run() -> Result<()> {
         Commands::ExportSchema { out } => {
             export_all_schemas(&out)?;
             println!(
-                "Exported 20 protocol v{PROTOCOL_VERSION} schemas to: {}",
+                "Exported 21 protocol v{PROTOCOL_VERSION} schemas to: {}",
                 out.display()
             );
         }
@@ -1415,6 +1415,7 @@ fn export_all_schemas(out: &Path) -> Result<()> {
     write_schema_for::<AutoCropResult>(out, "AutoCropResult.schema.json")?;
     write_schema_for::<IpcRequest>(out, "IpcRequest.schema.json")?;
     write_schema_for::<IpcMessage>(out, "IpcMessage.schema.json")?;
+    write_schema_for::<AnalysisProgressEvent>(out, "AnalysisProgressEvent.schema.json")?;
     write_schema_for::<PresetInfo>(out, "PresetInfo.schema.json")?;
     write_schema_for::<CustomPresetSpec>(out, "CustomPresetSpec.schema.json")?;
     write_schema_for::<PresetApplyResult>(out, "PresetApplyResult.schema.json")?;

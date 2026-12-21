@@ -2,7 +2,7 @@
 ; Automatically invoked by the release build workflow: scripts\build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.1"
+  #define MyAppVersion "1.1.2"
 #endif
 
 #define MyAppName "NexusMuxer"
@@ -216,6 +216,9 @@ Filename: "{app}\{#MyGuiExeName}"; Description: "{cm:LaunchApp,{#MyAppName},{#My
 Type: files; Name: "{app}\default-language.txt"
 Type: files; Name: "{app}\bin\nexmux.exe"
 Type: dirifempty; Name: "{app}\bin"
+Type: filesandordirs; Name: "{localappdata}\org.nexusmuxer.app"
+Type: filesandordirs; Name: "{userappdata}\NexusMuxer"
+Type: filesandordirs; Name: "{userappdata}\org.nexusmuxer.app"
 
 [Code]
 #ifdef UNICODE
@@ -262,7 +265,8 @@ begin
   PsCmd :=
     '$gui = Get-Process -Name ''NexusMuxer-v*'' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notlike ''*Setup*'' }; ' +
     'if ($gui) { $gui | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300 }; ' +
-    'Get-Process -Name ''nexusmuxer'',''nexmux'' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue';
+    'Get-Process -Name ''nexusmuxer'',''nexmux'' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ' +
+    'Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq ''msedgewebview2.exe'' -and $_.CommandLine -like ''*org.nexusmuxer.app*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCmd + '"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -507,6 +511,78 @@ begin
   end;
 end;
 
+procedure StopNexusMuxerWebView2();
+var
+  ResultCode: Integer;
+  PsCmd: string;
+begin
+  PsCmd :=
+    'Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Name -eq ''msedgewebview2.exe'' -and $_.CommandLine -like ''*org.nexusmuxer.app*'' } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCmd + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure RemoveDirTreeWithRetry(const DirPath: string);
+var
+  Attempt: Integer;
+begin
+  if (DirPath = '') or (not DirExists(DirPath)) then
+    Exit;
+
+  for Attempt := 1 to 4 do
+  begin
+    if DelTree(DirPath, True, True, True) or (not DirExists(DirPath)) then
+      Exit;
+    if Attempt = 1 then
+      StopNexusMuxerWebView2();
+    Sleep(350);
+  end;
+end;
+
+procedure RemoveResidualUserData();
+var
+  SubKeys: TArrayOfString;
+  ProfileDir, SysDrive: string;
+  I: Integer;
+begin
+  // Always clean the active user's Local and Roaming AppData folders (including redirected paths).
+  RemoveDirTreeWithRetry(ExpandConstant('{localappdata}\org.nexusmuxer.app'));
+  RemoveDirTreeWithRetry(ExpandConstant('{userappdata}\NexusMuxer'));
+  RemoveDirTreeWithRetry(ExpandConstant('{userappdata}\org.nexusmuxer.app'));
+
+  // For system-wide (admin) uninstalls, also clean residual data across all local user profiles
+  // (e.g. when uninstalling via UAC elevation under a separate admin account or multi-user PC).
+  if IsAdminInstallMode then
+  begin
+    SysDrive := GetEnv('SystemDrive');
+    if RegGetSubkeyNames(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', SubKeys) then
+    begin
+      for I := 0 to GetArrayLength(SubKeys) - 1 do
+      begin
+        if Pos('S-1-5-21-', UpperCase(SubKeys[I])) = 1 then
+        begin
+          if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + SubKeys[I], 'ProfileImagePath', ProfileDir) then
+          begin
+            ProfileDir := Trim(ProfileDir);
+            if (SysDrive <> '') and (Pos('%SYSTEMDRIVE%', UpperCase(ProfileDir)) = 1) then
+              ProfileDir := SysDrive + Copy(ProfileDir, 14, Length(ProfileDir));
+            ProfileDir := RemoveBackslashUnlessRoot(ProfileDir);
+            if (ProfileDir <> '') and DirExists(ProfileDir) then
+            begin
+              RemoveDirTreeWithRetry(ProfileDir + '\AppData\Local\org.nexusmuxer.app');
+              RemoveDirTreeWithRetry(ProfileDir + '\AppData\Roaming\NexusMuxer');
+              RemoveDirTreeWithRetry(ProfileDir + '\AppData\Roaming\org.nexusmuxer.app');
+            end;
+          end;
+        end;
+      end;
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   BinDir: string;
@@ -517,5 +593,6 @@ begin
     if IsAdminInstallMode then
       RemoveDirFromPathInHive(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', BinDir);
     RemoveDirFromPathInHive(HKCU, 'Environment', BinDir);
+    RemoveResidualUserData();
   end;
 end;

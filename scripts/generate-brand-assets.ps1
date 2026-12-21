@@ -7,7 +7,8 @@
 [CmdletBinding()]
 param(
     [string]$SourceImage = "",
-    [string]$AppVersion = "1.0"
+    [string]$AppVersion = "1.0",
+    [switch]$WizardBackOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -683,23 +684,24 @@ public static class NexusBrandRenderer
                 rect,
                 Color.FromArgb(10, 11, 14),
                 Color.FromArgb(15, 17, 22),
-                LinearGradientMode.ForwardDiagonal))
+                LinearGradientMode.BackwardDiagonal))
             {
                 g.FillRectangle(bgBrush, rect);
             }
 
-            // Ultra-subtle diagonal silver lines + watermarked origami mark so text remains 100% readable.
+            // Ultra-subtle diagonal silver lines + watermarked origami mark on the bottom-left
+            // so wizard text and right-aligned action buttons remain 100% unobstructed.
             using (var linePen = new Pen(Color.FromArgb(18, 195, 206, 224), 1.0f))
             {
-                g.DrawLine(linePen, width * 0.52f, height, width, height * 0.34f);
-                g.DrawLine(linePen, width * 0.68f, height, width, height * 0.54f);
+                g.DrawLine(linePen, 0, height * 0.34f, width * 0.48f, height);
+                g.DrawLine(linePen, 0, height * 0.54f, width * 0.32f, height);
             }
 
             float wmSize = height * 0.68f;
             double scale = wmSize / Math.Max(metallicLogo.Width, metallicLogo.Height);
             float dw = (float)(metallicLogo.Width * scale);
             float dh = (float)(metallicLogo.Height * scale);
-            float dx = width - dw * 0.72f;
+            float dx = -dw * 0.14f;
             float dy = height - dh * 0.80f;
 
             var cm = new ColorMatrix();
@@ -724,6 +726,16 @@ Add-Type -TypeDefinition $CSharpSource -ReferencedAssemblies "System.Drawing"
 
 Write-Host "==> Extracting metallic origami mark from $SourceImage" -ForegroundColor Cyan
 $MetallicLogo = [NexusBrandRenderer]::ExtractMetallicLogo($SourceImage)
+
+if ($WizardBackOnly) {
+    Write-Host "==> Generating installer background watermark (assets\wizard-back.png)" -ForegroundColor Cyan
+    $WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, 1000, 700)
+    [NexusBrandRenderer]::SavePng($WizBack, (Join-Path $AssetsDir "wizard-back.png"))
+    $WizBack.Dispose()
+    $MetallicLogo.Dispose()
+    Write-Host "`nInstaller background assets\wizard-back.png generated successfully!" -ForegroundColor Green
+    return
+}
 
 $Icons = @{}
 $AllSizes = @(16, 24, 30, 32, 44, 48, 50, 64, 71, 89, 107, 128, 142, 150, 256, 284, 310, 512, 1024)

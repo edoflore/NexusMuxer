@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -37,6 +37,7 @@ import {
 } from "../utils/format";
 
 interface InfoToolViewProps {
+  isActive?: boolean;
   initialPath?: string | null;
   onInitialPathConsumed?: () => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
@@ -168,11 +169,14 @@ function renderMediaInfoBlock(text: string): React.ReactNode {
 }
 
 export const InfoToolView: React.FC<InfoToolViewProps> = ({
+  isActive = true,
   initialPath,
   onInitialPathConsumed,
   onNotify,
 }) => {
   const { t, formatTrackKind } = useI18n();
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   const [targetPath, setTargetPath] = useState("");
   const [graph, setGraph] = useState<MediaGraph | null>(null);
   const [cropResult, setCropResult] = useState<AutoCropResult | null>(null);
@@ -206,16 +210,22 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     ipcApi
       .onAnalysisProgress((ev) => {
         setLiveProgress(ev);
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -248,29 +258,40 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     }
   };
 
+  const inspectFileRef = useRef(inspectFile);
+  inspectFileRef.current = inspectFile;
+
   useEffect(() => {
     if (initialPath) {
-      void inspectFile(initialPath);
+      void inspectFileRef.current(initialPath);
       onInitialPathConsumed?.();
     }
   }, [initialPath, onInitialPathConsumed]);
 
   useEffect(() => {
+    if (!isActive) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (!isActiveRef.current) return;
         if (event.payload.type === "drop" && event.payload.paths?.[0]) {
-          void inspectFile(event.payload.paths[0]);
+          void inspectFileRef.current(event.payload.paths[0]);
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [isActive]);
 
   const browseFile = async () => {
     const picked = await open({

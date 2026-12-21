@@ -145,6 +145,15 @@ export const App: React.FC = () => {
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingInfoPath, setPendingInfoPath] = useState<string | null>(null);
+  const [infoMounted, setInfoMounted] = useState(false);
+
+  useEffect(() => {
+    if (activeNav === "info") {
+      setInfoMounted(true);
+    }
+  }, [activeNav]);
+
+  const clearPendingInfoPath = useCallback(() => setPendingInfoPath(null), []);
 
   const effectiveTabId = tabs.some((t) => t.id === activeTabId)
     ? activeTabId
@@ -1366,6 +1375,27 @@ export const App: React.FC = () => {
             />
           )}
 
+          {(infoMounted || activeNav === "info") && (
+            <div
+              className="view-keepalive"
+              style={{ display: activeNav === "info" ? "flex" : "none" }}
+              aria-hidden={activeNav !== "info"}
+            >
+              <Suspense
+                fallback={
+                  <div className="empty-drop-hint">{t("common.loadingView")}</div>
+                }
+              >
+                <InfoToolView
+                  isActive={activeNav === "info"}
+                  initialPath={pendingInfoPath}
+                  onInitialPathConsumed={clearPendingInfoPath}
+                  onNotify={notify}
+                />
+              </Suspense>
+            </div>
+          )}
+
           <Suspense
             fallback={
               <div className="empty-drop-hint">{t("common.loadingView")}</div>
@@ -1378,14 +1408,6 @@ export const App: React.FC = () => {
                   void refreshJobs();
                   setActiveNav("queue");
                 }}
-                onNotify={notify}
-              />
-            )}
-
-            {activeNav === "info" && (
-              <InfoToolView
-                initialPath={pendingInfoPath}
-                onInitialPathConsumed={() => setPendingInfoPath(null)}
                 onNotify={notify}
               />
             )}

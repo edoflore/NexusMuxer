@@ -9,8 +9,8 @@ Rust back-end over the NDJSON IPC protocol, without needing to inspect the inter
 ## 1. Identity, Paths, and Daemon Lifecycle
 
 - **Official Name:** NexusMuxer (short alias: NexMux)
-- **Back-End Version:** `1.2.0` (see `Cargo.toml` for current release version)
-- **IPC Protocol Version:** `1.8.0` (composable `HdrProcessingOp::Advanced` & `CustomVideoRule::AdvancedHdr`, independent `DemuxSidecarSpec` tracks in Demux mode, `resolve_output_path` collision suffixing, Complex FEL detection & Profile 7 → 8.1 FEL baking, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export, live `AnalysisProgress` events; see `crates/nexusmuxer-protocol`)
+- **Back-End Version:** `1.3.0` (see `Cargo.toml` for current release version)
+- **IPC Protocol Version:** `1.9.0` (GPU transcode `target_fps`/`fps_mode`/`preserve_audio_pitch`, live `ffmpeg_nvenc_available`/`ffmpeg_nvenc_error` hardware probe, `cancel_analysis` for abortable HDR analyses, composable `HdrProcessingOp::Advanced` & `CustomVideoRule::AdvancedHdr`, independent `DemuxSidecarSpec` tracks in Demux mode, `resolve_output_path` collision suffixing, Complex FEL detection & Profile 7 → 8.1 FEL baking, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export, live `AnalysisProgress` events; see `crates/nexusmuxer-protocol`)
 - **Windows IPC Channel (Named Pipe):** `\\.\pipe\nexusmuxer-ipc`
 - **IPC Fallback (embedding/debug):** `nexusmuxer.exe serve --stdio`
 - **Win32 Session AppMutex:** `NexusMuxerAppMutex` (shared with Inno Setup `AppMutex`)
@@ -49,7 +49,7 @@ broadcast events for all active jobs (`kind: "event"`).
 
 ### Example Responses and Events (`IpcMessage`)
 ```json
-{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.8.0","daemon_version":"1.2.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
+{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.9.0","daemon_version":"1.3.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
 {"kind":"event","event":{"event":"node_progress","job_id":"a1b2c3d4e5f6","node_id":"dv7_to_81_pipe_op0","percent":42.5,"throughput_mb_s":null,"eta_seconds":51}}
 {"kind":"error","id":"req-9","code":-32007,"message":"Pre-flight validation failed","details":{"is_valid":false,"issues":[...]}}
 ```
@@ -68,6 +68,7 @@ broadcast events for all active jobs (`kind: "event"`).
 | `crop_detect` | `path`, `prefer_cuda?`, `prefer_hwaccel?` | `auto_crop` | Hardware-accelerated black-bar detection |
 | `inspect_dv_fel` | `path`, `deep_scan?`, `pixel_verify?` | `dv_fel_analysis` | Complex Dolby Vision Profile 7 FEL detection with optional VapourSynth pixel verification |
 | `inspect_dynamic_hdr_stats` | `path`, `max_points?` | `dynamic_hdr_stats` | Dynamic Dolby Vision RPU (L1/L2/L8) and HDR10+ chart data and fake/static DV diagnostics |
+| `cancel_analysis` | `request_id?` | `analysis_cancelled` | Abort an in-progress Dynamic HDR / RPU analysis and terminate child processes immediately |
 | `edit_rpu_metadata` | `spec` (`RpuStudioEditSpec`) | `rpu_edited` | Atomic Dolby Vision RPU metadata edits (`dovi_tool editor`) with before/after summary |
 | `export_dynamic_hdr_plot` | `input_path`, `output_path`, `plot_kind`, `target_nits?` | `dynamic_hdr_plot_exported` | High-resolution PNG chart export (reuses cached extracted RPU/HDR10+ artifacts) |
 | `list_presets` | *(none)* | `presets` | Unified list of built-in + custom presets (`is_custom`) |

@@ -11,6 +11,7 @@ import {
   Loader2,
   Scan,
   ShieldAlert,
+  Square,
 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
@@ -192,8 +193,12 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   const [opElapsedMs, setOpElapsedMs] = useState(0);
   const [expandedTracks, setExpandedTracks] = useState<Set<number>>(() => new Set());
   const [showGeneralDetails, setShowGeneralDetails] = useState(false);
+  const [cancellingOp, setCancellingOp] = useState(false);
+  const cancelRequestedRef = useRef(false);
 
   const beginOp = (opKey: string) => {
+    cancelRequestedRef.current = false;
+    setCancellingOp(false);
     setBusy(true);
     setActiveOp(opKey);
     setLiveProgress(null);
@@ -202,6 +207,8 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   const endOp = () => {
+    cancelRequestedRef.current = false;
+    setCancellingOp(false);
     setBusy(false);
     setActiveOp(null);
     setLiveProgress(null);
@@ -329,9 +336,24 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
       const res = await ipcApi.inspectDynamicHdrStats(targetPath);
       setHdrStats(res);
     } catch (err) {
-      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+      const msg = extractErrorMessage(err, t("common.unexpectedError"));
+      if (cancelRequestedRef.current || msg.toLowerCase().includes("cancelled by user")) {
+        onNotify("info", t("info.analysisAborted"));
+      } else {
+        onNotify("error", msg);
+      }
     } finally {
       endOp();
+    }
+  };
+
+  const abortDynamicHdrStats = async () => {
+    cancelRequestedRef.current = true;
+    setCancellingOp(true);
+    try {
+      await ipcApi.cancelAnalysis(liveProgress?.request_id ?? null);
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     }
   };
 
@@ -483,6 +505,19 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
                   elapsed: formatElapsedMs(opElapsedMs, true),
                 })}
               </span>
+              {activeOp === "inspect_dynamic_hdr_stats" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={cancellingOp}
+                  onClick={() => void abortDynamicHdrStats()}
+                >
+                  <Square size={12} />
+                  <span>
+                    {cancellingOp ? t("info.abortingOperation") : t("info.abortOperation")}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
           <div className="analysis-progress-track">
@@ -714,6 +749,27 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
                   </button>
                   {showGeneralDetails && (
                     <div className="track-mediainfo-drawer" style={{ marginTop: 8 }}>
+                      <div className="track-mediainfo-drawer-header">
+                        <span className="mono">MediaInfo — General</span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            void navigator.clipboard
+                              .writeText(graph.mediainfo_general_text ?? "")
+                              .then(() =>
+                                onNotify(
+                                  "info",
+                                  t("common.copiedToClipboard", { label: "MediaInfo — General" })
+                                )
+                              )
+                              .catch(() => onNotify("error", t("common.clipboardCopyFailed")));
+                          }}
+                        >
+                          <Copy size={12} />
+                          <span>{t("info.copyGeneralMediaInfo")}</span>
+                        </button>
+                      </div>
                       {renderMediaInfoBlock(graph.mediainfo_general_text)}
                     </div>
                   )}
@@ -753,7 +809,17 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
               </div>
             </div>
             <div className="table-scroll">
-              <table className="data-table">
+              <table className="data-table info-tracks-table">
+                <colgroup>
+                  <col style={{ width: 28 }} />
+                  <col style={{ width: 38 }} />
+                  <col style={{ width: 88 }} />
+                  <col style={{ width: "22%" }} />
+                  <col style={{ width: 72 }} />
+                  <col style={{ width: 96 }} />
+                  <col />
+                  <col style={{ width: 120 }} />
+                </colgroup>
                 <thead>
                   <tr>
                     <th style={{ width: 26 }} />
@@ -821,22 +887,54 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
                                   <span className="mono">
                                     MediaInfo — {formatTrackKind(tr.kind)} #{tr.index}
                                   </span>
-                                  <button
-                                    className="btn btn-sm"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void navigator.clipboard.writeText(detailText);
-                                      onNotify(
-                                        "info",
-                                        t("common.copiedToClipboard", {
-                                          label: `MediaInfo #${tr.index}`,
-                                        })
-                                      );
-                                    }}
-                                  >
-                                    <Copy size={12} />
-                                    <span>{t("info.copyTrackMediaInfo")}</span>
-                                  </button>
+                                  <div className="panel-header-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void navigator.clipboard
+                                          .writeText(detailText)
+                                          .then(() =>
+                                            onNotify(
+                                              "info",
+                                              t("common.copiedToClipboard", {
+                                                label: `MediaInfo #${tr.index}`,
+                                              })
+                                            )
+                                          )
+                                          .catch(() =>
+                                            onNotify("error", t("common.clipboardCopyFailed"))
+                                          );
+                                      }}
+                                    >
+                                      <Copy size={12} />
+                                      <span>{t("info.copyTrackMediaInfo")}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void navigator.clipboard
+                                          .writeText(JSON.stringify(tr, null, 2))
+                                          .then(() =>
+                                            onNotify(
+                                              "info",
+                                              t("common.copiedToClipboard", {
+                                                label: `Track #${tr.index} JSON`,
+                                              })
+                                            )
+                                          )
+                                          .catch(() =>
+                                            onNotify("error", t("common.clipboardCopyFailed"))
+                                          );
+                                      }}
+                                    >
+                                      <Copy size={12} />
+                                      <span>{t("info.copyTrackJson")}</span>
+                                    </button>
+                                  </div>
                                 </div>
                                 {renderMediaInfoBlock(detailText)}
                               </div>

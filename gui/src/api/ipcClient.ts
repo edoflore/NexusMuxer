@@ -123,6 +123,12 @@ export const ipcApi = {
       "dynamic_hdr_stats"
     ),
 
+  cancelAnalysis: (request_id?: string | null) =>
+    ipcCall(
+      { method: "cancel_analysis", params: { request_id: request_id ?? null } },
+      "analysis_cancelled"
+    ),
+
   editRpuMetadata: (spec: RpuStudioEditSpec): Promise<RpuEditResult> =>
     ipcCall({ method: "edit_rpu_metadata", params: { spec } }, "rpu_edited"),
 

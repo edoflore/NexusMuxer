@@ -1,5 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { Copy, Eye, EyeOff, Filter, FolderOpen, Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  EyeOff,
+  Filter,
+  FolderOpen,
+  Play,
+  RefreshCw,
+  Square,
+  Trash2,
+} from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import type { JobSummary, LogLevel } from "../types/ipc";
@@ -60,6 +72,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
 }) => {
   const { t } = useI18n();
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [expandedJobIds, setExpandedJobIds] = useState<Set<string>>(() => new Set());
   const [levelFilter, setLevelFilter] = useState<"all" | LogLevel>("all");
   const [showLogs, setShowLogs] = useState<boolean>(() => readShowLogsPref());
   const [cleaningQueue, setCleaningQueue] = useState(false);
@@ -122,6 +135,19 @@ export const QueueView: React.FC<QueueViewProps> = ({
           setSelectedJobId(null);
         }
       }
+      setExpandedJobIds((prev) => {
+        if (prev.size === 0) return prev;
+        const activeIds = new Set(
+          jobs
+            .filter((j) => j.status === "queued" || j.status === "running")
+            .map((j) => j.job_id)
+        );
+        const next = new Set<string>();
+        prev.forEach((id) => {
+          if (activeIds.has(id)) next.add(id);
+        });
+        return next;
+      });
       await onRefresh();
       if (res.removed_count > 0) {
         onNotify("success", t("queue.cleanedSuccess", { count: res.removed_count }));
@@ -390,7 +416,16 @@ export const QueueView: React.FC<QueueViewProps> = ({
           {jobs.length === 0 ? (
             <div className="empty-drop-hint">{t("queue.emptyHint")}</div>
           ) : (
-            <table className="data-table">
+            <table className="data-table queue-table">
+              <colgroup>
+                <col style={{ width: "28%" }} />
+                <col style={{ width: 98 }} />
+                <col style={{ width: 156 }} />
+                <col style={{ width: 80 }} />
+                <col style={{ width: 58 }} />
+                <col />
+                <col style={{ width: 112 }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>{t("queue.col.output")}</th>
@@ -411,22 +446,50 @@ export const QueueView: React.FC<QueueViewProps> = ({
                     job.job_id,
                     job.display_name
                   );
+                  const isExpanded = expandedJobIds.has(job.job_id);
+                  const nodeLabel = job.current_node ?? metrics?.label ?? "-";
+                  const tp = job.throughput_mb_s ?? metrics?.throughputMbS;
+                  const eta = job.eta_seconds ?? metrics?.etaSeconds;
+                  const runningStats =
+                    job.status === "running"
+                      ? [
+                          tp != null ? `${tp.toFixed(1)} MB/s` : null,
+                          eta != null ? `ETA ${formatEta(eta)}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" • ")
+                      : "";
+                  const singleLineError = job.error
+                    ? job.error.replace(/\s+/g, " ").trim()
+                    : null;
+                  const hasExpandableContent = Boolean(
+                    job.error || nodeLabel.length > 42 || runningStats
+                  );
                   const rowTooltip = job.output_path
                     ? `${job.output_path}\n${t("queue.col.jobId")}: ${job.job_id}`
                     : `${t("queue.col.jobId")}: ${job.job_id}`;
                   return (
                     <tr
                       key={job.job_id}
-                      className={selectedJobId === job.job_id ? "selected" : ""}
+                      className={`queue-row ${selectedJobId === job.job_id ? "selected" : ""} ${
+                        isExpanded ? "expanded" : ""
+                      }`}
                       title={rowTooltip}
-                      onClick={() =>
-                        setSelectedJobId(selectedJobId === job.job_id ? null : job.job_id)
-                      }
+                      onClick={() => {
+                        if (window.getSelection()?.toString()) return;
+                        setSelectedJobId(selectedJobId === job.job_id ? null : job.job_id);
+                        setExpandedJobIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(job.job_id)) next.delete(job.job_id);
+                          else next.add(job.job_id);
+                          return next;
+                        });
+                      }}
                       onContextMenu={(e) => openJobRowContextMenu(e, job)}
                     >
-                      <td className="mono">{displayName}</td>
+                      <td className="mono queue-col-output">{displayName}</td>
                       <td>{statusBadge(job.status)}</td>
-                      <td style={{ minWidth: 150 }}>
+                      <td>
                         <div className="prop-inline">
                           <div className="mini-progress" style={{ flex: 1 }}>
                             <div
@@ -453,23 +516,52 @@ export const QueueView: React.FC<QueueViewProps> = ({
                       <td className="mono">
                         {job.completed_nodes}/{job.total_nodes}
                       </td>
-                      <td>
-                        <div className="mono" style={{ fontSize: 11.5 }}>
-                          {job.current_node ?? metrics?.label ?? "-"}
-                        </div>
-                        {job.status === "running" && (
-                          <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                            {(job.throughput_mb_s ?? metrics?.throughputMbS) != null
-                              ? `${(job.throughput_mb_s ?? metrics?.throughputMbS)!.toFixed(1)} MB/s`
-                              : ""}
-                            {(job.eta_seconds ?? metrics?.etaSeconds) != null
-                              ? `${(job.throughput_mb_s ?? metrics?.throughputMbS) != null ? " • " : ""}ETA ${formatEta(job.eta_seconds ?? metrics?.etaSeconds)}`
-                              : ""}
+                      <td className="queue-col-telemetry">
+                        {!isExpanded ? (
+                          <div className="queue-telemetry-collapsed">
+                            {hasExpandableContent && (
+                              <ChevronRight size={13} className="queue-expand-chevron" />
+                            )}
+                            <span className="mono queue-telemetry-single-line">
+                              {nodeLabel}
+                              {runningStats ? ` • ${runningStats}` : ""}
+                              {singleLineError && (
+                                <span className="queue-error-inline"> — {singleLineError}</span>
+                              )}
+                            </span>
                           </div>
-                        )}
-                        {job.error && (
-                          <div style={{ fontSize: 11, color: "var(--accent-red)" }}>
-                            {job.error}
+                        ) : (
+                          <div className="queue-telemetry-expanded">
+                            <div className="queue-telemetry-expanded-head">
+                              <ChevronDown size={13} className="queue-expand-chevron" />
+                              <span className="mono queue-telemetry-node-full">{nodeLabel}</span>
+                              {job.error && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  title={t("queue.ctx.copyErrorMsg")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    copyText(job.error!, t("queue.ctx.errorMsgLabel"));
+                                  }}
+                                >
+                                  <Copy size={11} />
+                                </button>
+                              )}
+                            </div>
+                            {runningStats && (
+                              <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                                {runningStats}
+                              </div>
+                            )}
+                            {job.error && (
+                              <div
+                                className="queue-error-expanded mono"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {job.error}
+                              </div>
+                            )}
                           </div>
                         )}
                       </td>

@@ -206,7 +206,7 @@ pub async fn run_supervised(
     let _ = tokio::join!(out_task, err_task);
 
     if !status.success() {
-        let tail = collect_tail(&tail_buf);
+        let tail = enrich_failure_tail(spec.tool, collect_tail(&tail_buf));
         return Err(SupervisorError::NonZeroExit {
             tool: spec.tool,
             code: status.code(),
@@ -443,7 +443,7 @@ pub async fn run_supervised_pipe(
             return Err(SupervisorError::NonZeroExit {
                 tool: spec.consumer.tool,
                 code: cons_status.code(),
-                tail: collect_tail(&cons_tail),
+                tail: enrich_failure_tail(spec.consumer.tool, collect_tail(&cons_tail)),
             });
         }
 
@@ -451,7 +451,7 @@ pub async fn run_supervised_pipe(
             return Err(SupervisorError::NonZeroExit {
                 tool: spec.producer.tool,
                 code: prod_status.code(),
-                tail: collect_tail(&prod_tail),
+                tail: enrich_failure_tail(spec.producer.tool, collect_tail(&prod_tail)),
             });
         }
 
@@ -685,7 +685,7 @@ pub async fn run_supervised_pipe(
         return Err(SupervisorError::NonZeroExit {
             tool: spec.consumer.tool,
             code: cons_status.code(),
-            tail: collect_tail(&cons_tail),
+            tail: enrich_failure_tail(spec.consumer.tool, collect_tail(&cons_tail)),
         });
     }
 
@@ -693,7 +693,7 @@ pub async fn run_supervised_pipe(
         return Err(SupervisorError::NonZeroExit {
             tool: spec.producer.tool,
             code: prod_status.code(),
-            tail: collect_tail(&prod_tail),
+            tail: enrich_failure_tail(spec.producer.tool, collect_tail(&prod_tail)),
         });
     }
 
@@ -740,6 +740,20 @@ fn attach_child_controls(
 fn collect_tail(tail_buf: &Arc<Mutex<VecDeque<String>>>) -> String {
     let guard = tail_buf.lock().unwrap_or_else(|e| e.into_inner());
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn enrich_failure_tail(tool: ToolKind, tail: String) -> String {
+    if tool == ToolKind::Ffmpeg
+        && tail
+            .to_ascii_lowercase()
+            .contains("driver does not support the required nvenc api version")
+    {
+        format!(
+            "{tail}\nHint: Your NVIDIA driver does not support the NVENC API version required by bundled FFmpeg. Switch Encoder Backend to NVEncC64 (auto-negotiates NVENC API) or update your NVIDIA driver."
+        )
+    } else {
+        tail
+    }
 }
 
 async fn wait_until_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -1144,5 +1158,14 @@ mod tests {
             .await
             .expect("Pipe streaming between two Windows processes should succeed");
         assert!(res.elapsed_ms < 10_000);
+    }
+
+    #[test]
+    fn enriches_ffmpeg_nvenc_api_mismatch_tail_with_hint() {
+        let raw = "[hevc_nvenc] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0".to_string();
+        let enriched = enrich_failure_tail(ToolKind::Ffmpeg, raw.clone());
+        assert!(enriched.contains(&raw));
+        assert!(enriched.contains("NVEncC64"));
+        assert_eq!(enrich_failure_tail(ToolKind::NvEncC, raw.clone()), raw);
     }
 }

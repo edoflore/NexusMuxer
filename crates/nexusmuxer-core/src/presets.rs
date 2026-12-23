@@ -572,6 +572,9 @@ impl RuleEngine {
                                         VideoCropMode::None
                                     },
                                     resize: None,
+                                    target_fps: None,
+                                    fps_mode: nexusmuxer_protocol::VideoFpsChangeMode::KeepDuration,
+                                    preserve_audio_pitch: true,
                                 })
                             }
                             CustomVideoRule::TranscodeGpu {
@@ -657,6 +660,9 @@ impl RuleEngine {
                                         VideoCropMode::None
                                     },
                                     resize: None,
+                                    target_fps: None,
+                                    fps_mode: nexusmuxer_protocol::VideoFpsChangeMode::KeepDuration,
+                                    preserve_audio_pitch: true,
                                 })
                             }
                         };

@@ -8,7 +8,7 @@ use tokio::process::Command;
 use tracing::debug;
 
 const HARDWARE_CACHE_FILENAME: &str = "hardware_cache.json";
-const HARDWARE_CACHE_VERSION: u32 = 2;
+const HARDWARE_CACHE_VERSION: u32 = 3;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 20;
 const QSV_FEATURES_TIMEOUT_SECS: u64 = 30;
 
@@ -156,6 +156,7 @@ impl HardwareProber {
             qsv_devs_res,
             vce_devs_res,
             ff_caps,
+            ffmpeg_nvenc_probe,
         ) = tokio::join!(
             async {
                 if !should_probe_nvidia {
@@ -233,6 +234,15 @@ impl HardwareProber {
                 match &ffmpeg_bin {
                     Some(bin) => probe_ffmpeg_hw_caps(bin).await,
                     None => FfmpegHwCaps::default(),
+                }
+            },
+            async {
+                if !should_probe_nvidia {
+                    return None;
+                }
+                match &ffmpeg_bin {
+                    Some(bin) => Some(probe_ffmpeg_nvenc_runtime(bin).await),
+                    None => None,
                 }
             }
         );
@@ -454,10 +464,41 @@ impl HardwareProber {
                 gpu.is_integrated = is_integrated_gpu(gpu);
             }
 
+            if ff_caps.h264_nvenc || ff_caps.hevc_nvenc {
+                match ffmpeg_nvenc_probe {
+                    Some(FfmpegNvencProbeResult::Available) => {
+                        caps.ffmpeg_nvenc_available = true;
+                        caps.nvenc_available = true;
+                    }
+                    Some(FfmpegNvencProbeResult::TimedOut) => {
+                        probe_complete = false;
+                        caps.ffmpeg_nvenc_available = false;
+                    }
+                    Some(ref res) => {
+                        caps.ffmpeg_nvenc_available = false;
+                        if !nvidia_gpus.is_empty() || caps.nvencc_available || registry_has_nvidia {
+                            caps.ffmpeg_nvenc_error = format_ffmpeg_nvenc_error(
+                                res,
+                                caps.driver_version.as_deref(),
+                                caps.nvencc_available,
+                            );
+                            if let Some(msg) = &caps.ffmpeg_nvenc_error {
+                                caps.warnings.push(msg.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        caps.ffmpeg_nvenc_available = false;
+                    }
+                }
+            } else {
+                caps.ffmpeg_nvenc_available = false;
+            }
+
             if !nvidia_gpus.is_empty() && !caps.cuda_available {
                 caps.cuda_available = ff_caps.cuda_hwaccel;
                 caps.nvdec_available = ff_caps.cuda_hwaccel;
-                caps.nvenc_available = ff_caps.hevc_nvenc || ff_caps.h264_nvenc;
+                caps.nvenc_available = caps.ffmpeg_nvenc_available;
             }
             all_gpus.extend(nvidia_gpus.into_values());
         }
@@ -1640,6 +1681,184 @@ async fn probe_ffmpeg_hw_caps(ffmpeg_bin: &Path) -> FfmpegHwCaps {
     caps
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FfmpegNvencProbeResult {
+    Available,
+    IncompatibleDriver {
+        required_api: Option<String>,
+        found_api: Option<String>,
+        min_driver: Option<String>,
+        raw_detail: String,
+    },
+    Unavailable(String),
+    TimedOut,
+}
+
+async fn probe_ffmpeg_nvenc_runtime(ffmpeg_bin: &Path) -> FfmpegNvencProbeResult {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.04:r=25",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "h264_nvenc",
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
+
+    let output = match tokio::time::timeout(Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return FfmpegNvencProbeResult::Unavailable(e.to_string()),
+        Err(_) => return FfmpegNvencProbeResult::TimedOut,
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    parse_ffmpeg_nvenc_probe_output(output.status.success(), &combined)
+}
+
+fn parse_token_after<'a>(text: &'a str, needle: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let idx = low.find(needle)?;
+    let after = text[idx + needle.len()..].trim_start();
+    let token = after
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')'));
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn parse_ffmpeg_nvenc_probe_output(success: bool, text: &str) -> FfmpegNvencProbeResult {
+    if success {
+        return FfmpegNvencProbeResult::Available;
+    }
+
+    let mut is_incompatible = false;
+    let mut required_api = None;
+    let mut found_api = None;
+    let mut min_driver = None;
+    let mut api_line: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.contains("driver does not support the required nvenc api version") {
+            is_incompatible = true;
+            if api_line.is_none() {
+                api_line = Some(trimmed.to_string());
+            }
+            if required_api.is_none() {
+                required_api = parse_token_after(trimmed, "required:");
+            }
+            if found_api.is_none() {
+                found_api = parse_token_after(trimmed, "found:");
+            }
+        }
+        if low.contains("minimum required nvidia driver for nvenc") {
+            is_incompatible = true;
+            if api_line.is_none() {
+                api_line = Some(trimmed.to_string());
+            }
+            if min_driver.is_none() {
+                min_driver = parse_token_after(trimmed, "for nvenc is ");
+            }
+        }
+    }
+
+    if is_incompatible {
+        return FfmpegNvencProbeResult::IncompatibleDriver {
+            required_api,
+            found_api,
+            min_driver,
+            raw_detail: api_line.unwrap_or_else(|| "incompatible NVIDIA driver for NVENC".into()),
+        };
+    }
+
+    let preferred = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("nvenc")
+                || low.contains("nvcuda")
+                || low.contains("cuda")
+                || low.contains("no nvenc")
+                || low.contains("cannot load")
+                || low.contains("error")
+        })
+        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("unknown error");
+
+    FfmpegNvencProbeResult::Unavailable(preferred.to_string())
+}
+
+fn format_ffmpeg_nvenc_error(
+    result: &FfmpegNvencProbeResult,
+    detected_driver: Option<&str>,
+    nvencc_available: bool,
+) -> Option<String> {
+    let advice = if nvencc_available {
+        "Use NVEncC64 or update your NVIDIA driver."
+    } else {
+        "Update your NVIDIA driver."
+    };
+
+    match result {
+        FfmpegNvencProbeResult::Available | FfmpegNvencProbeResult::TimedOut => None,
+        FfmpegNvencProbeResult::IncompatibleDriver {
+            required_api,
+            found_api,
+            min_driver,
+            raw_detail,
+        } => {
+            let req_part = match (required_api.as_deref(), min_driver.as_deref()) {
+                (Some(api), Some(drv)) => {
+                    format!("FFmpeg NVENC requires NVENC API {api} (NVIDIA driver >= {drv})")
+                }
+                (Some(api), None) => format!("FFmpeg NVENC requires NVENC API {api}"),
+                (None, Some(drv)) => format!("FFmpeg NVENC requires NVIDIA driver >= {drv}"),
+                (None, None) => format!("FFmpeg NVENC is incompatible with your driver ({raw_detail})"),
+            };
+            let cur_part = match (detected_driver, found_api.as_deref()) {
+                (Some(drv), Some(api)) => format!("installed driver {drv} supports API {api}"),
+                (Some(drv), None) => format!("installed driver is {drv}"),
+                (None, Some(api)) => format!("installed driver supports API {api}"),
+                (None, None) => String::new(),
+            };
+            if cur_part.is_empty() {
+                Some(format!("{req_part}. {advice}"))
+            } else {
+                Some(format!("{req_part}; {cur_part}. {advice}"))
+            }
+        }
+        FfmpegNvencProbeResult::Unavailable(detail) => {
+            let u_advice = if nvencc_available {
+                "Use NVEncC64 or check your NVIDIA driver."
+            } else {
+                "Check your NVIDIA driver."
+            };
+            Some(format!("FFmpeg NVENC initialization failed ({detail}). {u_advice}"))
+        }
+    }
+}
+
 async fn probe_nvidia_smi() -> Result<(Option<String>, Vec<(u32, String, Option<u32>)>), String> {
     let text = run_text_cmd(
         Path::new("nvidia-smi"),
@@ -1979,5 +2198,51 @@ acceleration:    Hardware-accelerated
         assert!(load_hardware_cache(Some(&cache_file), &changed_fp).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ffmpeg_nvenc_runtime_probe_outputs() {
+        assert_eq!(
+            parse_ffmpeg_nvenc_probe_output(true, ""),
+            FfmpegNvencProbeResult::Available
+        );
+        assert_eq!(format_ffmpeg_nvenc_error(&FfmpegNvencProbeResult::Available, Some("610.00"), true), None);
+
+        let mismatch_stderr = "\
+[h264_nvenc @ 0000024fea808a80] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0
+[h264_nvenc @ 0000024fea808a80] The minimum required Nvidia driver for nvenc is 610.00 or newer
+[vost#0:0/h264_nvenc @ 0000024fea808240] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+";
+        let parsed = parse_ffmpeg_nvenc_probe_output(false, mismatch_stderr);
+        match &parsed {
+            FfmpegNvencProbeResult::IncompatibleDriver {
+                required_api,
+                found_api,
+                min_driver,
+                ..
+            } => {
+                assert_eq!(required_api.as_deref(), Some("13.1"));
+                assert_eq!(found_api.as_deref(), Some("13.0"));
+                assert_eq!(min_driver.as_deref(), Some("610.00"));
+            }
+            other => panic!("expected IncompatibleDriver, got {other:?}"),
+        }
+        let msg_with_nvencc = format_ffmpeg_nvenc_error(&parsed, Some("591.44"), true).unwrap();
+        assert_eq!(
+            msg_with_nvencc,
+            "FFmpeg NVENC requires NVENC API 13.1 (NVIDIA driver >= 610.00); installed driver 591.44 supports API 13.0. Use NVEncC64 or update your NVIDIA driver."
+        );
+        let msg_without_nvencc = format_ffmpeg_nvenc_error(&parsed, Some("591.44"), false).unwrap();
+        assert!(!msg_without_nvencc.contains("NVEncC64"));
+        assert!(msg_without_nvencc.contains("Update your NVIDIA driver."));
+
+        let generic = parse_ffmpeg_nvenc_probe_output(
+            false,
+            "[h264_nvenc @ 0000] Cannot load nvcuda.dll\nConversion failed!\n",
+        );
+        assert!(matches!(generic, FfmpegNvencProbeResult::Unavailable(ref d) if d.contains("nvcuda.dll")));
+        let generic_msg = format_ffmpeg_nvenc_error(&generic, None, true).unwrap();
+        assert!(generic_msg.contains("nvcuda.dll"));
+        assert!(generic_msg.contains("NVEncC64"));
     }
 }

@@ -4,8 +4,8 @@ use nexusmuxer_core::batch::BatchScanner;
 use nexusmuxer_core::hardware::HardwareProber;
 use nexusmuxer_core::hdr_analysis::{
     edit_rpu_metadata_with_progress_cached, export_dynamic_hdr_plot_with_progress_cached,
-    inspect_dv_fel_with_progress_cached, inspect_dynamic_hdr_stats_with_progress_cached,
-    HdrProgressCallback,
+    inspect_dv_fel_with_progress_cached, inspect_dynamic_hdr_stats_with_progress_cached_cancellable,
+    HdrAnalysisError, HdrProgressCallback,
 };
 use nexusmuxer_core::inspector::{MediaGraphCache, MediaInspector};
 use nexusmuxer_core::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
@@ -37,6 +37,7 @@ pub struct IpcServerState {
     pub graph_cache: Arc<MediaGraphCache>,
     pub hardware_cache: Arc<RwLock<Option<HardwareCapabilities>>>,
     pub hardware_probe_lock: Arc<tokio::sync::Mutex<()>>,
+    pub active_analyses: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
 }
 
 impl IpcServerState {
@@ -74,6 +75,7 @@ impl IpcServerState {
             graph_cache,
             hardware_cache,
             hardware_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_analyses: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -525,20 +527,53 @@ async fn dispatch_request(
         IpcMethod::InspectDynamicHdrStats { path, max_points } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
             let cb = make_progress_cb(&id, "inspect_dynamic_hdr_stats", out_tx);
-            match inspect_dynamic_hdr_stats_with_progress_cached(
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            state
+                .active_analyses
+                .lock()
+                .await
+                .insert(id.clone(), cancel_tx);
+            let res = inspect_dynamic_hdr_stats_with_progress_cached_cancellable(
                 &path,
                 max_points,
                 &manager,
                 Some(state.graph_cache.as_ref()),
                 Some(cb),
+                Some(cancel_rx),
             )
-            .await
-            {
+            .await;
+            state.active_analyses.lock().await.remove(&id);
+            match res {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::DynamicHdrStats(res),
                 },
+                Err(HdrAnalysisError::Cancelled) => {
+                    err_msg(id, -32099, "Analysis cancelled by user", None)
+                }
                 Err(e) => err_msg(id, -32015, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::CancelAnalysis { request_id } => {
+            let active = state.active_analyses.lock().await;
+            let cancelled = if let Some(req_id) = request_id {
+                if let Some(tx) = active.get(&req_id) {
+                    let _ = tx.send(true);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let any = !active.is_empty();
+                for tx in active.values() {
+                    let _ = tx.send(true);
+                }
+                any
+            };
+            IpcMessage::Response {
+                id,
+                result: IpcResult::AnalysisCancelled { cancelled },
             }
         }
 

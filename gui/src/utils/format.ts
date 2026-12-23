@@ -324,7 +324,17 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
         action.rate_control.type === "constant_quality"
           ? `${rcTag} ${action.rate_control.value}`
           : `${action.rate_control.kbps}k`;
-      return `${be} ${action.codec.toUpperCase()} (${rc})`;
+      const fpsSuffix =
+        action.target_fps && action.target_fps.den > 0
+          ? (() => {
+              const v = action.target_fps.num / action.target_fps.den;
+              const txt = Number.isInteger(v) ? `${v}` : v.toFixed(3);
+              return action.fps_mode === "change_duration"
+                ? ` • ${txt} fps (speed)`
+                : ` • ${txt} fps`;
+            })()
+          : "";
+      return `${be} ${action.codec.toUpperCase()} (${rc})${fpsSuffix}`;
     }
     case "process_hdr":
       switch (action.mode) {
@@ -489,6 +499,68 @@ export function getPresetsForBackend(backend: VideoEncoderBackend): string[] {
   }
 }
 
+export function isFfmpegNvencAvailable(
+  hw: HardwareCapabilities | null | undefined
+): boolean {
+  if (!hw) return false;
+  return hw.ffmpeg_nvenc_available ?? hw.nvenc_available;
+}
+
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+/**
+ * Parses a user-entered custom FPS string (decimal like "48", "23.976", "12,5"
+ * or rational like "24000/1001") into a normalized `Rational` in [1, 240] fps.
+ */
+export function parseCustomFpsInput(raw: string): { num: number; den: number } | null {
+  const cleaned = raw.trim().replace(",", ".");
+  if (!cleaned) return null;
+
+  if (cleaned.includes("/")) {
+    const parts = cleaned.split("/");
+    if (parts.length !== 2) return null;
+    const num = Number(parts[0].trim());
+    const den = Number(parts[1].trim());
+    if (!Number.isInteger(num) || !Number.isInteger(den) || num <= 0 || den <= 0) {
+      return null;
+    }
+    const fps = num / den;
+    if (!Number.isFinite(fps) || fps < 1 || fps > 240) return null;
+    const g = gcdInt(num, den);
+    return { num: num / g, den: den / g };
+  }
+
+  const val = Number(cleaned);
+  if (!Number.isFinite(val) || val < 1 || val > 240) return null;
+
+  // Snap common NTSC drop-frame decimals to exact rationals.
+  const ntscTable: Array<[number, { num: number; den: number }]> = [
+    [23.976, { num: 24000, den: 1001 }],
+    [29.97, { num: 30000, den: 1001 }],
+    [59.94, { num: 60000, den: 1001 }],
+    [119.88, { num: 120000, den: 1001 }],
+  ];
+  for (const [approx, exact] of ntscTable) {
+    if (Math.abs(val - approx) < 0.0006) {
+      return exact;
+    }
+  }
+
+  const scaled = Math.round(val * 1000);
+  if (scaled <= 0) return null;
+  const g = gcdInt(scaled, 1000);
+  return { num: scaled / g, den: 1000 / g };
+}
+
 function vendorEncoderBackend(
   hw: HardwareCapabilities,
   vendor: GpuVendor,
@@ -496,7 +568,7 @@ function vendorEncoderBackend(
 ): VideoEncoderBackend | null {
   if (vendor === "nvidia") {
     if (hw.nvencc_available) return "nv_enc_c";
-    if (!standaloneOnly && hw.nvenc_available) return "ffmpeg_nvenc";
+    if (!standaloneOnly && isFfmpegNvencAvailable(hw)) return "ffmpeg_nvenc";
   } else if (vendor === "intel") {
     if (hw.qsvencc_available) return "qsv_enc_c";
     if (!standaloneOnly && hw.qsv_available) return "ffmpeg_qsv";
@@ -566,7 +638,7 @@ export function getPreferredEncoderBackend(
     if (hw.nvencc_available) return "nv_enc_c";
     if (hw.qsvencc_available) return "qsv_enc_c";
     if (hw.vceencc_available) return "vce_enc_c";
-    if (hw.nvenc_available) return "ffmpeg_nvenc";
+    if (isFfmpegNvencAvailable(hw)) return "ffmpeg_nvenc";
     if (hw.qsv_available) return "ffmpeg_qsv";
     if (hw.amf_available) return "ffmpeg_amf";
   }

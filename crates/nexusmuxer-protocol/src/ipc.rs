@@ -76,6 +76,12 @@ pub enum IpcMethod {
         #[serde(default)]
         target_nits: Option<u32>,
     },
+    /// Aborts an active long-running analysis request (e.g. `inspect_dynamic_hdr_stats`).
+    /// If `request_id` is `None`, signals cancellation to all active analysis operations.
+    CancelAnalysis {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
     /// Lists all available Smart Presets (built-in + user-saved custom presets).
     ListPresets,
     /// Retrieves the editable definition of a custom preset saved in `%AppData%\NexusMuxer\presets`.
@@ -237,6 +243,9 @@ pub enum IpcResult {
     DynamicHdrStats(DynamicHdrStats),
     RpuEdited(RpuEditResult),
     DynamicHdrPlotExported(DynamicHdrPlotExportResult),
+    AnalysisCancelled {
+        cancelled: bool,
+    },
     Presets(Vec<PresetInfo>),
     CustomPreset(Option<CustomPresetSpec>),
     CustomPresetSaved(PresetInfo),
@@ -639,8 +648,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.8.0".into(),
-                daemon_version: "1.1.0".into(),
+                protocol_version: "1.9.0".into(),
+                daemon_version: "1.3.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };

@@ -33,6 +33,12 @@ pub struct HardwareCapabilities {
     pub nvdec_available: bool,
     pub nvenc_available: bool,
     pub nvencc_available: bool,
+    /// True only when FFmpeg's `*_nvenc` encoders successfully initialize on the installed driver.
+    #[serde(default)]
+    pub ffmpeg_nvenc_available: bool,
+    /// Human-readable error when FFmpeg NVENC fails runtime initialization (e.g. driver/API mismatch).
+    #[serde(default)]
+    pub ffmpeg_nvenc_error: Option<String>,
     pub ffmpeg_cuda_hwaccel: bool,
     pub driver_version: Option<String>,
     // Intel Arc / QuickSync (QSV)
@@ -65,7 +71,12 @@ pub struct HardwareCapabilities {
 impl HardwareCapabilities {
     /// Returns true if any supported hardware GPU (NVIDIA, Intel, or AMD) is available.
     pub fn has_any_gpu(&self) -> bool {
-        !self.gpus.is_empty() || self.nvenc_available || self.qsv_available || self.amf_available
+        !self.gpus.is_empty()
+            || self.nvenc_available
+            || self.nvencc_available
+            || self.ffmpeg_nvenc_available
+            || self.qsv_available
+            || self.amf_available
     }
 
     /// Selects the preferred FFmpeg `-hwaccel` backend for automatic black-bar detection.
@@ -155,7 +166,7 @@ impl HardwareCapabilities {
             GpuVendor::Nvidia => {
                 if self.nvencc_available {
                     Some(VideoEncoderBackend::NvEncC)
-                } else if !standalone_only && self.nvenc_available {
+                } else if !standalone_only && self.ffmpeg_nvenc_available {
                     Some(VideoEncoderBackend::FfmpegNvenc)
                 } else {
                     None
@@ -221,7 +232,7 @@ impl HardwareCapabilities {
             Some(VideoEncoderBackend::QsvEncC)
         } else if self.vceencc_available {
             Some(VideoEncoderBackend::VceEncC)
-        } else if self.nvenc_available {
+        } else if self.ffmpeg_nvenc_available {
             Some(VideoEncoderBackend::FfmpegNvenc)
         } else if self.qsv_available {
             Some(VideoEncoderBackend::FfmpegQsv)
@@ -509,5 +520,29 @@ mod tests {
 
         assert_eq!(caps.preferred_crop_hwaccel_for(Some("av1"), Some(8)), None);
         assert_eq!(caps.preferred_crop_hwaccel_for(Some("hevc"), Some(10)), Some("cuda"));
+    }
+
+    #[test]
+    fn preferred_encoder_requires_ffmpeg_nvenc_available_not_only_nvenc_available() {
+        let incompatible = HardwareCapabilities {
+            nvenc_available: true,
+            nvencc_available: false,
+            ffmpeg_nvenc_available: false,
+            gpus: vec![rtx_2060()],
+            ..Default::default()
+        };
+        assert_eq!(
+            incompatible.preferred_encoder_for(TargetVideoCodec::Hevc, 10, false),
+            None
+        );
+
+        let compatible = HardwareCapabilities {
+            ffmpeg_nvenc_available: true,
+            ..incompatible
+        };
+        assert_eq!(
+            compatible.preferred_encoder_for(TargetVideoCodec::Hevc, 10, false),
+            Some((VideoEncoderBackend::FfmpegNvenc, Some(0)))
+        );
     }
 }

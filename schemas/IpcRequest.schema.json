@@ -275,6 +275,34 @@
       }
     },
     {
+      "description": "Aborts an active long-running analysis request (e.g. `inspect_dynamic_hdr_stats`). If `request_id` is `None`, signals cancellation to all active analysis operations.",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "cancel_analysis"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "request_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "description": "Lists all available Smart Presets (built-in + user-saved custom presets).",
       "type": "object",
       "required": [
@@ -2824,6 +2852,15 @@
             "crop": {
               "$ref": "#/definitions/VideoCropMode"
             },
+            "fps_mode": {
+              "description": "How `target_fps` affects video duration and companion tracks (defaults to `keep_duration`).",
+              "default": "keep_duration",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/VideoFpsChangeMode"
+                }
+              ]
+            },
             "gpu_device_id": {
               "description": "GPU device index (vendor-native: 0-based for NVIDIA/AMD, 1-based for Intel QSVEncC; None = auto/default).",
               "type": [
@@ -2841,6 +2878,11 @@
               "enum": [
                 "transcode_video"
               ]
+            },
+            "preserve_audio_pitch": {
+              "description": "When `fps_mode == ChangeDuration`, preserves original audio pitch via FFmpeg `rubberband` when auto-recalibrating companion audio tracks (if false, uses `asetrate` + `libsoxr`).",
+              "default": true,
+              "type": "boolean"
             },
             "preset": {
               "description": "Encoder quality preset (e.g. \"P6\" for NVENC, \"higher\" for QSVEncC, \"slow\" for VCEEncC).",
@@ -2877,6 +2919,18 @@
               ],
               "maxItems": 2,
               "minItems": 2
+            },
+            "target_fps": {
+              "description": "Optional target frame rate change during GPU video transcoding.",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Rational"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         },
@@ -3183,6 +3237,25 @@
           "type": "string",
           "enum": [
             "ffmpeg_amf"
+          ]
+        }
+      ]
+    },
+    "VideoFpsChangeMode": {
+      "description": "Controls how a `target_fps` change during GPU video transcoding behaves.",
+      "oneOf": [
+        {
+          "description": "Keep original video duration fixed by resampling frames (CFR duplicate/drop). Companion audio, subtitle, and chapter tracks remain unmodified.",
+          "type": "string",
+          "enum": [
+            "keep_duration"
+          ]
+        },
+        {
+          "description": "Preserve every original frame 1:1 and change playback speed/duration (`new_duration = old_duration * source_fps / target_fps`). Companion tracks (audio, subtitles, chapters) from the same source input are automatically recalibrated to match the new video duration.",
+          "type": "string",
+          "enum": [
+            "change_duration"
           ]
         }
       ]

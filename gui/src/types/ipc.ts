@@ -12,6 +12,7 @@ import type {
   JobOutputMode,
   JobSpec,
   MediaGraph,
+  Rational,
   TargetAudioCodec,
   TargetSubtitleFormat,
   TargetVideoCodec,
@@ -21,6 +22,7 @@ import type {
   ValidationReport,
   VideoCropMode,
   VideoEncoderBackend,
+  VideoFpsChangeMode,
   VideoHdrEncodeMode,
   VideoRateControl,
 } from "./protocol.generated";
@@ -240,6 +242,9 @@ export type NormalizedTrackAction =
       hdr_mode: VideoHdrEncodeMode;
       crop: VideoCropMode;
       resize?: [number, number] | null;
+      target_fps?: Rational | null;
+      fps_mode?: VideoFpsChangeMode;
+      preserve_audio_pitch?: boolean;
     }
   | {
       op: "transcode_audio";

@@ -426,6 +426,32 @@ pub struct VideoTranscodeSpec {
     pub crop: VideoCropMode,
     /// Optional GPU scaling (width, height), e.g. 1920x1080.
     pub resize: Option<(u32, u32)>,
+    /// Optional target frame rate change during GPU video transcoding.
+    #[serde(default)]
+    pub target_fps: Option<Rational>,
+    /// How `target_fps` affects video duration and companion tracks (defaults to `keep_duration`).
+    #[serde(default)]
+    pub fps_mode: VideoFpsChangeMode,
+    /// When `fps_mode == ChangeDuration`, preserves original audio pitch via FFmpeg `rubberband`
+    /// when auto-recalibrating companion audio tracks (if false, uses `asetrate` + `libsoxr`).
+    #[serde(default = "default_true")]
+    pub preserve_audio_pitch: bool,
+}
+
+/// Controls how a `target_fps` change during GPU video transcoding behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VideoFpsChangeMode {
+    /// Keep original video duration fixed by resampling frames (CFR duplicate/drop).
+    /// Companion audio, subtitle, and chapter tracks remain unmodified.
+    #[default]
+    KeepDuration,
+    /// Preserve every original frame 1:1 and change playback speed/duration
+    /// (`new_duration = old_duration * source_fps / target_fps`).
+    /// Companion tracks (audio, subtitles, chapters) from the same source input
+    /// are automatically recalibrated to match the new video duration.
+    ChangeDuration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

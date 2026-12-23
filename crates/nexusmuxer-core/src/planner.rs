@@ -9,7 +9,7 @@ use nexusmuxer_protocol::{
     MediaGraph, NodeResource, Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec,
     TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction,
     TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
-    VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
+    VideoFpsChangeMode, VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,7 +100,152 @@ struct PreparedTrack {
     is_forced: Option<bool>,
     delay_ms: Option<i64>,
     frame_rate: Option<Rational>,
+    /// Optional MKV/WebM `--sync` timestamp stretch factor `(num, den)` applied for FPS speed changes.
+    timestamp_scale: Option<(u64, u64)>,
     is_copy_from_source: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InputSpeedRecalibration {
+    #[allow(dead_code)]
+    source_fps: Rational,
+    #[allow(dead_code)]
+    target_fps: Rational,
+    /// Playback speed multiplier (`target_fps / source_fps`, e.g. `2.0` for 24 -> 48 fps).
+    speed_factor: f64,
+    /// Exact reduced duration/timestamp multiplier numerator (`source_fps / target_fps`).
+    duration_scale_num: u64,
+    /// Exact reduced duration/timestamp multiplier denominator (`source_fps / target_fps`).
+    duration_scale_den: u64,
+    preserve_audio_pitch: bool,
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn compute_input_recalibration(
+    source_fps: Rational,
+    target_fps: Rational,
+    preserve_audio_pitch: bool,
+) -> Option<InputSpeedRecalibration> {
+    if source_fps.num == 0 || source_fps.den == 0 || target_fps.num == 0 || target_fps.den == 0 {
+        return None;
+    }
+    let speed_factor = (target_fps.num as f64 * source_fps.den as f64)
+        / (target_fps.den as f64 * source_fps.num as f64);
+    if !speed_factor.is_finite() || speed_factor <= 0.0 || (speed_factor - 1.0).abs() < 1e-6 {
+        return None;
+    }
+    let raw_num = (source_fps.num as u128) * (target_fps.den as u128);
+    let raw_den = (source_fps.den as u128) * (target_fps.num as u128);
+    let g = gcd_u128(raw_num, raw_den);
+    let (red_num, red_den) = (raw_num / g, raw_den / g);
+    let (duration_scale_num, duration_scale_den) =
+        if red_num <= u64::MAX as u128 && red_den <= u64::MAX as u128 {
+            (red_num as u64, red_den as u64)
+        } else {
+            let scale = 1.0 / speed_factor;
+            ((scale * 1_000_000.0).round().max(1.0) as u64, 1_000_000u64)
+        };
+    Some(InputSpeedRecalibration {
+        source_fps,
+        target_fps,
+        speed_factor,
+        duration_scale_num,
+        duration_scale_den,
+        preserve_audio_pitch,
+    })
+}
+
+fn scale_duration_ms(ms: u64, recal: InputSpeedRecalibration) -> u64 {
+    let scale = recal.duration_scale_num as f64 / recal.duration_scale_den as f64;
+    ((ms as f64) * scale).round().max(1.0) as u64
+}
+
+fn scale_delay_ms(delay_ms: i64, recal: InputSpeedRecalibration) -> i64 {
+    let scale = recal.duration_scale_num as f64 / recal.duration_scale_den as f64;
+    ((delay_ms as f64) * scale).round() as i64
+}
+
+fn auto_recal_audio_spec(
+    track: &Track,
+    target_container: Option<ContainerFormat>,
+    recal: InputSpeedRecalibration,
+) -> AudioTranscodeSpec {
+    let low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
+    let (ch, is_lossless, detail_br) = match &track.details {
+        TrackDetails::Audio(a) => (if a.channels == 0 { 2 } else { a.channels }, a.is_lossless, None::<u64>),
+        _ => (2, false, None),
+    };
+    let src_kbps = detail_br
+        .or(track.bitrate_bps)
+        .map(|bps| (bps as f64 / 1000.0).round() as u32)
+        .filter(|&k| k > 0);
+    let is_multich = ch > 2;
+
+    let (target_codec, bitrate_kbps, channels) = if target_container == Some(ContainerFormat::WebM) {
+        (TargetAudioCodec::Opus, Some(if is_multich { 384 } else { 192 }), None)
+    } else if is_lossless
+        || low.contains("flac")
+        || low.contains("pcm")
+        || low.contains("lpcm")
+        || low.contains("wav")
+        || low.contains("truehd")
+        || low.contains("mlp")
+        || low.contains("alac")
+    {
+        if matches!(target_container, None | Some(ContainerFormat::Matroska)) {
+            (TargetAudioCodec::Flac, None, None)
+        } else {
+            (TargetAudioCodec::Eac3, Some(if is_multich { 1536 } else { 384 }), None)
+        }
+    } else if (low.contains("ac3") || low.contains("ac-3"))
+        && !low.contains("eac3")
+        && !low.contains("e-ac-3")
+        && !low.contains("ac3+")
+    {
+        let br = src_kbps
+            .map(|k| k.clamp(128, 640))
+            .unwrap_or(if is_multich { 448 } else { 192 });
+        (TargetAudioCodec::Ac3, Some(br), Some(ch.min(6)))
+    } else if low.contains("eac3") || low.contains("e-ac-3") || low.contains("dts") {
+        let br = src_kbps
+            .map(|k| k.clamp(192, 1536))
+            .unwrap_or(if is_multich { 1024 } else { 384 });
+        (TargetAudioCodec::Eac3, Some(br), None)
+    } else if low.contains("aac") {
+        let br = src_kbps
+            .map(|k| k.clamp(128, 512))
+            .unwrap_or(if is_multich { 384 } else { 256 });
+        (TargetAudioCodec::Aac, Some(br), None)
+    } else if low.contains("opus") || low.contains("vorbis") {
+        if matches!(target_container, Some(ContainerFormat::MpegTs | ContainerFormat::M2ts)) {
+            (TargetAudioCodec::Aac, Some(if is_multich { 384 } else { 256 }), None)
+        } else {
+            (TargetAudioCodec::Opus, Some(if is_multich { 384 } else { 192 }), None)
+        }
+    } else {
+        (TargetAudioCodec::Eac3, Some(if is_multich { 1024 } else { 384 }), None)
+    };
+
+    AudioTranscodeSpec {
+        target_codec,
+        bitrate_kbps,
+        channels,
+        sample_rate_hz: None,
+        speed_conversion: Some(nexusmuxer_protocol::AudioSpeedConversion {
+            mode: SpeedConversionPreset::CustomFactor {
+                factor: recal.speed_factor,
+            },
+            preserve_pitch: recal.preserve_audio_pitch,
+        }),
+    }
 }
 
 /// Returns `true` when an MP4/MOV mux job outputs a Dolby Vision video stream and therefore
@@ -200,7 +345,43 @@ impl JobPlanner {
             extracted_raw_cache: HashMap::new(),
             mkv_track_demux_meta: HashMap::new(),
             reserved_demux_outputs: HashSet::new(),
+            input_recalibrations: HashMap::new(),
         };
+
+        // Pre-scan inputs for active GPU video transcodes requesting ChangeDuration FPS speed change.
+        for op in &spec.track_ops {
+            let TrackAction::TranscodeVideo(vspec) = &op.action else {
+                continue;
+            };
+            if vspec.fps_mode != VideoFpsChangeMode::ChangeDuration {
+                continue;
+            }
+            let Some(target_fps) = vspec.target_fps else {
+                continue;
+            };
+            let Some(track) = graphs
+                .get(op.source_input_index)
+                .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+            else {
+                continue;
+            };
+            let source_fps_opt = match &track.details {
+                TrackDetails::Video(v) => v
+                    .frame_rate
+                    .filter(|r| crate::inspector::is_sane_video_fps(*r)),
+                _ => None,
+            }
+            .or(op.frame_rate_override);
+            if let Some(src_fps) = source_fps_opt {
+                if let Some(recal) =
+                    compute_input_recalibration(src_fps, target_fps, vspec.preserve_audio_pitch)
+                {
+                    builder
+                        .input_recalibrations
+                        .insert(op.source_input_index, recal);
+                }
+            }
+        }
 
         let is_demux_mode = matches!(spec.output, JobOutputMode::Demux { .. });
         let use_mp4box = matches!(
@@ -394,6 +575,8 @@ struct PlanBuilder<'a> {
     mkv_track_demux_meta: HashMap<String, MkvTrackDemuxMeta>,
     /// Tracks already-claimed demux output paths within the same job to avoid collisions.
     reserved_demux_outputs: HashSet<String>,
+    /// Per-input speed/duration recalibrations triggered by GPU video FPS changes (`ChangeDuration`).
+    input_recalibrations: HashMap<usize, InputSpeedRecalibration>,
 }
 
 impl<'a> PlanBuilder<'a> {
@@ -733,12 +916,33 @@ impl<'a> PlanBuilder<'a> {
             TrackDetails::Video(v) => v.frame_rate,
             _ => None,
         });
+        let recal_opt = self
+            .input_recalibrations
+            .get(&op.source_input_index)
+            .copied();
+        let is_mkv_output = matches!(
+            self.spec.output,
+            JobOutputMode::Mux {
+                target_container: ContainerFormat::Matroska | ContainerFormat::WebM,
+                ..
+            }
+        );
+        let target_container_opt = match &self.spec.output {
+            JobOutputMode::Mux {
+                target_container, ..
+            } => Some(*target_container),
+            _ => None,
+        };
 
         match &op.action {
             TrackAction::Drop => Ok(None),
 
             TrackAction::Copy => {
                 if track.kind == TrackKind::Chapters {
+                    let chap_delay = match (op.delay_ms_override, recal_opt) {
+                        (Some(d), Some(recal)) => Some(scale_delay_ms(d, recal)),
+                        (d, _) => d,
+                    };
                     if is_demux_mode {
                         let out_dir = match &self.spec.output {
                             JobOutputMode::Demux { output_dir, .. } => output_dir.clone(),
@@ -838,10 +1042,111 @@ impl<'a> PlanBuilder<'a> {
                         title: effective_title,
                         is_default: None,
                         is_forced: None,
-                        delay_ms: op.delay_ms_override,
+                        delay_ms: chap_delay,
                         frame_rate: None,
+                        timestamp_scale: None,
                         is_copy_from_source: graph.container.is_container(),
                     }));
+                }
+
+                if track.kind == TrackKind::Audio {
+                    if let Some(recal) = recal_opt {
+                        let auto_spec = auto_recal_audio_spec(track, target_container_opt, recal);
+                        let (out_path, deps, codec_hint) = self.plan_audio_transcode(
+                            op_idx,
+                            op,
+                            graph,
+                            track,
+                            &auto_spec,
+                            is_demux_mode,
+                            Some(recal),
+                        )?;
+                        self.warnings.push(format!(
+                            "Audio track #{} ({}) automatically re-encoded to {:?} at {:.5}x speed ({}) to match video FPS change.",
+                            track.index,
+                            track.codec_name,
+                            auto_spec.target_codec,
+                            recal.speed_factor,
+                            if recal.preserve_audio_pitch {
+                                "pitch preserved"
+                            } else {
+                                "pitch shifted"
+                            }
+                        ));
+                        return Ok(Some(PreparedTrack {
+                            source_input_index: op.source_input_index,
+                            source_track_index: track.index,
+                            kind: TrackKind::Audio,
+                            codec_hint,
+                            standalone_file: Some(out_path),
+                            original_container_tid: None,
+                            ffprobe_stream_index: None,
+                            depends_on: deps,
+                            language: effective_lang,
+                            title: effective_title,
+                            is_default: op.set_default.or(Some(track.is_default)),
+                            is_forced: op.set_forced,
+                            delay_ms: op.delay_ms_override.map(|d| scale_delay_ms(d, recal)),
+                            frame_rate: None,
+                            timestamp_scale: None,
+                            is_copy_from_source: false,
+                        }));
+                    }
+                }
+
+                let sub_ts_scale = if track.kind == TrackKind::Subtitle && is_mkv_output {
+                    recal_opt.map(|r| (r.duration_scale_num, r.duration_scale_den))
+                } else {
+                    None
+                };
+                let effective_delay = if track.kind == TrackKind::Subtitle {
+                    match (op.delay_ms_override, recal_opt) {
+                        (Some(d), Some(r)) => Some(scale_delay_ms(d, r)),
+                        (d, _) => d,
+                    }
+                } else {
+                    op.delay_ms_override
+                };
+
+                if track.kind == TrackKind::Subtitle && !is_mkv_output {
+                    if let Some(recal) = recal_opt {
+                        let is_graphical = matches!(
+                            &track.details,
+                            TrackDetails::Subtitle(s) if s.is_graphical
+                        );
+                        if !is_graphical {
+                            let (out_path, deps, codec_hint) = self.plan_subtitle_retime(
+                                op_idx,
+                                op,
+                                track,
+                                recal,
+                                is_demux_mode,
+                            )?;
+                            return Ok(Some(PreparedTrack {
+                                source_input_index: op.source_input_index,
+                                source_track_index: track.index,
+                                kind: TrackKind::Subtitle,
+                                codec_hint,
+                                standalone_file: Some(out_path),
+                                original_container_tid: None,
+                                ffprobe_stream_index: None,
+                                depends_on: deps,
+                                language: effective_lang,
+                                title: effective_title,
+                                is_default: op.set_default.or(Some(track.is_default)),
+                                is_forced: op.set_forced.or(Some(track.is_forced)),
+                                delay_ms: effective_delay,
+                                frame_rate: None,
+                                timestamp_scale: None,
+                                is_copy_from_source: false,
+                            }));
+                        } else {
+                            self.warnings.push(format!(
+                                "Subtitle track #{} ({}) is graphical and cannot be retimed outside Matroska/WebM without OCR; keeping original timestamps.",
+                                track.index, track.codec_name
+                            ));
+                        }
+                    }
                 }
 
                 if is_demux_mode {
@@ -865,8 +1170,9 @@ impl<'a> PlanBuilder<'a> {
                         title: effective_title,
                         is_default: op.set_default,
                         is_forced: op.set_forced,
-                        delay_ms: op.delay_ms_override,
+                        delay_ms: effective_delay,
                         frame_rate: effective_fps,
+                        timestamp_scale: sub_ts_scale,
                         is_copy_from_source: false,
                     }));
                 }
@@ -887,8 +1193,9 @@ impl<'a> PlanBuilder<'a> {
                         title: effective_title,
                         is_default: op.set_default,
                         is_forced: op.set_forced,
-                        delay_ms: op.delay_ms_override,
+                        delay_ms: effective_delay,
                         frame_rate: effective_fps,
+                        timestamp_scale: sub_ts_scale,
                         is_copy_from_source: false,
                     }));
                 }
@@ -912,8 +1219,9 @@ impl<'a> PlanBuilder<'a> {
                     title: effective_title,
                     is_default: op.set_default,
                     is_forced: op.set_forced,
-                    delay_ms: op.delay_ms_override,
+                    delay_ms: effective_delay,
                     frame_rate: effective_fps,
+                    timestamp_scale: sub_ts_scale,
                     is_copy_from_source: true,
                 }))
             }
@@ -961,6 +1269,7 @@ impl<'a> PlanBuilder<'a> {
                     is_forced: op.set_forced,
                     delay_ms: op.delay_ms_override,
                     frame_rate: effective_fps,
+                    timestamp_scale: None,
                     is_copy_from_source: false,
                 }))
             }
@@ -974,6 +1283,7 @@ impl<'a> PlanBuilder<'a> {
                     vspec,
                     is_demux_mode,
                 )?;
+                let video_fps = vspec.target_fps.or(effective_fps);
                 Ok(Some(PreparedTrack {
                     source_input_index: op.source_input_index,
                     source_track_index: track.index,
@@ -988,19 +1298,45 @@ impl<'a> PlanBuilder<'a> {
                     is_default: op.set_default.or(Some(track.is_default)),
                     is_forced: op.set_forced,
                     delay_ms: op.delay_ms_override,
-                    frame_rate: effective_fps,
+                    frame_rate: video_fps,
+                    timestamp_scale: None,
                     is_copy_from_source: false,
                 }))
             }
 
             TrackAction::TranscodeAudio(aspec) => {
+                let (effective_aspec, applied_recal, effective_delay) = if let Some(recal) = recal_opt {
+                    if aspec.speed_conversion.is_none() {
+                        let mut cloned = aspec.clone();
+                        cloned.speed_conversion = Some(nexusmuxer_protocol::AudioSpeedConversion {
+                            mode: SpeedConversionPreset::CustomFactor {
+                                factor: recal.speed_factor,
+                            },
+                            preserve_pitch: recal.preserve_audio_pitch,
+                        });
+                        (
+                            std::borrow::Cow::Owned(cloned),
+                            Some(recal),
+                            op.delay_ms_override.map(|d| scale_delay_ms(d, recal)),
+                        )
+                    } else {
+                        self.warnings.push(format!(
+                            "Audio track #{} already defines a manual speed conversion; skipping automatic video FPS speed recalibration.",
+                            track.index
+                        ));
+                        (std::borrow::Cow::Borrowed(aspec), None, op.delay_ms_override)
+                    }
+                } else {
+                    (std::borrow::Cow::Borrowed(aspec), None, op.delay_ms_override)
+                };
                 let (out_path, deps, codec_hint) = self.plan_audio_transcode(
                     op_idx,
                     op,
                     graph,
                     track,
-                    aspec,
+                    effective_aspec.as_ref(),
                     is_demux_mode,
+                    applied_recal,
                 )?;
                 Ok(Some(PreparedTrack {
                     source_input_index: op.source_input_index,
@@ -1015,13 +1351,56 @@ impl<'a> PlanBuilder<'a> {
                     title: effective_title,
                     is_default: op.set_default.or(Some(track.is_default)),
                     is_forced: op.set_forced,
-                    delay_ms: op.delay_ms_override,
+                    delay_ms: effective_delay,
                     frame_rate: None,
+                    timestamp_scale: None,
                     is_copy_from_source: false,
                 }))
             }
 
             TrackAction::ExtractAudioCore => {
+                if let Some(recal) = recal_opt {
+                    let auto_spec = auto_recal_audio_spec(track, target_container_opt, recal);
+                    let (out_path, deps, codec_hint) = self.plan_audio_transcode(
+                        op_idx,
+                        op,
+                        graph,
+                        track,
+                        &auto_spec,
+                        is_demux_mode,
+                        Some(recal),
+                    )?;
+                    self.warnings.push(format!(
+                        "Audio track #{} ({}) automatically re-encoded to {:?} at {:.5}x speed ({}) instead of core extraction to match video FPS change.",
+                        track.index,
+                        track.codec_name,
+                        auto_spec.target_codec,
+                        recal.speed_factor,
+                        if recal.preserve_audio_pitch {
+                            "pitch preserved"
+                        } else {
+                            "pitch shifted"
+                        }
+                    ));
+                    return Ok(Some(PreparedTrack {
+                        source_input_index: op.source_input_index,
+                        source_track_index: track.index,
+                        kind: TrackKind::Audio,
+                        codec_hint,
+                        standalone_file: Some(out_path),
+                        original_container_tid: None,
+                        ffprobe_stream_index: None,
+                        depends_on: deps,
+                        language: effective_lang,
+                        title: effective_title,
+                        is_default: op.set_default.or(Some(track.is_default)),
+                        is_forced: op.set_forced,
+                        delay_ms: op.delay_ms_override.map(|d| scale_delay_ms(d, recal)),
+                        frame_rate: None,
+                        timestamp_scale: None,
+                        is_copy_from_source: false,
+                    }));
+                }
                 let (out_path, deps, codec_hint) =
                     self.plan_extract_audio_core(op_idx, op, graph, track, is_demux_mode)?;
                 Ok(Some(PreparedTrack {
@@ -1039,13 +1418,24 @@ impl<'a> PlanBuilder<'a> {
                     is_forced: op.set_forced,
                     delay_ms: op.delay_ms_override,
                     frame_rate: None,
+                    timestamp_scale: None,
                     is_copy_from_source: false,
                 }))
             }
 
             TrackAction::OcrSubtitle(ocr) => {
+                let seconv_recal = if is_mkv_output { None } else { recal_opt };
+                let sub_ts_scale = if is_mkv_output {
+                    recal_opt.map(|r| (r.duration_scale_num, r.duration_scale_den))
+                } else {
+                    None
+                };
+                let effective_delay = match (op.delay_ms_override, recal_opt) {
+                    (Some(d), Some(r)) => Some(scale_delay_ms(d, r)),
+                    (d, _) => d,
+                };
                 let (out_path, deps, codec_hint) =
-                    self.plan_subtitle_ocr(op_idx, op, track, ocr, is_demux_mode)?;
+                    self.plan_subtitle_ocr(op_idx, op, track, ocr, is_demux_mode, seconv_recal)?;
                 Ok(Some(PreparedTrack {
                     source_input_index: op.source_input_index,
                     source_track_index: track.index,
@@ -1059,8 +1449,9 @@ impl<'a> PlanBuilder<'a> {
                     title: effective_title,
                     is_default: op.set_default.or(Some(track.is_default)),
                     is_forced: op.set_forced.or(Some(track.is_forced)),
-                    delay_ms: op.delay_ms_override,
+                    delay_ms: effective_delay,
                     frame_rate: None,
+                    timestamp_scale: sub_ts_scale,
                     is_copy_from_source: false,
                 }))
             }
@@ -3424,6 +3815,17 @@ impl<'a> PlanBuilder<'a> {
             TargetVideoCodec::Av1 => "ivf",
             TargetVideoCodec::H264 => "h264",
         };
+        let node_duration_hint_ms = if vspec.fps_mode == VideoFpsChangeMode::ChangeDuration {
+            match (
+                graph.duration_ms,
+                self.input_recalibrations.get(&op.source_input_index),
+            ) {
+                (Some(d), Some(recal)) => Some(scale_duration_ms(d, *recal)),
+                (d, _) => d,
+            }
+        } else {
+            graph.duration_ms
+        };
 
         match vspec.backend {
             VideoEncoderBackend::NvEncC => {
@@ -3471,6 +3873,8 @@ impl<'a> PlanBuilder<'a> {
                     &mut args,
                     resolved_crop,
                     vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
                     vspec.hdr_mode,
                     rpu_path_opt,
                     hdr10plus_path_opt,
@@ -3493,7 +3897,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -3549,6 +3953,8 @@ impl<'a> PlanBuilder<'a> {
                     &mut args,
                     resolved_crop,
                     vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
                     vspec.hdr_mode,
                     rpu_path_opt,
                     hdr10plus_path_opt,
@@ -3571,7 +3977,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -3624,6 +4030,8 @@ impl<'a> PlanBuilder<'a> {
                     &mut args,
                     resolved_crop,
                     vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
                     vspec.hdr_mode,
                     rpu_path_opt,
                     hdr10plus_path_opt,
@@ -3646,7 +4054,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -3661,7 +4069,12 @@ impl<'a> PlanBuilder<'a> {
                     TargetVideoCodec::H264 => "h264_nvenc",
                 };
 
-                let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
+                let vfilters = build_ffmpeg_video_filters(
+                    resolved_crop,
+                    vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
                 let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
                 let zero_copy_cuda = target_can_hw_decode
                     && vfilters.is_empty()
@@ -3712,11 +4125,18 @@ impl<'a> PlanBuilder<'a> {
                     graph.path.display().to_string(),
                     "-map".into(),
                     format!("0:{stream_idx}"),
+                    "-map_metadata".into(),
+                    "-1".into(),
                     "-an".into(),
                     "-sn".into(),
                     "-dn".into(),
                     "-c:v".into(),
                     enc_name.into(),
+                ]);
+                if let Some(gpu_id) = vspec.gpu_device_id {
+                    args.extend(["-gpu".into(), gpu_id.to_string()]);
+                }
+                args.extend([
                     "-preset".into(),
                     vspec
                         .preset
@@ -3753,6 +4173,12 @@ impl<'a> PlanBuilder<'a> {
                 if !vfilters.is_empty() {
                     args.extend(["-vf".into(), vfilters.join(",")]);
                 }
+                append_ffmpeg_fps_output_args(
+                    &mut args,
+                    vspec.codec,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
 
                 args.extend(["-f".into(), mux_fmt.into(), out_part.display().to_string()]);
 
@@ -3772,7 +4198,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -3787,7 +4213,12 @@ impl<'a> PlanBuilder<'a> {
                     TargetVideoCodec::H264 => "h264_qsv",
                 };
 
-                let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
+                let vfilters = build_ffmpeg_video_filters(
+                    resolved_crop,
+                    vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
                 let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
                 let zero_copy_qsv = target_can_hw_decode
                     && vfilters.is_empty()
@@ -3837,6 +4268,8 @@ impl<'a> PlanBuilder<'a> {
                     graph.path.display().to_string(),
                     "-map".into(),
                     format!("0:{stream_idx}"),
+                    "-map_metadata".into(),
+                    "-1".into(),
                     "-an".into(),
                     "-sn".into(),
                     "-dn".into(),
@@ -3868,6 +4301,12 @@ impl<'a> PlanBuilder<'a> {
                 if !vfilters.is_empty() {
                     args.extend(["-vf".into(), vfilters.join(",")]);
                 }
+                append_ffmpeg_fps_output_args(
+                    &mut args,
+                    vspec.codec,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
 
                 args.extend(["-f".into(), mux_fmt.into(), out_part.display().to_string()]);
 
@@ -3887,7 +4326,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -3902,7 +4341,12 @@ impl<'a> PlanBuilder<'a> {
                     TargetVideoCodec::H264 => "h264_amf",
                 };
 
-                let vfilters = build_ffmpeg_video_filters(resolved_crop, vspec.resize);
+                let vfilters = build_ffmpeg_video_filters(
+                    resolved_crop,
+                    vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
                 let source_bit_depth = source_bit_depth_opt.unwrap_or(8);
                 let zero_copy_d3d11 = target_can_hw_decode
                     && vfilters.is_empty()
@@ -3954,6 +4398,8 @@ impl<'a> PlanBuilder<'a> {
                     graph.path.display().to_string(),
                     "-map".into(),
                     format!("0:{stream_idx}"),
+                    "-map_metadata".into(),
+                    "-1".into(),
                     "-an".into(),
                     "-sn".into(),
                     "-dn".into(),
@@ -4001,6 +4447,12 @@ impl<'a> PlanBuilder<'a> {
                 if !vfilters.is_empty() {
                     args.extend(["-vf".into(), vfilters.join(",")]);
                 }
+                append_ffmpeg_fps_output_args(
+                    &mut args,
+                    vspec.codec,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
 
                 args.extend(["-f".into(), mux_fmt.into(), out_part.display().to_string()]);
 
@@ -4020,7 +4472,7 @@ impl<'a> PlanBuilder<'a> {
                     depends_on: deps,
                     expected_outputs: vec![out_path.clone()],
                     atomic_commits: vec![(out_part, out_path.clone())],
-                    duration_hint_ms: graph.duration_ms,
+                    duration_hint_ms: node_duration_hint_ms,
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
@@ -4036,6 +4488,7 @@ impl<'a> PlanBuilder<'a> {
         track: &Track,
         aspec: &AudioTranscodeSpec,
         is_demux_mode: bool,
+        recal_opt: Option<InputSpeedRecalibration>,
     ) -> Result<(PathBuf, Vec<String>, String), PlanError> {
         let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
         let stream_idx = track.ffprobe_stream_index.unwrap_or(track.index);
@@ -4122,6 +4575,13 @@ impl<'a> PlanBuilder<'a> {
             args.push(out_part.display().to_string());
 
             let n_enc = format!("audio_speed_transcode_op{op_idx}");
+            let scaled_hint_ms = match (graph.duration_ms, recal_opt) {
+                (Some(d), Some(recal)) => Some(scale_duration_ms(d, recal)),
+                (Some(d), None) if factor.is_finite() && factor > 0.0 => {
+                    Some(((d as f64) / factor).round().max(1.0) as u64)
+                }
+                (d, _) => d,
+            };
             self.nodes.push(ExecutableNode {
                 id: n_enc.clone(),
                 label: format!(
@@ -4137,7 +4597,7 @@ impl<'a> PlanBuilder<'a> {
                 depends_on: Vec::new(),
                 expected_outputs: vec![out_path.clone()],
                 atomic_commits: vec![(out_part, out_path.clone())],
-                duration_hint_ms: graph.duration_ms,
+                duration_hint_ms: scaled_hint_ms,
             });
 
             Ok((out_path, vec![n_enc], codec_hint))
@@ -4264,6 +4724,74 @@ impl<'a> PlanBuilder<'a> {
         Ok((out_path, vec![n_id], codec_hint))
     }
 
+    fn plan_subtitle_retime(
+        &mut self,
+        op_idx: usize,
+        op: &TrackOperation,
+        track: &Track,
+        recal: InputSpeedRecalibration,
+        is_demux_mode: bool,
+    ) -> Result<(PathBuf, Vec<String>, String), PlanError> {
+        let seconv_bin = self.tool(ToolKind::SubtitleEdit)?;
+        let (ext, se_fmt, codec_hint) = match &track.details {
+            TrackDetails::Subtitle(s) if s.format == SubtitleFormat::Ass => {
+                ("ass", "AdvancedSubStationAlpha", "S_TEXT/ASS".to_string())
+            }
+            TrackDetails::Subtitle(s) if s.format == SubtitleFormat::WebVtt => {
+                ("vtt", "WebVTT", "S_TEXT/WEBVTT".to_string())
+            }
+            _ => ("srt", "SubRip", "S_TEXT/UTF8".to_string()),
+        };
+
+        let retime_stage_dir = self.workspace.join(format!("sub_retime_op{op_idx}"));
+        let src_ext = elementary_extension_for_track(track);
+        let staged_input = retime_stage_dir.join(format!("sub_op{op_idx}.{src_ext}"));
+        let (demux_dep, extracted_path) = self.ensure_raw_extracted(
+            op.source_input_index,
+            op.source_track_index,
+            Some(staged_input),
+        )?;
+
+        let out_stage_dir = retime_stage_dir.join("out");
+        let seconv_produced = out_stage_dir.join(format!("sub_op{op_idx}.{ext}"));
+        let final_out = if is_demux_mode {
+            self.demux_target_path(op, track, ext)
+        } else {
+            self.workspace.join(format!("sub_retimed_op{op_idx}.{ext}"))
+        };
+
+        let speed_pct = recal.speed_factor * 100.0;
+        let args = vec![
+            extracted_path.display().to_string(),
+            se_fmt.into(),
+            format!("--change-speed:{speed_pct:.6}"),
+            format!("--output-folder:{}", out_stage_dir.display()),
+            "--overwrite".into(),
+            "--no-language-suffix".into(),
+        ];
+
+        let n_retime = format!("subtitle_retime_op{op_idx}");
+        self.nodes.push(ExecutableNode {
+            id: n_retime.clone(),
+            label: format!(
+                "Retime subtitle track #{} ({:.3}x) -> .{ext} (seconv)",
+                track.index, recal.speed_factor
+            ),
+            tool: ToolKind::SubtitleEdit,
+            resource: NodeResource::CpuIo,
+            program: seconv_bin,
+            args,
+            working_dir: None,
+            pipe_producer: None,
+            depends_on: demux_dep.into_iter().collect(),
+            expected_outputs: vec![final_out.clone()],
+            atomic_commits: vec![(seconv_produced, final_out.clone())],
+            duration_hint_ms: None,
+        });
+
+        Ok((final_out, vec![n_retime], codec_hint))
+    }
+
     fn plan_subtitle_ocr(
         &mut self,
         op_idx: usize,
@@ -4271,6 +4799,7 @@ impl<'a> PlanBuilder<'a> {
         track: &Track,
         ocr: &SubtitleOcrSpec,
         is_demux_mode: bool,
+        recal_opt: Option<InputSpeedRecalibration>,
     ) -> Result<(PathBuf, Vec<String>, String), PlanError> {
         let seconv_bin = self.tool(ToolKind::SubtitleEdit)?;
 
@@ -4365,6 +4894,9 @@ impl<'a> PlanBuilder<'a> {
             if let Some(lang) = &resolved_lang {
                 args.push(format!("--fce-language:{lang}"));
             }
+        }
+        if let Some(recal) = recal_opt {
+            args.push(format!("--change-speed:{:.6}", recal.speed_factor * 100.0));
         }
 
         let n_ocr = format!("subtitle_ocr_op{op_idx}");
@@ -4469,11 +5001,15 @@ impl<'a> PlanBuilder<'a> {
                     if let Some(lang) = &ch_pt.language {
                         args.extend(["--chapter-language".into(), lang.clone()]);
                     }
-                    if let Some(delay) = ch_pt.delay_ms {
-                        if delay != 0 {
-                            args.extend(["--chapter-sync".into(), delay.to_string()]);
-                        }
-                    }
+                    let ch_recal = self
+                        .input_recalibrations
+                        .get(&ch_pt.source_input_index)
+                        .copied();
+                    append_mkvmerge_chapter_sync(
+                        &mut args,
+                        ch_pt.delay_ms.unwrap_or(0),
+                        ch_recal,
+                    );
                     args.extend(["--chapters".into(), chap_file.display().to_string()]);
                     chapters_imported = true;
                 } else {
@@ -4532,14 +5068,15 @@ impl<'a> PlanBuilder<'a> {
 
             if let Some((target_idx, delay_ms)) = target_chapter_input {
                 if !chapters_imported && *input_idx == target_idx {
-                    if delay_ms != 0 {
-                        args.extend(["--chapter-sync".into(), delay_ms.to_string()]);
-                    }
+                    let ch_recal = self.input_recalibrations.get(input_idx).copied();
+                    append_mkvmerge_chapter_sync(&mut args, delay_ms, ch_recal);
                     chapters_imported = true;
                 } else {
                     args.push("--no-chapters".into());
                 }
             } else if keep_chapters && !chapters_imported && !graph.chapters.is_empty() {
+                let ch_recal = self.input_recalibrations.get(input_idx).copied();
+                append_mkvmerge_chapter_sync(&mut args, 0, ch_recal);
                 chapters_imported = true;
             } else {
                 args.push("--no-chapters".into());
@@ -4566,9 +5103,8 @@ impl<'a> PlanBuilder<'a> {
                             "--no-subtitles".into(),
                             "--no-attachments".into(),
                         ]);
-                        if delay_ms != 0 {
-                            args.extend(["--chapter-sync".into(), delay_ms.to_string()]);
-                        }
+                        let ch_recal = self.input_recalibrations.get(&target_idx).copied();
+                        append_mkvmerge_chapter_sync(&mut args, delay_ms, ch_recal);
                         args.push(ch_graph.path.display().to_string());
                         chapters_imported = true;
                     }
@@ -4592,6 +5128,9 @@ impl<'a> PlanBuilder<'a> {
                 ]);
                 if !need_ch {
                     args.push("--no-chapters".into());
+                } else {
+                    let ch_recal = self.input_recalibrations.get(&0).copied();
+                    append_mkvmerge_chapter_sync(&mut args, 0, ch_recal);
                 }
                 if !need_att {
                     args.push("--no-attachments".into());
@@ -4734,25 +5273,27 @@ impl<'a> PlanBuilder<'a> {
 
         // Resolve chapters for FFmpeg MP4/MOV mux
         let mut map_chapters_arg: Option<String> = Some("-1".into());
-        let resolved_chapter_graph: Option<(&MediaGraph, i64)> =
+        let resolved_chapter_graph: Option<(usize, &MediaGraph, i64)> =
             if let Some(chap_idx) = external_chapters_input {
-                self.graphs.get(chap_idx).map(|g| (g, 0i64))
+                self.graphs.get(chap_idx).map(|g| (chap_idx, g, 0i64))
             } else if has_explicit_chapter_op {
                 chapter_tracks.first().and_then(|ch_pt| {
                     self.graphs
                         .get(ch_pt.source_input_index)
-                        .map(|g| (g, ch_pt.delay_ms.unwrap_or(0)))
+                        .map(|g| (ch_pt.source_input_index, g, ch_pt.delay_ms.unwrap_or(0)))
                 })
             } else if keep_chapters {
                 self.graphs
                     .iter()
-                    .find(|g| !g.chapters.is_empty())
-                    .map(|g| (g, 0i64))
+                    .enumerate()
+                    .find(|(_, g)| !g.chapters.is_empty())
+                    .map(|(idx, g)| (idx, g, 0i64))
             } else {
                 None
             };
 
-        if let Some((ch_graph, ch_delay_ms)) = resolved_chapter_graph {
+        if let Some((ch_input_idx, ch_graph, ch_delay_ms)) = resolved_chapter_graph {
+            let ch_recal = self.input_recalibrations.get(&ch_input_idx).copied();
             let native_container = matches!(
                 ch_graph.container,
                 ContainerFormat::Matroska
@@ -4762,7 +5303,7 @@ impl<'a> PlanBuilder<'a> {
                     | ContainerFormat::MpegTs
                     | ContainerFormat::M2ts
             );
-            if ch_delay_ms == 0 && native_container {
+            if ch_delay_ms == 0 && ch_recal.is_none() && native_container {
                 if let Some(&existing_idx) = path_zero_delay_input.get(&ch_graph.path) {
                     map_chapters_arg = Some(existing_idx.to_string());
                 } else {
@@ -4772,8 +5313,14 @@ impl<'a> PlanBuilder<'a> {
                 }
             } else if !ch_graph.chapters.is_empty() {
                 let ffmeta_path = self.workspace.join("chapters_ffmeta.txt");
-                let content =
-                    format_ffmetadata_chapters(&ch_graph.chapters, ch_delay_ms, ch_graph.duration_ms);
+                let scale_opt =
+                    ch_recal.map(|r| r.duration_scale_num as f64 / r.duration_scale_den as f64);
+                let content = format_ffmetadata_chapters(
+                    &ch_graph.chapters,
+                    ch_delay_ms,
+                    ch_graph.duration_ms,
+                    scale_opt,
+                );
                 self.prep_files.push(PreparedFile {
                     path: ffmeta_path.clone(),
                     content,
@@ -5027,28 +5574,33 @@ impl<'a> PlanBuilder<'a> {
             args.extend(["-add".into(), spec_str]);
         }
 
-        let resolved_chapter_graph: Option<(&MediaGraph, i64)> =
+        let resolved_chapter_graph: Option<(usize, &MediaGraph, i64)> =
             if let Some(chap_idx) = external_chapters_input {
-                self.graphs.get(chap_idx).map(|g| (g, 0i64))
+                self.graphs.get(chap_idx).map(|g| (chap_idx, g, 0i64))
             } else if has_explicit_chapter_op {
                 chapter_tracks.first().and_then(|ch_pt| {
                     self.graphs
                         .get(ch_pt.source_input_index)
-                        .map(|g| (g, ch_pt.delay_ms.unwrap_or(0)))
+                        .map(|g| (ch_pt.source_input_index, g, ch_pt.delay_ms.unwrap_or(0)))
                 })
             } else if keep_chapters {
                 self.graphs
                     .iter()
-                    .find(|g| !g.chapters.is_empty())
-                    .map(|g| (g, 0i64))
+                    .enumerate()
+                    .find(|(_, g)| !g.chapters.is_empty())
+                    .map(|(idx, g)| (idx, g, 0i64))
             } else {
                 None
             };
 
-        if let Some((ch_graph, ch_delay_ms)) = resolved_chapter_graph {
+        if let Some((ch_input_idx, ch_graph, ch_delay_ms)) = resolved_chapter_graph {
             if !ch_graph.chapters.is_empty() {
                 let ogm_path = self.workspace.join("chapters_mp4box.txt");
-                let ogm_content = format_ogm_chapters(&ch_graph.chapters, ch_delay_ms);
+                let scale_opt = self
+                    .input_recalibrations
+                    .get(&ch_input_idx)
+                    .map(|r| r.duration_scale_num as f64 / r.duration_scale_den as f64);
+                let ogm_content = format_ogm_chapters(&ch_graph.chapters, ch_delay_ms, scale_opt);
                 self.prep_files.push(PreparedFile {
                     path: ogm_path.clone(),
                     content: ogm_content,
@@ -5875,7 +6427,10 @@ fn append_mkvmerge_track_flags(args: &mut Vec<String>, tid: u64, pt: &PreparedTr
             format!("{tid}:{}", if forced { "yes" } else { "no" }),
         ]);
     }
-    if let Some(delay) = pt.delay_ms {
+    if let Some((s_num, s_den)) = pt.timestamp_scale {
+        let delay = pt.delay_ms.unwrap_or(0);
+        args.extend(["--sync".into(), format!("{tid}:{delay},{s_num}/{s_den}")]);
+    } else if let Some(delay) = pt.delay_ms {
         if delay != 0 {
             args.extend(["--sync".into(), format!("{tid}:{delay}")]);
         }
@@ -6206,10 +6761,28 @@ fn map_tsmuxer_codec(kind: TrackKind, codec_hint: &str) -> &'static str {
     }
 }
 
+fn append_mkvmerge_chapter_sync(
+    args: &mut Vec<String>,
+    delay_ms: i64,
+    recal_opt: Option<InputSpeedRecalibration>,
+) {
+    if let Some(recal) = recal_opt {
+        let d = scale_delay_ms(delay_ms, recal);
+        args.extend([
+            "--chapter-sync".into(),
+            format!("{d},{}/{}", recal.duration_scale_num, recal.duration_scale_den),
+        ]);
+    } else if delay_ms != 0 {
+        args.extend(["--chapter-sync".into(), delay_ms.to_string()]);
+    }
+}
+
 fn append_rigaya_common_args(
     args: &mut Vec<String>,
     resolved_crop: Option<CropBox>,
     resize: Option<(u32, u32)>,
+    target_fps: Option<Rational>,
+    fps_mode: VideoFpsChangeMode,
     hdr_mode: VideoHdrEncodeMode,
     rpu_path_opt: Option<PathBuf>,
     hdr10plus_path_opt: Option<PathBuf>,
@@ -6261,6 +6834,19 @@ fn append_rigaya_common_args(
         VideoHdrEncodeMode::Sdr => {}
     }
 
+    if let Some(r) = target_fps {
+        let avsync = match fps_mode {
+            VideoFpsChangeMode::KeepDuration => "forcecfr",
+            VideoFpsChangeMode::ChangeDuration => "cfr",
+        };
+        args.extend([
+            "--avsync".into(),
+            avsync.into(),
+            "--fps".into(),
+            format!("{}/{}", r.num, r.den),
+        ]);
+    }
+
     args.extend([
         "--output-buf".into(),
         "64".into(),
@@ -6272,6 +6858,8 @@ fn append_rigaya_common_args(
 fn build_ffmpeg_video_filters(
     resolved_crop: Option<CropBox>,
     resize: Option<(u32, u32)>,
+    target_fps: Option<Rational>,
+    fps_mode: VideoFpsChangeMode,
 ) -> Vec<String> {
     let mut vfilters = Vec::new();
     if let Some(c) = resolved_crop {
@@ -6283,7 +6871,52 @@ fn build_ffmpeg_video_filters(
     if let Some((w, h)) = resize {
         vfilters.push(format!("scale={w}:{h}"));
     }
+    if let Some(r) = target_fps {
+        match fps_mode {
+            VideoFpsChangeMode::KeepDuration => {
+                vfilters.push(format!("fps={}/{}", r.num, r.den));
+            }
+            VideoFpsChangeMode::ChangeDuration => {
+                vfilters.push(format!("settb={}/{},setpts=N", r.den, r.num));
+            }
+        }
+    }
     vfilters
+}
+
+fn append_ffmpeg_fps_output_args(
+    args: &mut Vec<String>,
+    codec: TargetVideoCodec,
+    target_fps: Option<Rational>,
+    fps_mode: VideoFpsChangeMode,
+) {
+    if fps_mode != VideoFpsChangeMode::ChangeDuration {
+        return;
+    }
+    let Some(r) = target_fps else {
+        return;
+    };
+    args.extend([
+        "-enc_time_base".into(),
+        format!("{}/{}", r.den, r.num),
+        "-fps_mode".into(),
+        "passthrough".into(),
+    ]);
+    match codec {
+        TargetVideoCodec::Hevc => {
+            args.extend([
+                "-bsf:v".into(),
+                format!("hevc_metadata=tick_rate={}/{}:num_ticks_poc_diff_one=1", r.num, r.den),
+            ]);
+        }
+        TargetVideoCodec::H264 => {
+            args.extend([
+                "-bsf:v".into(),
+                format!("h264_metadata=tick_rate={}/{}:fixed_frame_rate_flag=1", r.num, r.den),
+            ]);
+        }
+        TargetVideoCodec::Av1 => {}
+    }
 }
 
 fn normalize_qsv_preset(raw: Option<&str>) -> String {
@@ -6384,11 +7017,19 @@ fn format_ms_ogm(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{rem_ms:03}")
 }
 
-fn format_ogm_chapters(chapters: &[nexusmuxer_protocol::Chapter], delay_ms: i64) -> String {
+fn format_ogm_chapters(
+    chapters: &[nexusmuxer_protocol::Chapter],
+    delay_ms: i64,
+    scale_opt: Option<f64>,
+) -> String {
     let mut lines = Vec::with_capacity(chapters.len() * 2);
     for (i, ch) in chapters.iter().enumerate() {
         let num = i + 1;
-        let ts = format_ms_ogm(apply_chapter_delay_ms(ch.start_ms, delay_ms));
+        let scaled_start = match scale_opt {
+            Some(scale) => ((ch.start_ms as f64) * scale).round().max(0.0) as u64,
+            None => ch.start_ms,
+        };
+        let ts = format_ms_ogm(apply_chapter_delay_ms(scaled_start, delay_ms));
         lines.push(format!("CHAPTER{num:02}={ts}"));
         lines.push(format!("CHAPTER{num:02}NAME={}", ch.title.replace(['\r', '\n'], " ")));
     }
@@ -6414,15 +7055,24 @@ fn format_ffmetadata_chapters(
     chapters: &[nexusmuxer_protocol::Chapter],
     delay_ms: i64,
     total_duration_ms: Option<u64>,
+    scale_opt: Option<f64>,
 ) -> String {
+    let scale_ts = |ms: u64| match scale_opt {
+        Some(scale) => ((ms as f64) * scale).round().max(0.0) as u64,
+        None => ms,
+    };
     let mut out = String::from(";FFMETADATA1\n");
     for (i, ch) in chapters.iter().enumerate() {
-        let start = apply_chapter_delay_ms(ch.start_ms, delay_ms);
+        let start = apply_chapter_delay_ms(scale_ts(ch.start_ms), delay_ms);
         let raw_end = ch
             .end_ms
-            .map(|e| apply_chapter_delay_ms(e, delay_ms))
-            .or_else(|| chapters.get(i + 1).map(|next| apply_chapter_delay_ms(next.start_ms, delay_ms)))
-            .or(total_duration_ms)
+            .map(|e| apply_chapter_delay_ms(scale_ts(e), delay_ms))
+            .or_else(|| {
+                chapters
+                    .get(i + 1)
+                    .map(|next| apply_chapter_delay_ms(scale_ts(next.start_ms), delay_ms))
+            })
+            .or_else(|| total_duration_ms.map(scale_ts))
             .unwrap_or(start);
         let end = raw_end.max(start);
         out.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
@@ -6990,6 +7640,9 @@ mod tests {
                         right: 0,
                     }),
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -7384,6 +8037,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::PreserveDynamicHdr,
                     crop: VideoCropMode::None,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -7464,6 +8120,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::PreserveDynamicHdr,
                     crop: VideoCropMode::None,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -7532,6 +8191,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::Hdr10Only,
                     crop,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -8010,6 +8672,7 @@ mod tests {
             nvdec_available: true,
             nvenc_available: true,
             nvencc_available: true,
+            ffmpeg_nvenc_available: true,
             ffmpeg_cuda_hwaccel: true,
             qsv_available: true,
             qsvencc_available: true,
@@ -8095,6 +8758,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::Sdr,
                     crop: VideoCropMode::None,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -8139,6 +8805,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::Sdr,
                     crop: VideoCropMode::None,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -8154,7 +8823,9 @@ mod tests {
         let node_ff = planned_ff.dag.nodes.iter().find(|n| n.id == "ffmpeg_nvenc_op0").unwrap();
         assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel", "qsv"]));
         assert!(node_ff.args.windows(2).any(|w| w == ["-hwaccel_output_format", "p010le"]));
+        assert!(node_ff.args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
         assert!(node_ff.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(node_ff.args.windows(2).any(|w| w == ["-gpu", "0"]));
     }
 
     #[test]
@@ -8501,5 +9172,437 @@ mod tests {
         assert!(rpu_sc.pipe_producer.is_some());
         assert!(rpu_sc.args.iter().any(|a| a == "-c"));
         assert!(rpu_sc.args.windows(2).any(|w| w == ["-m", "2"]));
+    }
+
+    #[test]
+    fn gpu_transcode_fps_keep_duration_uses_forcecfr_and_fps_filter() {
+        let mut g = sample_graph();
+        if let TrackDetails::Video(ref mut v) = g.tracks[0].details {
+            v.frame_rate = Some(Rational { num: 24, den: 1 });
+        }
+
+        let make_spec = |backend: VideoEncoderBackend| JobSpec {
+            job_id: "fps_keep".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out_keep60.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend,
+                        codec: TargetVideoCodec::Hevc,
+                        gpu_device_id: Some(0),
+                        rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                        preset: Some("P6".into()),
+                        bit_depth: 10,
+                        hdr_mode: VideoHdrEncodeMode::Sdr,
+                        crop: VideoCropMode::None,
+                        resize: None,
+                        target_fps: Some(Rational { num: 60, den: 1 }),
+                        fps_mode: VideoFpsChangeMode::KeepDuration,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let nv_plan = JobPlanner::plan(
+            &make_spec(VideoEncoderBackend::NvEncC),
+            std::slice::from_ref(&g),
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .unwrap();
+        let nv_node = nv_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "nvencc_encode_op0")
+            .unwrap();
+        assert!(nv_node.args.windows(2).any(|w| w == ["--avsync", "forcecfr"]));
+        assert!(nv_node.args.windows(2).any(|w| w == ["--fps", "60/1"]));
+        assert!(!nv_plan
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.id.starts_with("audio_speed_transcode_")));
+        let mkv = nv_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mkv_final")
+            .unwrap();
+        assert!(mkv
+            .args
+            .windows(2)
+            .any(|w| w == ["--default-duration", "0:60/1fps"]));
+        assert!(!mkv.args.iter().any(|a| a == "--sync"));
+
+        let ff_plan = JobPlanner::plan(
+            &make_spec(VideoEncoderBackend::FfmpegNvenc),
+            std::slice::from_ref(&g),
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .unwrap();
+        let ff_node = ff_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "ffmpeg_nvenc_op0")
+            .unwrap();
+        assert!(ff_node.args.windows(2).any(|w| w == ["-vf", "fps=60/1"]));
+        assert!(!ff_node.args.iter().any(|a| a == "-enc_time_base"));
+    }
+
+    #[test]
+    fn gpu_transcode_fps_change_duration_recalibrates_only_same_input_in_mkv() {
+        let mut g0 = sample_graph();
+        g0.duration_ms = Some(6_000_000);
+        if let TrackDetails::Video(ref mut v) = g0.tracks[0].details {
+            v.frame_rate = Some(Rational { num: 24, den: 1 });
+        }
+        g0.chapters = vec![nexusmuxer_protocol::Chapter {
+            start_ms: 60_000,
+            end_ms: None,
+            title: "Chapter 1".into(),
+            language: None,
+        }];
+
+        let mut g1 = sample_graph();
+        g1.path = PathBuf::from("external.mkv");
+        g1.tracks.truncate(2);
+        g1.tracks[1].index = 1;
+        g1.tracks[1].container_track_id = Some(1);
+
+        let make_spec = |backend: VideoEncoderBackend| JobSpec {
+            job_id: "fps_speed_mkv".into(),
+            inputs: vec![g0.path.clone(), g1.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out_48fps.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: true,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend,
+                        codec: TargetVideoCodec::Hevc,
+                        gpu_device_id: Some(0),
+                        rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                        preset: Some("P6".into()),
+                        bit_depth: 10,
+                        hdr_mode: VideoHdrEncodeMode::Sdr,
+                        crop: VideoCropMode::None,
+                        resize: None,
+                        target_fps: Some(Rational { num: 48, den: 1 }),
+                        fps_mode: VideoFpsChangeMode::ChangeDuration,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                // Companion audio from a SECOND external input must NOT be recalibrated.
+                TrackOperation {
+                    source_input_index: 1,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let nv_plan = JobPlanner::plan(
+            &make_spec(VideoEncoderBackend::NvEncC),
+            &[g0.clone(), g1.clone()],
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .unwrap();
+        let nv_node = nv_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "nvencc_encode_op0")
+            .unwrap();
+        assert!(nv_node.args.windows(2).any(|w| w == ["--avsync", "cfr"]));
+        assert!(nv_node.args.windows(2).any(|w| w == ["--fps", "48/1"]));
+        assert_eq!(nv_node.duration_hint_ms, Some(3_000_000));
+
+        let aud_node = nv_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "audio_speed_transcode_op1")
+            .expect("audio from input #0 should be auto-recalibrated");
+        assert!(aud_node
+            .args
+            .iter()
+            .any(|a| a.contains("rubberband=tempo=2.000000000")));
+        assert_eq!(aud_node.duration_hint_ms, Some(3_000_000));
+        assert!(!nv_plan
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.id == "audio_speed_transcode_op3"));
+
+        let mkv = nv_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mkv_final")
+            .unwrap();
+        assert!(mkv.args.windows(2).any(|w| w == ["--sync", "2:0,1/2"]));
+        assert!(mkv
+            .args
+            .windows(2)
+            .any(|w| w == ["--chapter-sync", "0,1/2"]));
+        assert!(mkv
+            .args
+            .windows(2)
+            .any(|w| w == ["--default-duration", "0:48/1fps"]));
+
+        let ff_plan = JobPlanner::plan(
+            &make_spec(VideoEncoderBackend::FfmpegNvenc),
+            &[g0, g1],
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .unwrap();
+        let ff_node = ff_plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "ffmpeg_nvenc_op0")
+            .unwrap();
+        assert!(ff_node
+            .args
+            .windows(2)
+            .any(|w| w == ["-vf", "settb=1/48,setpts=N"]));
+        assert!(ff_node
+            .args
+            .windows(2)
+            .any(|w| w == ["-enc_time_base", "1/48"]));
+        assert!(ff_node
+            .args
+            .windows(2)
+            .any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(ff_node
+            .args
+            .windows(2)
+            .any(|w| w == ["-bsf:v", "hevc_metadata=tick_rate=48/1:num_ticks_poc_diff_one=1"]));
+    }
+
+    #[test]
+    fn gpu_transcode_fps_change_duration_in_mp4_retimes_text_subtitles_and_chapters() {
+        let mut g = sample_graph();
+        g.duration_ms = Some(120_000);
+        if let TrackDetails::Video(ref mut v) = g.tracks[0].details {
+            v.frame_rate = Some(Rational { num: 24, den: 1 });
+        }
+        g.tracks[2] = Track {
+            index: 2,
+            container_track_id: Some(2),
+            ffprobe_stream_index: Some(2),
+            kind: TrackKind::Subtitle,
+            codec_id: "S_TEXT/UTF8".into(),
+            codec_name: "SubRip".into(),
+            language: Some("eng".into()),
+            title: None,
+            is_default: false,
+            is_forced: false,
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Subtitle(SubtitleTrackDetails {
+                is_graphical: false,
+                format: SubtitleFormat::Srt,
+            }),
+            mediainfo_text: None,
+        };
+        g.chapters = vec![
+            nexusmuxer_protocol::Chapter {
+                start_ms: 0,
+                end_ms: Some(60_000),
+                title: "Part 1".into(),
+                language: None,
+            },
+            nexusmuxer_protocol::Chapter {
+                start_ms: 60_000,
+                end_ms: Some(120_000),
+                title: "Part 2".into(),
+                language: None,
+            },
+        ];
+
+        let spec = JobSpec {
+            job_id: "fps_speed_mp4".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out_48fps.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: true,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend: VideoEncoderBackend::NvEncC,
+                        codec: TargetVideoCodec::Hevc,
+                        gpu_device_id: Some(0),
+                        rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                        preset: Some("P6".into()),
+                        bit_depth: 10,
+                        hdr_mode: VideoHdrEncodeMode::Sdr,
+                        crop: VideoCropMode::None,
+                        resize: None,
+                        target_fps: Some(Rational { num: 48, den: 1 }),
+                        fps_mode: VideoFpsChangeMode::ChangeDuration,
+                        preserve_audio_pitch: false,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let plan = JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        let sub_node = plan
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "subtitle_retime_op2")
+            .expect("text subtitle should be retimed via seconv for MP4");
+        assert!(sub_node
+            .args
+            .iter()
+            .any(|a| a == "--change-speed:200.000000"));
+        let chap_file = plan
+            .prep_files
+            .iter()
+            .find(|f| f.path.file_name().and_then(|n| n.to_str()) == Some("chapters_ffmeta.txt"))
+            .expect("expected scaled chapters_ffmeta.txt");
+        assert!(chap_file.content.contains("START=30000"));
+        assert!(chap_file.content.contains("END=60000"));
     }
 }

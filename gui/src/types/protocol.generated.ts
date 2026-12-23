@@ -337,6 +337,12 @@ export type IpcResult =
       type: "dynamic_hdr_plot_exported";
     }
   | {
+      data: {
+        cancelled: boolean;
+      };
+      type: "analysis_cancelled";
+    }
+  | {
       data: PresetInfo[];
       type: "presets";
     }
@@ -652,11 +658,19 @@ export type TrackAction =
       codec: TargetVideoCodec;
       crop: VideoCropMode;
       /**
+       * How `target_fps` affects video duration and companion tracks (defaults to `keep_duration`).
+       */
+      fps_mode?: VideoFpsChangeMode & string;
+      /**
        * GPU device index (vendor-native: 0-based for NVIDIA/AMD, 1-based for Intel QSVEncC; None = auto/default).
        */
       gpu_device_id?: number | null;
       hdr_mode: VideoHdrEncodeMode;
       op: "transcode_video";
+      /**
+       * When `fps_mode == ChangeDuration`, preserves original audio pitch via FFmpeg `rubberband` when auto-recalibrating companion audio tracks (if false, uses `asetrate` + `libsoxr`).
+       */
+      preserve_audio_pitch?: boolean;
       /**
        * Encoder quality preset (e.g. "P6" for NVENC, "higher" for QSVEncC, "slow" for VCEEncC).
        */
@@ -672,6 +686,10 @@ export type TrackAction =
        * @maxItems 2
        */
       resize?: [number, number] | null;
+      /**
+       * Optional target frame rate change during GPU video transcoding.
+       */
+      target_fps?: Rational | null;
     }
   | {
       bitrate_kbps?: number | null;
@@ -778,6 +796,13 @@ export type Hdr10PlusProcessingMode =
       hdr10p_op: "convert_to_dv81";
       peak_source?: Hdr10PlusPeakSource & string;
     };
+/**
+ * Controls how a `target_fps` change during GPU video transcoding behaves.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "VideoFpsChangeMode".
+ */
+export type VideoFpsChangeMode = "keep_duration" | "change_duration";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "VideoHdrEncodeMode".
@@ -941,6 +966,12 @@ export type IpcRequest =
         output_path: string;
         plot_kind: DynamicHdrPlotKind;
         target_nits?: number | null;
+      };
+    }
+  | {
+      method: "cancel_analysis";
+      params: {
+        request_id?: string | null;
       };
     }
   | {
@@ -1578,6 +1609,14 @@ export interface HardwareCapabilities {
   ffmpeg_amf_hwaccel?: boolean;
   ffmpeg_cuda_hwaccel: boolean;
   ffmpeg_d3d11va_hwaccel?: boolean;
+  /**
+   * True only when FFmpeg's `*_nvenc` encoders successfully initialize on the installed driver.
+   */
+  ffmpeg_nvenc_available?: boolean;
+  /**
+   * Human-readable error when FFmpeg NVENC fails runtime initialization (e.g. driver/API mismatch).
+   */
+  ffmpeg_nvenc_error?: string | null;
   ffmpeg_qsv_hwaccel?: boolean;
   gpus: GpuDeviceInfo[];
   intel_driver_version?: string | null;

@@ -23,9 +23,11 @@ import {
   type Track,
   type TrackRowState,
   type VideoEncoderBackend,
+  type VideoFpsChangeMode,
 } from "../types/ipc";
 import {
   formatBitrate,
+  formatDurationMs,
   formatDvProfile,
   formatRational,
   getDefaultFelBakePreset,
@@ -37,6 +39,8 @@ import {
   getVendorForBackend,
   gpuSupportsCodecEncode,
   hasExtractableAudioCore,
+  isFfmpegNvencAvailable,
+  parseCustomFpsInput,
 } from "../utils/format";
 import {
   getLocalizedOcrLanguages,
@@ -69,9 +73,12 @@ const FPS_PRESETS: Array<{ value: string; label?: string; rational: Rational | n
   { label: "24.000 fps (24/1)", value: "24/1", rational: { num: 24, den: 1 } },
   { label: "25.000 fps PAL (25/1)", value: "25/1", rational: { num: 25, den: 1 } },
   { label: "29.970 fps (30000/1001)", value: "30000/1001", rational: { num: 30000, den: 1001 } },
+  { label: "30.000 fps (30/1)", value: "30/1", rational: { num: 30, den: 1 } },
+  { label: "48.000 fps (48/1)", value: "48/1", rational: { num: 48, den: 1 } },
   { label: "50.000 fps (50/1)", value: "50/1", rational: { num: 50, den: 1 } },
   { label: "59.940 fps (60000/1001)", value: "60000/1001", rational: { num: 60000, den: 1001 } },
   { label: "60.000 fps (60/1)", value: "60/1", rational: { num: 60, den: 1 } },
+  { label: "120.000 fps (120/1)", value: "120/1", rational: { num: 120, den: 1 } },
 ];
 
 type ActionSelectValue =
@@ -156,6 +163,9 @@ function buildDefaultAction(
         hdr_mode: requireDynamicHdr ? "preserve_dynamic_hdr" : "hdr10_only",
         crop: { mode: "auto_hw" },
         resize: null,
+        target_fps: null,
+        fps_mode: "keep_duration",
+        preserve_audio_pitch: true,
       };
     }
     case "transcode_audio":
@@ -213,6 +223,8 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
   const [felCheckBusy, setFelCheckBusy] = useState(false);
   const [felCheckResult, setFelCheckResult] = useState<DvFelAnalysis | null>(null);
   const [felCheckError, setFelCheckError] = useState<string | null>(null);
+  const [gpuFpsCustomUid, setGpuFpsCustomUid] = useState<string | null>(null);
+  const [gpuFpsCustomText, setGpuFpsCustomText] = useState<string>("");
 
   const ocrLanguages = useMemo(
     () => getLocalizedOcrLanguages(localeMeta.bcp47),
@@ -572,6 +584,12 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     <label className="prop-label">{t("prop.fpsOverride")}</label>
                     <select
                       value={fpsSelectValue}
+                      disabled={action.op === "transcode_video" && action.target_fps != null}
+                      title={
+                        action.op === "transcode_video" && action.target_fps != null
+                          ? t("prop.fpsOverrideControlledByGpu")
+                          : undefined
+                      }
                       onChange={(e) => {
                         const val = e.target.value;
                         if (val === "custom") {
@@ -1361,7 +1379,16 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   >
                     <optgroup label="NVIDIA (GeForce / RTX / Quadro)">
                       <option value="nv_enc_c">{t("prop.nvenccRecommended")}</option>
-                      <option value="ffmpeg_nvenc">FFmpeg NVENC</option>
+                      <option value="ffmpeg_nvenc">
+                        FFmpeg NVENC
+                        {hardware
+                          ? isFfmpegNvencAvailable(hardware)
+                            ? " ✓"
+                            : hardware.ffmpeg_nvenc_error
+                              ? " ⚠"
+                              : ""
+                          : ""}
+                      </option>
                     </optgroup>
                     <optgroup label="Intel (Arc / QuickSync)">
                       <option value="qsv_enc_c">{t("prop.qsvenccRecommended")}</option>
@@ -1373,6 +1400,48 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     </optgroup>
                   </select>
                 </div>
+
+                {action.backend === "ffmpeg_nvenc" &&
+                  hardware &&
+                  !isFfmpegNvencAvailable(hardware) && (
+                    <div
+                      className="alert-box warn"
+                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                    >
+                      <span>
+                        {hardware.ffmpeg_nvenc_error ??
+                          t("prop.ffmpegNvencIncompatibleFallback")}
+                      </span>
+                      {hardware.nvencc_available && (
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const matchingGpu = hardware.gpus?.find(
+                                (g) => (g.vendor ?? "nvidia") === "nvidia"
+                              );
+                              const nextPreset =
+                                action.preset && /^p[1-7]$/i.test(action.preset)
+                                  ? action.preset.toUpperCase()
+                                  : getDefaultPresetForBackend("nv_enc_c");
+                              updateAction({
+                                ...action,
+                                backend: "nv_enc_c",
+                                preset: nextPreset,
+                                gpu_device_id:
+                                  action.gpu_device_id ??
+                                  matchingGpu?.device_id ??
+                                  null,
+                              });
+                            }}
+                          >
+                            {t("prop.switchToNvencc")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                 {(() => {
                   const vendor = getVendorForBackend(action.backend);
@@ -1695,6 +1764,190 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     />
                   </div>
                 </div>
+
+                {(() => {
+                  const targetFps = action.target_fps ?? null;
+                  const fpsMode: VideoFpsChangeMode = action.fps_mode ?? "keep_duration";
+                  const targetKey = targetFps ? `${targetFps.num}/${targetFps.den}` : null;
+                  const matchesPreset =
+                    targetKey != null && FPS_PRESETS.some((p) => p.value === targetKey);
+                  const isCustomActive =
+                    gpuFpsCustomUid === selectedRow.uid ||
+                    (targetFps != null && !matchesPreset);
+                  const selectValue = isCustomActive
+                    ? "custom"
+                    : targetKey ?? "none";
+                  const effectiveCustomInput =
+                    gpuFpsCustomUid === selectedRow.uid
+                      ? gpuFpsCustomText
+                      : targetFps
+                        ? targetFps.den === 1
+                          ? `${targetFps.num}`
+                          : `${targetFps.num}/${targetFps.den}`
+                        : "";
+                  const parsedCustom = isCustomActive
+                    ? parseCustomFpsInput(effectiveCustomInput)
+                    : null;
+                  const sourceFps =
+                    track.details.type === "video" &&
+                    track.details.frame_rate &&
+                    track.details.frame_rate.num > 0 &&
+                    track.details.frame_rate.den > 0
+                      ? track.details.frame_rate
+                      : null;
+                  const sourceDurationMs =
+                    sources[selectedRow.sourceInputIndex]?.graph.duration_ms ?? null;
+
+                  return (
+                    <>
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.gpuTargetFps")}</label>
+                        <select
+                          value={selectValue}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "none") {
+                              setGpuFpsCustomUid(null);
+                              setGpuFpsCustomText("");
+                              updateAction({ ...action, target_fps: null });
+                            } else if (val === "custom") {
+                              const seed = targetFps ?? { num: 48, den: 1 };
+                              setGpuFpsCustomUid(selectedRow.uid);
+                              setGpuFpsCustomText(
+                                seed.den === 1 ? `${seed.num}` : `${seed.num}/${seed.den}`
+                              );
+                              updateAction({ ...action, target_fps: seed });
+                            } else {
+                              const found = FPS_PRESETS.find((p) => p.value === val);
+                              setGpuFpsCustomUid(null);
+                              setGpuFpsCustomText("");
+                              updateAction({
+                                ...action,
+                                target_fps: found?.rational ?? null,
+                              });
+                            }
+                          }}
+                        >
+                          {FPS_PRESETS.map((p) => (
+                            <option key={p.value} value={p.value}>
+                              {p.value === "none" ? t("prop.gpuTargetFpsKeepSource") : p.label}
+                            </option>
+                          ))}
+                          <option value="custom">{t("prop.gpuCustomFps")}</option>
+                        </select>
+                      </div>
+
+                      {isCustomActive && (
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.gpuCustomFps")}</label>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3, flex: 1 }}>
+                            <input
+                              type="text"
+                              placeholder={t("prop.gpuCustomFpsPlaceholder")}
+                              value={effectiveCustomInput}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setGpuFpsCustomUid(selectedRow.uid);
+                                setGpuFpsCustomText(raw);
+                                const parsed = parseCustomFpsInput(raw);
+                                if (parsed) {
+                                  updateAction({ ...action, target_fps: parsed });
+                                }
+                              }}
+                            />
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: parsedCustom ? "var(--text-secondary)" : "var(--danger, #e05252)",
+                              }}
+                            >
+                              {parsedCustom
+                                ? `= ${(parsedCustom.num / parsedCustom.den).toFixed(3)} fps (${parsedCustom.num}/${parsedCustom.den})`
+                                : t("prop.gpuCustomFpsInvalid")}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {targetFps && (
+                        <>
+                          <div className="prop-row">
+                            <label className="prop-label">{t("prop.gpuFpsMode")}</label>
+                            <select
+                              value={fpsMode}
+                              onChange={(e) =>
+                                updateAction({
+                                  ...action,
+                                  fps_mode: e.target.value as VideoFpsChangeMode,
+                                })
+                              }
+                            >
+                              <option value="keep_duration">
+                                {t("prop.gpuFpsMode.keepDuration")}
+                              </option>
+                              <option value="change_duration">
+                                {t("prop.gpuFpsMode.changeDuration")}
+                              </option>
+                            </select>
+                          </div>
+
+                          {fpsMode === "change_duration" && (
+                            <>
+                              <label className="prop-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={action.preserve_audio_pitch ?? true}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      preserve_audio_pitch: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("prop.sox.preservePitch")}</span>
+                              </label>
+
+                              {sourceFps ? (
+                                (() => {
+                                  const srcVal = sourceFps.num / sourceFps.den;
+                                  const dstVal = targetFps.num / targetFps.den;
+                                  const factor = dstVal / srcVal;
+                                  const newDurMs =
+                                    sourceDurationMs != null && factor > 0
+                                      ? Math.round(sourceDurationMs / factor)
+                                      : null;
+                                  return (
+                                    <div
+                                      className="alert-box"
+                                      style={{
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: 4,
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      <strong className="mono">
+                                        {srcVal.toFixed(3)} → {dstVal.toFixed(3)} fps ({factor.toFixed(3)}×)
+                                        {sourceDurationMs != null && newDurMs != null
+                                          ? ` • ${formatDurationMs(sourceDurationMs)} → ${formatDurationMs(newDurMs)}`
+                                          : ""}
+                                      </strong>
+                                      <span>{t("prop.gpuFpsRecalibrateNote")}</span>
+                                    </div>
+                                  );
+                                })()
+                              ) : (
+                                <div className="alert-box warn" style={{ fontSize: 11.5 }}>
+                                  {t("prop.gpuFpsSourceUnknownWarn")}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>

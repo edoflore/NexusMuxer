@@ -1515,12 +1515,17 @@ textarea:disabled {
   border-left: 3px solid var(--accent-blue);
   border-radius: 3px;
   padding: 8px 12px;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .track-mediainfo-drawer-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 6px;
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -1532,9 +1537,106 @@ textarea:disabled {
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre;
+  max-width: 100%;
   overflow-x: auto;
   user-select: text;
   color: var(--text-primary);
+}
+
+.info-tracks-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.info-tracks-table td {
+  overflow-wrap: anywhere;
+}
+
+/* Queue table: Output column dictates collapsed row height; long errors collapse to 1 line */
+.queue-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.queue-col-output {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.queue-row:not(.expanded) td:not(.queue-col-output) {
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.queue-row.expanded td {
+  vertical-align: top;
+}
+
+.queue-col-telemetry {
+  min-width: 0;
+}
+
+.queue-telemetry-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.queue-telemetry-single-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.queue-expand-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.queue-error-inline {
+  color: var(--accent-red);
+}
+
+.queue-telemetry-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.queue-telemetry-expanded-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.queue-telemetry-node-full {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.queue-error-expanded {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--accent-red);
+  padding: 6px 8px;
+  border-radius: 3px;
+  background: rgba(220, 68, 68, 0.08);
+  border: 1px solid rgba(220, 68, 68, 0.28);
+  margin-top: 2px;
 }
 
 .mi-section-title {

@@ -5,7 +5,11 @@ import type {
   HardwareCapabilities,
   JobSummary,
 } from "../types/ipc";
-import { formatEta, formatJobDisplayName } from "../utils/format";
+import {
+  formatEta,
+  formatJobDisplayName,
+  isFfmpegNvencAvailable,
+} from "../utils/format";
 import type { NodeLiveMetrics } from "./QueueView";
 
 interface StatusBarProps {
@@ -60,7 +64,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             v === "nvidia"
               ? hardware?.nvencc_available
                 ? "NVEncC"
-                : hardware?.nvenc_available
+                : isFfmpegNvencAvailable(hardware)
                   ? "NVENC"
                   : ""
               : v === "intel"

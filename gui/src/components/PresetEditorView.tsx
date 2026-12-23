@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Plus, Save, Trash2 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
+import { isFfmpegNvencAvailable } from "../utils/format";
 import type {
   ContainerFormat,
   CustomAudioRule,
@@ -737,7 +738,12 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                           VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
                         </option>
                         <option value="ffmpeg_nvenc">
-                          FFmpeg NVENC (NVIDIA){hardware?.nvenc_available ? " ✓" : ""}
+                          FFmpeg NVENC (NVIDIA)
+                          {isFfmpegNvencAvailable(hardware)
+                            ? " ✓"
+                            : hardware?.ffmpeg_nvenc_error
+                              ? " ⚠"
+                              : ""}
                         </option>
                         <option value="ffmpeg_qsv">
                           FFmpeg QSV (Intel){hardware?.qsv_available ? " ✓" : ""}
@@ -747,6 +753,44 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                         </option>
                       </select>
                     </div>
+                    {draft.video_rule.backend === "ffmpeg_nvenc" &&
+                      hardware &&
+                      !isFfmpegNvencAvailable(hardware) && (
+                        <div
+                          className="alert-box warn"
+                          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                        >
+                          <span>
+                            {hardware.ffmpeg_nvenc_error ??
+                              t("prop.ffmpegNvencIncompatibleFallback")}
+                          </span>
+                          {hardware.nvencc_available && (
+                            <div>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() =>
+                                  draft.video_rule.rule === "transcode_gpu" &&
+                                  setDraft({
+                                    ...draft,
+                                    video_rule: {
+                                      ...draft.video_rule,
+                                      backend: "nv_enc_c",
+                                      preset:
+                                        draft.video_rule.preset &&
+                                        /^p[1-7]$/i.test(draft.video_rule.preset)
+                                          ? draft.video_rule.preset.toUpperCase()
+                                          : null,
+                                    },
+                                  })
+                                }
+                              >
+                                {t("prop.switchToNvencc")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     <div className="prop-grid-2">
                       <div className="prop-row">
                         <label className="prop-label">{t("presetEditor.gpuCodec")}</label>

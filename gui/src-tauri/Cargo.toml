@@ -2,7 +2,7 @@
 
 [package]
 name = "nexusmuxer-gui"
-version = "1.2.0"
+version = "1.3.0"
 description = "NexusMuxer Desktop GUI"
 authors = ["Edoardo Flore"]
 edition = "2021"
@@ -28,6 +28,13 @@ uuid = { version = "1", features = ["v4"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "fat"

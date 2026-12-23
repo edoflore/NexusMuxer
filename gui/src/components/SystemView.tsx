@@ -1,6 +1,7 @@
 import React from "react";
 import { RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
+import { isFfmpegNvencAvailable } from "../utils/format";
 import type {
   DaemonConnectionInfo,
   HardwareCapabilities,
@@ -98,6 +99,18 @@ export const SystemView: React.FC<SystemViewProps> = ({
                   </span>
                   <span className={`badge ${hardware.nvencc_available ? "badge-nvidia" : "badge-info"}`}>
                     NVEncC: {hardware.nvencc_available ? yesLabel : noLabel}
+                  </span>
+                  <span
+                    className={`badge ${
+                      isFfmpegNvencAvailable(hardware)
+                        ? "badge-nvidia"
+                        : hardware.ffmpeg_nvenc_error
+                          ? "badge-warn"
+                          : "badge-info"
+                    }`}
+                    title={hardware.ffmpeg_nvenc_error ?? undefined}
+                  >
+                    FFmpeg NVENC: {isFfmpegNvencAvailable(hardware) ? yesLabel : noLabel}
                   </span>
                   <span className={`badge ${hardware.qsv_available ? "badge-intel" : "badge-info"}`}>
                     QSV: {hardware.qsv_available ? yesLabel : noLabel}

@@ -14,6 +14,9 @@ param(
     [switch]$SkipInstaller,
     [switch]$SkipSign,
     [switch]$PackageOnly,
+    [switch]$KeepStaging,
+    [switch]$KeepOldReleases,
+    [switch]$CleanTargets,
     [string]$SignCertPfx = "",
     [string]$SignCertPassword = "",
     [string]$SignCertThumbprint = "",
@@ -441,7 +444,7 @@ Main CLI Commands (from Command Prompt or PowerShell):
 Directories:
   bin\        Back-end daemon and CLI (nexusmuxer.exe + nexmux.exe alias)
   tools\      Isolated open-source toolchain (FFmpeg, MKVToolNix, GPAC MP4Box, dovi_tool, NVEncC, QSVEncC, VCEEncC, SeConv, VapourSynth, felbaker, ffms2, etc.)
-  schemas\    IPC protocol v1.5.0 JSON Schemas
+  schemas\    IPC protocol v1.9.0 JSON Schemas
   licenses\   Full open-source licenses (GPL, LGPL, Apache, MIT, BSD) and written source offer
   redist\     Microsoft Visual C++ 2015-2022 Redistributable (x64)
 "@
@@ -541,6 +544,42 @@ Directories:
         Set-Content -Path $SumsPath -Value $SumLines -Encoding ASCII
         foreach ($line in $SumLines) {
             Write-Host "    $line" -ForegroundColor DarkGray
+        }
+    }
+
+    # 10. Clean temporary staging directory, superseded releases, and (optionally) Cargo targets
+    if (-not $KeepOldReleases -and $Artifacts.Count -gt 0 -and (Test-Path -LiteralPath $DistDir)) {
+        $KeepNames = @(
+            "NexusMuxer-v$AppVersion.exe",
+            "NexusMuxer-v$AppVersion-Portable-x64.zip",
+            "NexusMuxer-v$AppVersion-Setup.exe"
+        )
+        $OldReleases = Get-ChildItem -LiteralPath $DistDir -File -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -match '^NexusMuxer-v\d+\.\d+\.\d+.*\.(exe|zip)$') -and
+            ($KeepNames -notcontains $_.Name)
+        }
+        if ($OldReleases) {
+            Write-Step "Removing superseded release artifacts from dist\"
+            foreach ($old in $OldReleases) {
+                Write-Host "    Removed: $($old.Name)" -ForegroundColor DarkGray
+                Remove-Item -LiteralPath $old.FullName -Force
+            }
+        }
+    }
+
+    if (-not $KeepStaging -and -not $PackageOnly -and (Test-Path -LiteralPath $StagingDir)) {
+        Write-Step "Removing temporary staging directory: $StagingDir"
+        Remove-Item -LiteralPath $StagingDir -Recurse -Force
+    }
+
+    if ($CleanTargets) {
+        Write-Step "Cleaning Cargo target directories (-CleanTargets)"
+        & cargo clean
+        if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (root) exited with $LASTEXITCODE" }
+        $GuiManifest = Join-Path $GuiDir "src-tauri\Cargo.toml"
+        if (Test-Path -LiteralPath $GuiManifest) {
+            & cargo clean --manifest-path $GuiManifest
+            if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (gui) exited with $LASTEXITCODE" }
         }
     }
 

@@ -45,6 +45,19 @@
       "default": false,
       "type": "boolean"
     },
+    "ffmpeg_nvenc_available": {
+      "description": "True only when FFmpeg's `*_nvenc` encoders successfully initialize on the installed driver.",
+      "default": false,
+      "type": "boolean"
+    },
+    "ffmpeg_nvenc_error": {
+      "description": "Human-readable error when FFmpeg NVENC fails runtime initialization (e.g. driver/API mismatch).",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "ffmpeg_qsv_hwaccel": {
       "default": false,
       "type": "boolean"

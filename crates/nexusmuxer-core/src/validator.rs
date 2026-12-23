@@ -2,9 +2,10 @@ use crate::scratch::{resolve_unique_dir_path, resolve_unique_file_path};
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, ContainerFormat, DemuxSidecarKind, DolbyVisionProfile, DvConvertTargetProfile,
     DvProcessingMode, FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode,
-    HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, TargetAudioCodec,
+    HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, Rational, TargetAudioCodec,
     TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind, ValidationIssue,
-    ValidationReport, VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
+    ValidationReport, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
+    VideoTranscodeSpec,
 };
 use nexusmuxer_win32::free_disk_space_bytes;
 use std::collections::{HashMap, HashSet};
@@ -416,6 +417,7 @@ impl JobValidator {
         let mut video_stages_multiplier = 0u64;
         let mut audio_transcode_count = 0u64;
         let mut seen_tracks: HashSet<(usize, u32)> = HashSet::new();
+        let mut recalibrated_inputs: HashMap<usize, (Rational, Rational, f64)> = HashMap::new();
 
         for (op_idx, op) in spec.track_ops.iter().enumerate() {
             if op.source_input_index >= graphs.len() {
@@ -608,6 +610,31 @@ impl JobValidator {
                         &mut required_tools,
                         &mut issues,
                     );
+                    if vspec.fps_mode == VideoFpsChangeMode::ChangeDuration {
+                        if let Some(target_fps) = vspec.target_fps {
+                            let src_fps = match &track.details {
+                                TrackDetails::Video(v) => v
+                                    .frame_rate
+                                    .filter(|r| crate::inspector::is_sane_video_fps(*r)),
+                                _ => None,
+                            }
+                            .or(op.frame_rate_override);
+                            if let (Some(sf), Some(tf_val)) = (
+                                src_fps.and_then(rational_fps_f64),
+                                rational_fps_f64(target_fps),
+                            ) {
+                                let factor = tf_val / sf;
+                                if (factor - 1.0).abs() > 1e-6
+                                    && (0.05..=20.0).contains(&factor)
+                                {
+                                    recalibrated_inputs.insert(
+                                        op.source_input_index,
+                                        (src_fps.unwrap(), target_fps, factor),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 TrackAction::TranscodeAudio(aspec) => {
                     if track.kind != TrackKind::Audio {
@@ -689,6 +716,91 @@ impl JobValidator {
                 "NO_ACTIVE_TRACKS",
                 "No active tracks selected in the job (all tracks are Drop or `track_ops` is empty).",
                 Some("Select at least one track to copy, process, or extract."),
+            );
+        }
+
+        // Pre-flight checks for companion tracks recalibrated by GPU FPS speed changes.
+        let is_mkv_output = matches!(
+            spec.output,
+            JobOutputMode::Mux {
+                target_container: ContainerFormat::Matroska | ContainerFormat::WebM,
+                ..
+            }
+        );
+        let mut recal_input_ids: Vec<usize> = recalibrated_inputs.keys().copied().collect();
+        recal_input_ids.sort_unstable();
+        for input_idx in recal_input_ids {
+            let (src_fps, dst_fps, factor) = recalibrated_inputs[&input_idx];
+            let mut audio_count = 0usize;
+            let mut sub_count = 0usize;
+            let mut needs_ffmpeg_audio = false;
+            let mut needs_seconv_sub = false;
+            let mut has_graphical_sub_non_mkv = false;
+
+            for op in &spec.track_ops {
+                if op.source_input_index != input_idx || matches!(op.action, TrackAction::Drop) {
+                    continue;
+                }
+                let Some(track) = graphs
+                    .get(op.source_input_index)
+                    .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+                else {
+                    continue;
+                };
+                match track.kind {
+                    TrackKind::Audio => {
+                        audio_count += 1;
+                        if matches!(op.action, TrackAction::Copy | TrackAction::ExtractAudioCore) {
+                            needs_ffmpeg_audio = true;
+                            audio_transcode_count += 1;
+                        }
+                    }
+                    TrackKind::Subtitle => {
+                        sub_count += 1;
+                        if !is_mkv_output && matches!(op.action, TrackAction::Copy) {
+                            let is_graphical = matches!(
+                                &track.details,
+                                TrackDetails::Subtitle(s) if s.is_graphical
+                            );
+                            if is_graphical {
+                                has_graphical_sub_non_mkv = true;
+                            } else {
+                                needs_seconv_sub = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if needs_ffmpeg_audio {
+                required_tools.insert(ToolKind::Ffmpeg);
+            }
+            if needs_seconv_sub {
+                required_tools.insert(ToolKind::SubtitleEdit);
+            }
+            if has_graphical_sub_non_mkv {
+                push_issue(
+                    &mut issues,
+                    IssueSeverity::Warning,
+                    "VIDEO_FPS_GRAPHICAL_SUB_NON_MKV",
+                    format!(
+                        "Input #{input_idx} contains graphical subtitles (PGS/VobSub) that cannot be retimed losslessly outside Matroska/WebM."
+                    ),
+                    Some("Output to Matroska (.mkv) for lossless timestamp stretching, or enable OCR to a text format (SRT/ASS/WebVTT)."),
+                );
+            }
+
+            let src_val = rational_fps_f64(src_fps).unwrap_or(0.0);
+            let dst_val = rational_fps_f64(dst_fps).unwrap_or(0.0);
+            push_issue(
+                &mut issues,
+                IssueSeverity::Info,
+                "VIDEO_FPS_DURATION_RECALIBRATION",
+                format!(
+                    "Video FPS speed change ({src_val:.3} -> {dst_val:.3} fps, {factor:.3}x): {audio_count} audio track(s) and {sub_count} subtitle track(s) from input #{input_idx} will be automatically recalibrated."
+                ),
+                None,
             );
         }
 
@@ -1424,6 +1536,14 @@ fn validate_hdr_op(
     }
 }
 
+fn rational_fps_f64(r: Rational) -> Option<f64> {
+    if r.num > 0 && r.den > 0 {
+        Some(r.num as f64 / r.den as f64)
+    } else {
+        None
+    }
+}
+
 fn validate_video_transcode(
     vspec: &VideoTranscodeSpec,
     track: &Track,
@@ -1447,14 +1567,34 @@ fn validate_video_transcode(
         }
         VideoEncoderBackend::FfmpegNvenc => {
             required_tools.insert(ToolKind::Ffmpeg);
-            if !hardware.nvenc_available {
-                push_issue(
-                    issues,
-                    IssueSeverity::Error,
-                    "FFMPEG_NVENC_UNAVAILABLE",
-                    "FFmpeg NVENC encoding requested, but NVENC is not available on this system.",
-                    Some("Check GPU and drivers with `nexmux hardware`."),
-                );
+            if !hardware.ffmpeg_nvenc_available {
+                if let Some(reason) = &hardware.ffmpeg_nvenc_error {
+                    let suggestion = if hardware.nvencc_available {
+                        "Switch Encoder Backend to NVEncC64 (works on your current driver) or update your NVIDIA driver."
+                    } else {
+                        "Update your NVIDIA driver to meet FFmpeg's minimum NVENC API requirement."
+                    };
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "FFMPEG_NVENC_DRIVER_INCOMPATIBLE",
+                        reason.clone(),
+                        Some(suggestion),
+                    );
+                } else {
+                    let suggestion = if hardware.nvencc_available {
+                        "Switch Encoder Backend to NVEncC64 or check GPU and drivers with `nexmux hardware`."
+                    } else {
+                        "Check GPU and drivers with `nexmux hardware`."
+                    };
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "FFMPEG_NVENC_UNAVAILABLE",
+                        "FFmpeg NVENC encoding requested, but FFmpeg NVENC is not available on this system.",
+                        Some(suggestion),
+                    );
+                }
             }
             if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
                 push_issue(
@@ -1558,6 +1698,88 @@ fn validate_video_transcode(
             ),
             Some("Use `codec: hevc` or `codec: av1` for 10-bit, or set `bit_depth: 8`."),
         );
+    }
+
+    if let Some(target_fps) = vspec.target_fps {
+        let Some(target_val) = rational_fps_f64(target_fps).filter(|&v| (1.0..=240.0).contains(&v))
+        else {
+            push_issue(
+                issues,
+                IssueSeverity::Error,
+                "VIDEO_FPS_INVALID",
+                format!(
+                    "Invalid GPU target frame rate ({}/{}); expected a value between 1 and 240 fps.",
+                    target_fps.num, target_fps.den
+                ),
+                Some("Choose a standard FPS preset or enter a valid custom frame rate between 1 and 240 fps."),
+            );
+            return;
+        };
+
+        let source_fps_opt = match &track.details {
+            TrackDetails::Video(v) => v
+                .frame_rate
+                .filter(|r| crate::inspector::is_sane_video_fps(*r)),
+            _ => None,
+        };
+        let source_val_opt = source_fps_opt.and_then(rational_fps_f64);
+
+        match vspec.fps_mode {
+            VideoFpsChangeMode::KeepDuration => {
+                let has_dynamic_hdr = matches!(
+                    &track.details,
+                    TrackDetails::Video(v) if v.hdr.dolby_vision.is_some() || v.hdr.has_hdr10_plus
+                );
+                let fps_differs = source_val_opt
+                    .is_some_and(|src| ((target_val - src) / src).abs() > 1e-4);
+                if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+                    && has_dynamic_hdr
+                    && fps_differs
+                {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Warning,
+                        "VIDEO_FPS_KEEP_DURATION_DYNAMIC_HDR_MISMATCH",
+                        "Keeping original duration while changing FPS duplicates or drops frames, which desynchronizes per-frame Dolby Vision RPU and HDR10+ metadata.",
+                        Some("Use 'Change duration (1:1 frames)' mode or switch HDR handling to 'Static HDR10 only'."),
+                    );
+                }
+            }
+            VideoFpsChangeMode::ChangeDuration => {
+                if let Some(src_val) = source_val_opt {
+                    let speed_factor = target_val / src_val;
+                    if !(0.05..=20.0).contains(&speed_factor) {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "VIDEO_FPS_RATIO_OUT_OF_RANGE",
+                            format!(
+                                "Video FPS speed factor ({speed_factor:.3}x) is outside the supported recalibration range (0.05x-20.0x)."
+                            ),
+                            Some("Choose a target FPS closer to the source frame rate or use 'Keep original duration' mode."),
+                        );
+                    } else if !(0.25..=4.0).contains(&speed_factor) {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Warning,
+                            "VIDEO_FPS_EXTREME_RATIO",
+                            format!(
+                                "Video FPS speed factor ({speed_factor:.3}x) is extreme and may noticeably degrade recalibrated audio quality."
+                            ),
+                            None,
+                        );
+                    }
+                } else {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "VIDEO_FPS_SOURCE_UNKNOWN",
+                        "Cannot change video duration and recalibrate companion tracks because the source video frame rate could not be detected.",
+                        Some("Use 'Keep original duration' mode or verify the source stream with Info tool."),
+                    );
+                }
+            }
+        }
     }
 
     let vendor_gpus: Vec<_> = hardware
@@ -2340,6 +2562,9 @@ mod tests {
                     hdr_mode: VideoHdrEncodeMode::PreserveDynamicHdr,
                     crop: VideoCropMode::AutoHw,
                     resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
                 }),
                 override_language: None,
                 override_title: None,
@@ -2557,5 +2782,342 @@ mod tests {
         assert!(!track_has_extractable_audio_core(&make_audio(
             "A_FLAC", "FLAC", true, false, false, None
         )));
+    }
+
+    #[test]
+    fn validates_ffmpeg_nvenc_runtime_availability_separately_from_nvencc() {
+        use nexusmuxer_protocol::{GpuDeviceInfo, GpuVendor, VideoCropMode, VideoRateControl};
+
+        let mut graph = sample_mkv_graph();
+        graph.tracks[0].details = TrackDetails::Video(VideoTrackDetails {
+            width: 716,
+            height: 576,
+            frame_rate: None,
+            bit_depth: Some(8),
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            hdr: HdrInfo::default(),
+        });
+
+        let scratch = std::env::temp_dir();
+        let mut tools = HashMap::new();
+        tools.insert(ToolKind::MkvMerge, PathBuf::from("mkvmerge.exe"));
+        tools.insert(ToolKind::Ffmpeg, PathBuf::from("ffmpeg.exe"));
+        tools.insert(ToolKind::NvEncC, PathBuf::from("NVEncC64.exe"));
+
+        let err_msg = "FFmpeg NVENC requires NVENC API 13.1 (NVIDIA driver >= 610.00); installed driver 591.44 supports API 13.0. Use NVEncC64 or update your NVIDIA driver.";
+        let incompatible_hw = HardwareCapabilities {
+            cuda_available: true,
+            nvdec_available: true,
+            nvenc_available: true,
+            nvencc_available: true,
+            ffmpeg_nvenc_available: false,
+            ffmpeg_nvenc_error: Some(err_msg.into()),
+            gpus: vec![GpuDeviceInfo {
+                device_id: 0,
+                vendor: GpuVendor::Nvidia,
+                name: "NVIDIA GeForce RTX 2060".into(),
+                vram_mb: Some(6144),
+                driver_version: Some("591.44".into()),
+                supports_h264: true,
+                supports_hevc: true,
+                supports_hevc_10bit: true,
+                supports_av1: false,
+                supports_dynamic_hdr_encode: true,
+                supports_h264_decode: true,
+                supports_hevc_decode: true,
+                supports_hevc_10bit_decode: true,
+                supports_av1_decode: false,
+                supports_vp9_decode: true,
+                is_integrated: false,
+            }],
+            ..Default::default()
+        };
+
+        let make_spec = |backend: VideoEncoderBackend| JobSpec {
+            job_id: "t_ff_nvenc".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: scratch.join("out_ff_nvenc.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(scratch.clone()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend,
+                    codec: TargetVideoCodec::Hevc,
+                    gpu_device_id: Some(0),
+                    rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                    preset: Some("p3".into()),
+                    bit_depth: 10,
+                    hdr_mode: VideoHdrEncodeMode::Sdr,
+                    crop: VideoCropMode::None,
+                    resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let rep_incompat = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::FfmpegNvenc),
+            std::slice::from_ref(&graph),
+            &tools,
+            &incompatible_hw,
+            &scratch,
+        );
+        let issue = rep_incompat
+            .issues
+            .iter()
+            .find(|i| i.code == "FFMPEG_NVENC_DRIVER_INCOMPATIBLE")
+            .expect("expected FFMPEG_NVENC_DRIVER_INCOMPATIBLE error");
+        assert_eq!(issue.severity, IssueSeverity::Error);
+        assert!(issue
+            .suggested_fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("NVEncC64"));
+
+        let compatible_hw = HardwareCapabilities {
+            ffmpeg_nvenc_available: true,
+            ffmpeg_nvenc_error: None,
+            ..incompatible_hw.clone()
+        };
+        let rep_compat = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::FfmpegNvenc),
+            std::slice::from_ref(&graph),
+            &tools,
+            &compatible_hw,
+            &scratch,
+        );
+        assert!(!rep_compat
+            .issues
+            .iter()
+            .any(|i| i.code == "FFMPEG_NVENC_DRIVER_INCOMPATIBLE"
+                || i.code == "FFMPEG_NVENC_UNAVAILABLE"));
+
+        let rep_nvencc = JobValidator::validate(
+            &make_spec(VideoEncoderBackend::NvEncC),
+            std::slice::from_ref(&graph),
+            &tools,
+            &incompatible_hw,
+            &scratch,
+        );
+        assert!(!rep_nvencc
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error));
+    }
+
+    #[test]
+    fn validates_gpu_video_fps_modes_and_recalibration() {
+        use nexusmuxer_protocol::{GpuDeviceInfo, GpuVendor, VideoCropMode, VideoRateControl};
+
+        let scratch = std::env::temp_dir();
+        let mut tools = HashMap::new();
+        tools.insert(ToolKind::MkvMerge, PathBuf::from("mkvmerge.exe"));
+        tools.insert(ToolKind::NvEncC, PathBuf::from("NVEncC64.exe"));
+        tools.insert(ToolKind::Ffmpeg, PathBuf::from("ffmpeg.exe"));
+        let hw = HardwareCapabilities {
+            cuda_available: true,
+            nvdec_available: true,
+            nvenc_available: true,
+            nvencc_available: true,
+            gpus: vec![GpuDeviceInfo {
+                device_id: 0,
+                vendor: GpuVendor::Nvidia,
+                name: "NVIDIA GeForce RTX 2060".into(),
+                vram_mb: Some(6144),
+                driver_version: Some("621.47".into()),
+                supports_h264: true,
+                supports_hevc: true,
+                supports_hevc_10bit: true,
+                supports_av1: false,
+                supports_dynamic_hdr_encode: true,
+                supports_h264_decode: true,
+                supports_hevc_decode: true,
+                supports_hevc_10bit_decode: true,
+                supports_av1_decode: false,
+                supports_vp9_decode: true,
+                is_integrated: false,
+            }],
+            ..Default::default()
+        };
+
+        let make_spec = |graph: &MediaGraph,
+                         target_fps: Option<Rational>,
+                         fps_mode: VideoFpsChangeMode,
+                         hdr_mode: VideoHdrEncodeMode| JobSpec {
+            job_id: "t_fps".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: scratch.join("out_fps.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(scratch.clone()),
+            track_ops: vec![
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend: VideoEncoderBackend::NvEncC,
+                        codec: TargetVideoCodec::Hevc,
+                        gpu_device_id: Some(0),
+                        rate_control: VideoRateControl::ConstantQuality { value: 20.0 },
+                        preset: Some("P6".into()),
+                        bit_depth: 10,
+                        hdr_mode,
+                        crop: VideoCropMode::None,
+                        resize: None,
+                        target_fps,
+                        fps_mode,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+                TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 1,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                },
+            ],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        // 1. Unknown source FPS with ChangeDuration emits VIDEO_FPS_SOURCE_UNKNOWN error.
+        let g_no_fps = sample_mkv_graph();
+        let rep_unknown = JobValidator::validate(
+            &make_spec(
+                &g_no_fps,
+                Some(Rational { num: 48, den: 1 }),
+                VideoFpsChangeMode::ChangeDuration,
+                VideoHdrEncodeMode::Sdr,
+            ),
+            std::slice::from_ref(&g_no_fps),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(rep_unknown
+            .issues
+            .iter()
+            .any(|i| i.code == "VIDEO_FPS_SOURCE_UNKNOWN" && i.severity == IssueSeverity::Error));
+
+        // 2. Invalid FPS emits VIDEO_FPS_INVALID error.
+        let rep_invalid = JobValidator::validate(
+            &make_spec(
+                &g_no_fps,
+                Some(Rational { num: 500, den: 1 }),
+                VideoFpsChangeMode::KeepDuration,
+                VideoHdrEncodeMode::Sdr,
+            ),
+            std::slice::from_ref(&g_no_fps),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(rep_invalid
+            .issues
+            .iter()
+            .any(|i| i.code == "VIDEO_FPS_INVALID" && i.severity == IssueSeverity::Error));
+
+        // 3. KeepDuration + PreserveDynamicHdr with DV video & differing FPS emits warning.
+        let mut g_24 = sample_mkv_graph();
+        if let TrackDetails::Video(ref mut v) = g_24.tracks[0].details {
+            v.frame_rate = Some(Rational { num: 24, den: 1 });
+        }
+        let rep_keep_dv = JobValidator::validate(
+            &make_spec(
+                &g_24,
+                Some(Rational { num: 48, den: 1 }),
+                VideoFpsChangeMode::KeepDuration,
+                VideoHdrEncodeMode::PreserveDynamicHdr,
+            ),
+            std::slice::from_ref(&g_24),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(rep_keep_dv.issues.iter().any(|i| {
+            i.code == "VIDEO_FPS_KEEP_DURATION_DYNAMIC_HDR_MISMATCH"
+                && i.severity == IssueSeverity::Warning
+        }));
+
+        // 4. ChangeDuration 24 -> 48 fps requires ffmpeg for copied audio and emits info summary.
+        let mut tools_no_ff = tools.clone();
+        tools_no_ff.remove(&ToolKind::Ffmpeg);
+        let rep_change_no_ff = JobValidator::validate(
+            &make_spec(
+                &g_24,
+                Some(Rational { num: 48, den: 1 }),
+                VideoFpsChangeMode::ChangeDuration,
+                VideoHdrEncodeMode::Sdr,
+            ),
+            std::slice::from_ref(&g_24),
+            &tools_no_ff,
+            &hw,
+            &scratch,
+        );
+        assert!(rep_change_no_ff
+            .issues
+            .iter()
+            .any(|i| i.code == "VIDEO_FPS_DURATION_RECALIBRATION"
+                && i.severity == IssueSeverity::Info));
+        assert!(rep_change_no_ff
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_TOOL" && i.message.contains("ffmpeg")));
+
+        let rep_change_ok = JobValidator::validate(
+            &make_spec(
+                &g_24,
+                Some(Rational { num: 48, den: 1 }),
+                VideoFpsChangeMode::ChangeDuration,
+                VideoHdrEncodeMode::Sdr,
+            ),
+            std::slice::from_ref(&g_24),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(!rep_change_ok
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error));
     }
 }

@@ -1620,11 +1620,12 @@ fn print_doctor_report(status: &ToolchainStatus) {
 fn print_hardware_report(hw: &HardwareCapabilities) {
     println!("=== NexusMuxer (NexMux) — GPU Hardware Capabilities ===");
     println!(
-        "NVIDIA:  CUDA={} | NVDEC={} | NVENC={} | NVEncC={} | FFmpeg CUDA={}",
+        "NVIDIA:  CUDA={} | NVDEC={} | NVENC={} | NVEncC={} | FFmpeg NVENC={} | FFmpeg CUDA={}",
         yes_no(hw.cuda_available),
         yes_no(hw.nvdec_available),
         yes_no(hw.nvenc_available),
         yes_no(hw.nvencc_available),
+        yes_no(hw.ffmpeg_nvenc_available),
         yes_no(hw.ffmpeg_cuda_hwaccel),
     );
     println!(

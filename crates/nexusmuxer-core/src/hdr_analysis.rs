@@ -109,6 +109,27 @@ pub enum HdrAnalysisError {
 
     #[error("Invalid edit specification: {0}")]
     InvalidSpec(String),
+
+    #[error("Analysis cancelled by user")]
+    Cancelled,
+}
+
+fn is_cancelled(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    cancel.is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_cancelled(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match cancel {
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
 }
 
 struct TempWorkDir {
@@ -227,7 +248,11 @@ async fn get_or_extract_rpu_cached(
     tools: &HashMap<ToolKind, PathBuf>,
     total_duration_sec: Option<f64>,
     progress_cb: Option<&HdrProgressCallback>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<PathBuf, HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     if is_rpu_bin_file(input_path) {
         return Ok(input_path.to_path_buf());
     }
@@ -236,8 +261,17 @@ async fn get_or_extract_rpu_cached(
         let dir = hdr_cache_dir();
         std::fs::create_dir_all(&dir)?;
         let out = dir.join(format!("uncached_{}_rpu.bin", uuid::Uuid::new_v4().simple()));
-        extract_rpu_to_file(input_path, &out, None, None, tools, total_duration_sec, progress_cb)
-            .await?;
+        extract_rpu_to_file(
+            input_path,
+            &out,
+            None,
+            None,
+            tools,
+            total_duration_sec,
+            progress_cb,
+            cancel,
+        )
+        .await?;
         return Ok(out);
     };
 
@@ -273,6 +307,7 @@ async fn get_or_extract_rpu_cached(
         tools,
         total_duration_sec,
         progress_cb,
+        cancel,
     )
     .await
     {
@@ -303,7 +338,11 @@ async fn get_or_extract_hdr10plus_cached(
     tools: &HashMap<ToolKind, PathBuf>,
     total_duration_sec: Option<f64>,
     progress_cb: Option<&HdrProgressCallback>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<PathBuf, HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     if is_hdr10plus_json_file(input_path) {
         return Ok(input_path.to_path_buf());
     }
@@ -315,7 +354,15 @@ async fn get_or_extract_hdr10plus_cached(
             "uncached_{}_hdr10plus.json",
             uuid::Uuid::new_v4().simple()
         ));
-        extract_hdr10plus_to_file(input_path, &out, tools, total_duration_sec, progress_cb).await?;
+        extract_hdr10plus_to_file(
+            input_path,
+            &out,
+            tools,
+            total_duration_sec,
+            progress_cb,
+            cancel,
+        )
+        .await?;
         return Ok(out);
     };
 
@@ -346,9 +393,15 @@ async fn get_or_extract_hdr10plus_cached(
         None,
         None,
     );
-    if let Err(err) =
-        extract_hdr10plus_to_file(input_path, &part_path, tools, total_duration_sec, progress_cb)
-            .await
+    if let Err(err) = extract_hdr10plus_to_file(
+        input_path,
+        &part_path,
+        tools,
+        total_duration_sec,
+        progress_cb,
+        cancel,
+    )
+    .await
     {
         let _ = std::fs::remove_file(&part_path);
         return Err(err);
@@ -476,6 +529,19 @@ async fn run_tool_capture(
     args: &[String],
     working_dir: Option<&Path>,
 ) -> Result<String, HdrAnalysisError> {
+    run_tool_capture_cancellable(program, tool, args, working_dir, None).await
+}
+
+async fn run_tool_capture_cancellable(
+    program: &Path,
+    tool: ToolKind,
+    args: &[String],
+    working_dir: Option<&Path>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<String, HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     let mut cmd = build_hidden_command(program, tool);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -485,13 +551,41 @@ async fn run_tool_capture(
         cmd.current_dir(dir);
     }
     let job = Win32JobObject::new().ok();
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     attach_analysis_child_controls(child.id(), job.as_ref());
-    let output = child.wait_with_output().await?;
+
+    let mut stdout_r = child.stdout.take();
+    let mut stderr_r = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_r {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_r {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_cancelled(&mut cancel) => {
+            let _ = child.kill().await;
+            drop(job);
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return Err(HdrAnalysisError::Cancelled);
+        }
+    };
     drop(job);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
+    let stdout = out_task.await.unwrap_or_default();
+    let stderr = err_task.await.unwrap_or_default();
+    if !status.success() {
         let detail = if stderr.trim().is_empty() {
             stdout.trim().to_string()
         } else {
@@ -499,14 +593,14 @@ async fn run_tool_capture(
         };
         return Err(HdrAnalysisError::ToolFailed {
             tool,
-            code: output.status.code(),
+            code: status.code(),
             detail,
         });
     }
     Ok(if stdout.trim().is_empty() {
-        stderr.to_string()
+        stderr
     } else {
-        stdout.to_string()
+        stdout
     })
 }
 
@@ -633,7 +727,11 @@ async fn run_piped_extract(
     consumer_tool: ToolKind,
     consumer_args: &[String],
     progress_ctx: Option<(&str, &str, Option<f64>, Option<&HdrProgressCallback>)>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     #[cfg(windows)]
     let pipe = nexusmuxer_win32::create_large_pipe(HDR_OS_PIPE_BUFFER_BYTES).ok();
     #[cfg(not(windows))]
@@ -702,7 +800,18 @@ async fn run_piped_extract(
             String::from_utf8_lossy(&buf).to_string()
         });
 
-        let (p_status, c_status) = tokio::join!(prod.wait(), cons.wait());
+        let (p_status, c_status) = tokio::select! {
+            pair = async { tokio::join!(prod.wait(), cons.wait()) } => pair,
+            _ = wait_cancelled(&mut cancel) => {
+                let _ = prod.kill().await;
+                let _ = cons.kill().await;
+                drop(job);
+                let _ = tokio::join!(prod.wait(), cons.wait());
+                p_err_task.abort();
+                c_err_task.abort();
+                return Err(HdrAnalysisError::Cancelled);
+            }
+        };
         drop(job);
         let p_stderr = p_err_task.await.unwrap_or_default();
         let c_stderr = c_err_task.await.unwrap_or_default();
@@ -796,7 +905,19 @@ async fn run_piped_extract(
         String::from_utf8_lossy(&buf).to_string()
     });
 
-    let (p_status, c_status) = tokio::join!(prod.wait(), cons.wait());
+    let (p_status, c_status) = tokio::select! {
+        pair = async { tokio::join!(prod.wait(), cons.wait()) } => pair,
+        _ = wait_cancelled(&mut cancel) => {
+            let _ = prod.kill().await;
+            let _ = cons.kill().await;
+            drop(job);
+            let _ = tokio::join!(prod.wait(), cons.wait());
+            pump.abort();
+            p_err_task.abort();
+            c_err_task.abort();
+            return Err(HdrAnalysisError::Cancelled);
+        }
+    };
     drop(job);
     let _ = pump.await;
     let p_stderr = p_err_task.await.unwrap_or_default();
@@ -829,7 +950,11 @@ async fn extract_rpu_to_file(
     tools: &HashMap<ToolKind, PathBuf>,
     total_duration_sec: Option<f64>,
     progress_cb: Option<&HdrProgressCallback>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     let dovi = tools
         .get(&ToolKind::DoviTool)
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::DoviTool))?;
@@ -849,7 +974,7 @@ async fn extract_rpu_to_file(
             "-o".to_string(),
             out_rpu.to_string_lossy().to_string(),
         ];
-        run_tool_capture(dovi, ToolKind::DoviTool, &args, None).await?;
+        run_tool_capture_cancellable(dovi, ToolKind::DoviTool, &args, None, cancel).await?;
         return Ok(());
     }
 
@@ -910,6 +1035,7 @@ async fn extract_rpu_to_file(
         ToolKind::DoviTool,
         &dovi_args,
         progress_ctx,
+        cancel,
     )
     .await
 }
@@ -920,7 +1046,11 @@ async fn extract_hdr10plus_to_file(
     tools: &HashMap<ToolKind, PathBuf>,
     total_duration_sec: Option<f64>,
     progress_cb: Option<&HdrProgressCallback>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     let hdr_tool = tools
         .get(&ToolKind::Hdr10PlusTool)
         .ok_or(HdrAnalysisError::MissingTool(ToolKind::Hdr10PlusTool))?;
@@ -940,7 +1070,7 @@ async fn extract_hdr10plus_to_file(
             "-o".to_string(),
             out_json.to_string_lossy().to_string(),
         ];
-        run_tool_capture(hdr_tool, ToolKind::Hdr10PlusTool, &args, None).await?;
+        run_tool_capture_cancellable(hdr_tool, ToolKind::Hdr10PlusTool, &args, None, cancel).await?;
         return Ok(());
     }
 
@@ -997,6 +1127,7 @@ async fn extract_hdr10plus_to_file(
         ToolKind::Hdr10PlusTool,
         &tool_args,
         progress_ctx,
+        cancel,
     )
     .await
 }
@@ -2228,7 +2359,7 @@ pub async fn inspect_dv_fel_with_progress_cached(
 
     if use_full_scan {
         let rpu_path =
-            get_or_extract_rpu_cached(path, &tools, duration_sec, progress.as_ref()).await?;
+            get_or_extract_rpu_cached(path, &tools, duration_sec, progress.as_ref(), None).await?;
 
         emit_progress(
             progress.as_ref(),
@@ -2293,6 +2424,7 @@ pub async fn inspect_dv_fel_with_progress_cached(
                     Some(ts),
                     Some(1.0),
                     &tools_clone,
+                    None,
                     None,
                     None,
                 )
@@ -2502,6 +2634,30 @@ pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
     graph_cache: Option<&MediaGraphCache>,
     progress: Option<HdrProgressCallback>,
 ) -> Result<DynamicHdrStats, HdrAnalysisError> {
+    inspect_dynamic_hdr_stats_with_progress_cached_cancellable(
+        path,
+        max_points,
+        toolchain,
+        graph_cache,
+        progress,
+        None,
+    )
+    .await
+}
+
+/// Same as [`inspect_dynamic_hdr_stats_with_progress_cached`] with an optional cancellation receiver
+/// that terminates active child processes via Win32 Job Object and discards partial cache files.
+pub async fn inspect_dynamic_hdr_stats_with_progress_cached_cancellable(
+    path: &Path,
+    max_points: Option<usize>,
+    toolchain: &ToolchainManager,
+    graph_cache: Option<&MediaGraphCache>,
+    progress: Option<HdrProgressCallback>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<DynamicHdrStats, HdrAnalysisError> {
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
     if !path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(path.to_path_buf()));
     }
@@ -2564,7 +2720,11 @@ pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
             None,
             None,
         );
-        match inspect_container_metadata(path, &tools, graph_cache).await {
+        let probe_res = tokio::select! {
+            r = inspect_container_metadata(path, &tools, graph_cache) => r,
+            _ = wait_cancelled(&mut cancel) => return Err(HdrAnalysisError::Cancelled),
+        };
+        match probe_res {
             Ok(graph) => {
                 duration_sec = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
                 if let Some(video) = graph.tracks.iter().find(|t| t.kind == TrackKind::Video) {
@@ -2587,9 +2747,24 @@ pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
         }
     }
 
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
+
     if try_dv && tools.contains_key(&ToolKind::DoviTool) {
-        match get_or_extract_rpu_cached(path, &tools, duration_sec, progress.as_ref()).await {
+        match get_or_extract_rpu_cached(
+            path,
+            &tools,
+            duration_sec,
+            progress.as_ref(),
+            cancel.clone(),
+        )
+        .await
+        {
             Ok(rpu_path) => {
+                if is_cancelled(cancel.as_ref()) {
+                    return Err(HdrAnalysisError::Cancelled);
+                }
                 emit_progress(
                     progress.as_ref(),
                     "parsing_rpu",
@@ -2614,13 +2789,29 @@ pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
                     Err(e) => warnings.push(format!("RPU parser task failed: {e}")),
                 }
             }
+            Err(HdrAnalysisError::Cancelled) => return Err(HdrAnalysisError::Cancelled),
             Err(e) => warnings.push(format!("Dolby Vision RPU extraction skipped: {e}")),
         }
     }
 
+    if is_cancelled(cancel.as_ref()) {
+        return Err(HdrAnalysisError::Cancelled);
+    }
+
     if try_hdr10p && tools.contains_key(&ToolKind::Hdr10PlusTool) {
-        match get_or_extract_hdr10plus_cached(path, &tools, duration_sec, progress.as_ref()).await {
+        match get_or_extract_hdr10plus_cached(
+            path,
+            &tools,
+            duration_sec,
+            progress.as_ref(),
+            cancel.clone(),
+        )
+        .await
+        {
             Ok(json_path) => {
+                if is_cancelled(cancel.as_ref()) {
+                    return Err(HdrAnalysisError::Cancelled);
+                }
                 emit_progress(
                     progress.as_ref(),
                     "parsing_hdr10plus",
@@ -2645,6 +2836,7 @@ pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
                     Err(e) => warnings.push(format!("HDR10+ parser task failed: {e}")),
                 }
             }
+            Err(HdrAnalysisError::Cancelled) => return Err(HdrAnalysisError::Cancelled),
             Err(e) => warnings.push(format!("HDR10+ extraction skipped: {e}")),
         }
     }
@@ -2729,7 +2921,7 @@ pub async fn edit_rpu_metadata_with_progress_cached(
                 dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
             }
         }
-        get_or_extract_rpu_cached(&spec.input_path, &tools, dur, progress.as_ref()).await?
+        get_or_extract_rpu_cached(&spec.input_path, &tools, dur, progress.as_ref(), None).await?
     };
 
     emit_progress(
@@ -3009,7 +3201,8 @@ pub async fn export_dynamic_hdr_plot_with_progress_cached(
                         dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
                     }
                 }
-                get_or_extract_hdr10plus_cached(input_path, &tools, dur, progress.as_ref()).await?
+                get_or_extract_hdr10plus_cached(input_path, &tools, dur, progress.as_ref(), None)
+                    .await?
             };
             emit_progress(
                 progress.as_ref(),
@@ -3063,7 +3256,7 @@ pub async fn export_dynamic_hdr_plot_with_progress_cached(
                         dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
                     }
                 }
-                get_or_extract_rpu_cached(input_path, &tools, dur, progress.as_ref()).await?
+                get_or_extract_rpu_cached(input_path, &tools, dur, progress.as_ref(), None).await?
             };
 
             let mut args = vec![
@@ -3243,5 +3436,24 @@ mod tests {
         assert!(files[3].is_file(), "newest file must remain");
         assert!(!files[1].exists(), "older unprotected file should be pruned");
         assert!(!files[2].exists(), "older unprotected file should be pruned");
+    }
+
+    #[tokio::test]
+    async fn inspect_dynamic_hdr_stats_returns_cancelled_when_pre_cancelled() {
+        let dir = TempWorkDir::new("nexmux_hdr_cancel").unwrap();
+        let dummy = dir.path().join("sample.mkv");
+        std::fs::write(&dummy, b"dummy").unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let tc = ToolchainManager::new(crate::toolchain::ToolchainConfig::default());
+        let res = inspect_dynamic_hdr_stats_with_progress_cached_cancellable(
+            &dummy,
+            None,
+            &tc,
+            None,
+            None,
+            Some(rx),
+        )
+        .await;
+        assert!(matches!(res, Err(HdrAnalysisError::Cancelled)));
     }
 }

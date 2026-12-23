@@ -356,6 +356,78 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
           return action.include_el
             ? (t ? t("action.demuxDvFull") : "Demux DV (BL+EL+RPU)")
             : (t ? t("action.demuxDvNoEl") : "Demux DV (BL+RPU)");
+        case "advanced": {
+          const parts: string[] = [];
+          const dv = action.dolby_vision;
+          const h10p = action.hdr10_plus;
+          if (dv && dv.dv_op !== "keep") {
+            switch (dv.dv_op) {
+              case "strip":
+                parts.push(t ? t("action.stripDvShort") : "Strip DV");
+                break;
+              case "convert_profile": {
+                const prof = dv.target_profile ?? "profile81_lossless";
+                if (prof === "profile81_lossless") {
+                  parts.push(
+                    dv.crop_rpu
+                      ? (t ? t("action.convertDv7To81Crop") : "DV P7 -> 8.1 (Crop L5)")
+                      : (t ? t("action.convertDv7To81") : "DV P7 -> 8.1")
+                  );
+                } else if (prof === "profile81_preserve_mapping") {
+                  parts.push(t ? t("action.dvTo81Map") : "DV -> 8.1 (Keep Map)");
+                } else if (prof === "profile7_mel") {
+                  parts.push(t ? t("action.dvTo7Mel") : "DV -> P7 MEL");
+                } else if (prof === "profile84_hlg") {
+                  parts.push(t ? t("action.dvTo84Hlg") : "DV -> 8.4 HLG");
+                }
+                break;
+              }
+              case "bake_dv7_fel_to81":
+                parts.push(
+                  `Bake DV7 FEL -> 8.1 (${formatFelBackendLabel(dv.backend)} Q=${dv.quality})`
+                );
+                break;
+              case "inject_rpu":
+                parts.push(
+                  t
+                    ? t("action.injectRpu", { index: dv.rpu_input_index })
+                    : `Inject RPU (#${dv.rpu_input_index})`
+                );
+                break;
+              case "mux_external_el":
+                parts.push(
+                  t
+                    ? t("action.muxExternalEl", { index: dv.el_input_index })
+                    : `Mux EL (#${dv.el_input_index}) -> P7`
+                );
+                break;
+            }
+          }
+          if (h10p && h10p.hdr10p_op !== "keep") {
+            switch (h10p.hdr10p_op) {
+              case "strip":
+                parts.push(t ? t("action.stripHdr10Plus") : "Strip HDR10+");
+                break;
+              case "inject_json":
+                parts.push(
+                  t
+                    ? t("action.injectHdr10Plus", { index: h10p.json_input_index })
+                    : `Inject HDR10+ (#${h10p.json_input_index})`
+                );
+                break;
+              case "convert_to_dv81":
+                parts.push(
+                  h10p.drop_hdr10_plus_after
+                    ? (t ? t("action.hdr10pToDv81Drop") : "HDR10+ -> DV 8.1 (Drop H10+)")
+                    : (t ? t("action.convertHdr10PlusToDv81") : "HDR10+ -> DV 8.1")
+                );
+                break;
+            }
+          }
+          return parts.length > 0
+            ? parts.join(" + ")
+            : (t ? t("action.advancedNoop") : "DV/HDR: Keep");
+        }
       }
   }
 }
@@ -607,4 +679,47 @@ export function makeUid(prefix = "id"): string {
 export function recommendedCpuParallelism(): number {
   const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
   return Math.max(2, Math.min(4, Math.floor(cores / 2)));
+}
+
+/**
+ * Returns true only when an audio track carries an extractable core substream
+ * (extended DTS such as DTS-HD MA / HRA / DTS:X / DTS-ES for `dca_core`,
+ * or Dolby TrueHD with Atmos/extension substream for `truehd_core`).
+ */
+export function hasExtractableAudioCore(track: Track): boolean {
+  if (track.kind !== "audio" || track.details.type !== "audio") {
+    return false;
+  }
+  const codecText = `${track.codec_id} ${track.codec_name}`.toLowerCase();
+  const miFormatLines: string[] = [];
+  if (track.mediainfo_text) {
+    for (const rawLine of track.mediainfo_text.split(/\r?\n/)) {
+      const colonIdx = rawLine.indexOf(":");
+      if (colonIdx <= 0) continue;
+      const key = rawLine.slice(0, colonIdx).trim().toLowerCase();
+      if (key.startsWith("format") || key === "commercial name" || key.startsWith("codec id")) {
+        miFormatLines.push(rawLine.slice(colonIdx + 1).trim());
+      }
+    }
+  }
+  const formatText = `${codecText} ${miFormatLines.join(" ").toLowerCase()}`;
+
+  if (codecText.includes("dts") || codecText.includes("dca")) {
+    if (/\b(express|lbr)\b/i.test(formatText)) {
+      return false;
+    }
+    return (
+      track.details.is_lossless ||
+      track.details.has_dts_x ||
+      /\b(dts[- ]?hd|dtshd|dts:x|master audio|high resolution|hra|xll|xbr|x96|xch|xxch|96\/24|dts[- ]?es|es\s+(?:discrete|matrix))\b/i.test(
+        formatText
+      )
+    );
+  }
+
+  if (codecText.includes("truehd") || codecText.includes("mlp")) {
+    return track.details.has_atmos || /\b(atmos|16-ch)\b/i.test(formatText);
+  }
+
+  return false;
 }

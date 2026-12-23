@@ -507,7 +507,7 @@ async fn query_tool_version(kind: ToolKind, bin_path: &Path) -> Result<String, S
         ToolKind::VsPipe => &["--version"],
         // tsMuxeR prints its version when invoked with no arguments.
         ToolKind::TsMuxer => &[],
-        ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2 => unreachable!(),
+        ToolKind::FelBaker | ToolKind::Ffms2 => unreachable!(),
     };
 
     let mut cmd = Command::new(bin_path);
@@ -631,5 +631,14 @@ mod tests {
         assert!(!ToolKind::Ffms2.is_required_core());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toolchain_list_uses_mediainfo_cli_without_dead_dll_entry() {
+        assert!(ToolKind::ALL.contains(&ToolKind::MediaInfoCli));
+        assert_eq!(ToolKind::MediaInfoCli.windows_filename(), "MediaInfo.exe");
+        assert!(ToolKind::ALL
+            .iter()
+            .all(|k| !k.windows_filename().eq_ignore_ascii_case("MediaInfo.dll")));
     }
 }

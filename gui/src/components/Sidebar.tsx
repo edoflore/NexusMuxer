@@ -9,7 +9,6 @@ import {
   Wrench,
 } from "lucide-react";
 import { useI18n } from "../i18n";
-import logoUrl from "../assets/logo.png";
 import type { AppNavSection } from "../types/ipc";
 
 interface SidebarProps {
@@ -70,9 +69,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
   return (
     <aside className="left-rail" aria-label={t("nav.ariaLabel")}>
-      <div className="sidebar-brand" title="NexusMuxer">
-        <img src={logoUrl} alt="NexusMuxer" className="sidebar-brand-logo" />
-      </div>
       {items.map((item) => (
         <button
           key={item.id}

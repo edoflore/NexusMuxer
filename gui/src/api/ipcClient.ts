@@ -232,6 +232,15 @@ export const ipcApi = {
   clearFinishedJobs: (): Promise<{ removed_count: number }> =>
     ipcCall({ method: "clear_finished_jobs" }, "jobs_cleared"),
 
+  resolveOutputPath: (
+    path: string,
+    is_directory = false
+  ): Promise<{ original_path: string; resolved_path: string; renamed: boolean }> =>
+    ipcCall(
+      { method: "resolve_output_path", params: { path, is_directory } },
+      "output_path_resolved"
+    ),
+
   onJobEvent: (cb: (ev: JobEvent) => void): Promise<UnlistenFn> =>
     listen<JobEvent>("nexusmuxer://job-event", (event) => cb(event.payload)),
   onAnalysisProgress: (cb: (ev: AnalysisProgressEvent) => void): Promise<UnlistenFn> =>

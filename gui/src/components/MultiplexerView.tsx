@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   CheckSquare,
   Copy,
+  CornerDownRight,
   FilePlus2,
   FileSearch,
   FileText,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   Scan,
   Sliders,
+  Sparkles,
   Square,
   Subtitles,
   Trash2,
@@ -36,6 +38,7 @@ import type {
   AutoCropResult,
   CleanupPolicy,
   ContainerFormat,
+  DemuxSidecarRowState,
   HardwareCapabilities,
   MuxSubTab,
   MuxTabState,
@@ -79,6 +82,11 @@ interface MultiplexerViewProps {
   onPlanTab: (tabId: string) => Promise<void>;
   onSubmitTab: (tabId: string, startImmediately: boolean) => Promise<void>;
   onDetectCrop: (sourcePath: string) => Promise<AutoCropResult | null>;
+  onResolveOutputPath: (
+    tabId: string,
+    candidatePath: string,
+    isDirectory?: boolean
+  ) => Promise<void>;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onInspectSourcePath: (path: string) => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
@@ -99,6 +107,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
   onPlanTab,
   onSubmitTab,
   onDetectCrop,
+  onResolveOutputPath,
   onOpenContextMenu,
   onInspectSourcePath,
   onNotify,
@@ -160,6 +169,61 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
 
   const selectedTrack: TrackRowState | null =
     tab.tracks.find((r) => r.uid === tab.selectedTrackUid) ?? null;
+
+  let selectedSidecar: { parentRow: TrackRowState; sidecar: DemuxSidecarRowState } | null = null;
+  if (tab.outputMode === "demux" && tab.selectedSidecarUid) {
+    for (const r of tab.tracks) {
+      const found = (r.demuxSidecars ?? []).find((sc) => sc.uid === tab.selectedSidecarUid);
+      if (found) {
+        selectedSidecar = { parentRow: r, sidecar: found };
+        break;
+      }
+    }
+  }
+
+  const handleSidecarUpdate = (
+    parentUid: string,
+    sidecarUid: string,
+    updater: (sc: DemuxSidecarRowState) => DemuxSidecarRowState
+  ) => {
+    updateCurrent((prev) => ({
+      ...prev,
+      tracks: prev.tracks.map((r) =>
+        r.uid !== parentUid
+          ? r
+          : {
+              ...r,
+              demuxSidecars: (r.demuxSidecars ?? []).map((sc) =>
+                sc.uid === sidecarUid ? updater(sc) : sc
+              ),
+            }
+      ),
+      validationReport: null,
+      dagPlan: null,
+    }));
+  };
+
+  const toggleSidecarEnabled = (parentUid: string, sidecarUid: string) => {
+    handleSidecarUpdate(parentUid, sidecarUid, (sc) => ({ ...sc, enabled: !sc.enabled }));
+  };
+
+  const enableOnlySidecar = (parentUid: string, sidecarUid: string) => {
+    updateCurrent((prev) => ({
+      ...prev,
+      tracks: prev.tracks.map((r) => ({
+        ...r,
+        operation: { ...r.operation, action: { op: "drop" } },
+        demuxSidecars: (r.demuxSidecars ?? []).map((sc) => ({
+          ...sc,
+          enabled: r.uid === parentUid && sc.uid === sidecarUid,
+        })),
+      })),
+      selectedTrackUid: parentUid,
+      selectedSidecarUid: sidecarUid,
+      validationReport: null,
+      dagPlan: null,
+    }));
+  };
 
   const browseSourceFiles = async () => {
     try {
@@ -282,6 +346,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         selectedTrackUid: nextTracks.some((tr) => tr.uid === prev.selectedTrackUid)
           ? prev.selectedTrackUid
           : nextTracks[0]?.uid ?? null,
+        selectedSidecarUid: nextTracks.some((tr) =>
+          (tr.demuxSidecars ?? []).some((sc) => sc.uid === prev.selectedSidecarUid)
+        )
+          ? prev.selectedSidecarUid
+          : null,
         validationReport: null,
         dagPlan: null,
       };
@@ -348,28 +417,30 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
       tracks: [],
       selectedSourceUid: null,
       selectedTrackUid: null,
+      selectedSidecarUid: null,
       validationReport: null,
       dagPlan: null,
     }));
   };
 
   const setDestinationFromSource = (src: SourceEntry) => {
-    updateCurrent((prev) => {
-      if (prev.outputMode === "demux") {
-        return {
-          ...prev,
-          demuxDir: suggestDemuxTargetDir(src.path, prev.demuxCreateFolder),
-          validationReport: null,
-          dagPlan: null,
-        };
-      }
-      return {
+    if (tab.outputMode === "demux") {
+      updateCurrent((prev) => ({
         ...prev,
-        outputPath: suggestMuxOutputPath(src.path, prev.targetContainer),
+        demuxDir: suggestDemuxTargetDir(src.path, prev.demuxCreateFolder),
         validationReport: null,
         dagPlan: null,
-      };
-    });
+      }));
+      return;
+    }
+    const candidate = suggestMuxOutputPath(src.path, tab.targetContainer);
+    updateCurrent((prev) => ({
+      ...prev,
+      outputPath: candidate,
+      validationReport: null,
+      dagPlan: null,
+    }));
+    void onResolveOutputPath(tab.id, candidate, tab.outputMode === "bluray" && !tab.blurayAsIso);
   };
 
   const handleToggleDemuxCreateFolder = (createFolder: boolean) => {
@@ -394,7 +465,14 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
             ? { op: "copy" as const }
             : r.lastActiveAction
           : { op: "drop" as const };
-        return { ...r, operation: { ...r.operation, action: nextAction } };
+        return {
+          ...r,
+          operation: { ...r.operation, action: nextAction },
+          demuxSidecars:
+            !enabled && r.demuxSidecars
+              ? r.demuxSidecars.map((sc) => ({ ...sc, enabled: false }))
+              : r.demuxSidecars,
+        };
       }),
       validationReport: null,
       dagPlan: null,
@@ -414,6 +492,10 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
               : r.lastActiveAction
             : { op: "drop" as const },
         },
+        demuxSidecars:
+          !enabled && r.demuxSidecars
+            ? r.demuxSidecars.map((sc) => ({ ...sc, enabled: false }))
+            : r.demuxSidecars,
       })),
       validationReport: null,
       dagPlan: null,
@@ -434,6 +516,10 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                 : r.lastActiveAction
               : { op: "drop" as const },
         },
+        demuxSidecars:
+          kind !== "video" && r.demuxSidecars
+            ? r.demuxSidecars.map((sc) => ({ ...sc, enabled: false }))
+            : r.demuxSidecars,
       })),
       validationReport: null,
       dagPlan: null,
@@ -585,7 +671,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
       null;
 
     if (clickedRow && clickedRow.uid !== tab.selectedTrackUid) {
-      updateCurrent((prev) => ({ ...prev, selectedTrackUid: clickedRow.uid }));
+      updateCurrent((prev) => ({
+        ...prev,
+        selectedTrackUid: clickedRow.uid,
+        selectedSidecarUid: null,
+      }));
     }
 
     const rowIdx = row ? tab.tracks.findIndex((r) => r.uid === row.uid) : -1;
@@ -691,6 +781,49 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
     onOpenContextMenu(e.clientX, e.clientY, items);
   };
 
+  const openSidecarContextMenu = (
+    e: React.MouseEvent,
+    parentRow: TrackRowState,
+    sc: DemuxSidecarRowState
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    updateCurrent((prev) => ({
+      ...prev,
+      selectedTrackUid: parentRow.uid,
+      selectedSidecarUid: sc.uid,
+    }));
+
+    const items: ContextMenuEntry[] = [
+      {
+        id: "sc-toggle",
+        label: sc.enabled ? t("mux.ctx.disableTrack") : t("mux.ctx.enableTrack"),
+        icon: sc.enabled ? <Square size={14} /> : <CheckSquare size={14} />,
+        onSelect: () => toggleSidecarEnabled(parentRow.uid, sc.uid),
+      },
+      {
+        id: "sc-only",
+        label: t("demux.sidecar.extractOnlyThis"),
+        onSelect: () => enableOnlySidecar(parentRow.uid, sc.uid),
+      },
+      { type: "separator", id: "sc-sep-1" },
+      {
+        id: "sc-enable-all",
+        label: t("mux.ctx.enableAllTracks"),
+        icon: <CheckSquare size={14} />,
+        onSelect: () => setAllTracksEnabled(true),
+      },
+      {
+        id: "sc-disable-all",
+        label: t("mux.ctx.disableAllTracks"),
+        icon: <Square size={14} />,
+        onSelect: () => setAllTracksEnabled(false),
+      },
+    ];
+    onOpenContextMenu(e.clientX, e.clientY, items);
+  };
+
   const resetTab = () => {
     updateCurrent((prev) => ({
       ...prev,
@@ -698,6 +831,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
       tracks: [],
       selectedSourceUid: null,
       selectedTrackUid: null,
+      selectedSidecarUid: null,
       outputPath: "",
       demuxDir: "",
       demuxCreateFolder: true,
@@ -753,23 +887,29 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
       updateCurrent((prev) => ({
         ...prev,
         outputMode: "bluray",
+        selectedSidecarUid: null,
         validationReport: null,
         dagPlan: null,
       }));
     } else {
       const container = val as ContainerFormat;
+      const candidate = tab.outputPath.trim()
+        ? replaceOutputExtension(tab.outputPath, container)
+        : tab.sources[0]
+          ? suggestMuxOutputPath(tab.sources[0].path, container)
+          : "";
       updateCurrent((prev) => ({
         ...prev,
         outputMode: "mux",
+        selectedSidecarUid: null,
         targetContainer: container,
-        outputPath: prev.outputPath.trim()
-          ? replaceOutputExtension(prev.outputPath, container)
-          : prev.sources[0]
-            ? suggestMuxOutputPath(prev.sources[0].path, container)
-            : "",
+        outputPath: candidate,
         validationReport: null,
         dagPlan: null,
       }));
+      if (candidate) {
+        void onResolveOutputPath(tab.id, candidate, false);
+      }
     }
   };
 
@@ -780,9 +920,17 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         ? "__bluray__"
         : tab.targetContainer;
 
-  const hasActiveVideoTrack = tab.tracks.some(
-    (r) => r.track.kind === "video" && r.operation.action.op !== "drop"
-  );
+  const sidecarCountTotal =
+    tab.outputMode === "demux"
+      ? tab.tracks.reduce((acc, r) => acc + (r.demuxSidecars?.length ?? 0), 0)
+      : 0;
+  const sidecarCountActive =
+    tab.outputMode === "demux"
+      ? tab.tracks.reduce(
+          (acc, r) => acc + (r.demuxSidecars ?? []).filter((sc) => sc.enabled).length,
+          0
+        )
+      : 0;
   const allTracksSelected =
     tab.tracks.length > 0 && tab.tracks.every((r) => r.operation.action.op !== "drop");
 
@@ -947,14 +1095,16 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                   <div className="panel-header">
                     <span>
                       {t("mux.tracksHeader", {
-                        active: tab.tracks.filter((r) => r.operation.action.op !== "drop").length,
-                        total: tab.tracks.length,
+                        active:
+                          tab.tracks.filter((r) => r.operation.action.op !== "drop").length +
+                          sidecarCountActive,
+                        total: tab.tracks.length + sidecarCountTotal,
                       })}
                     </span>
                     <div className="panel-header-actions">
                       <button
                         className="btn btn-sm"
-                        disabled={!selectedTrack}
+                        disabled={!selectedTrack || Boolean(selectedSidecar)}
                         onClick={() => selectedTrack && moveTrack(selectedTrack.uid, -1)}
                         title={t("mux.moveTrackUp")}
                       >
@@ -962,7 +1112,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                       </button>
                       <button
                         className="btn btn-sm"
-                        disabled={!selectedTrack}
+                        disabled={!selectedTrack || Boolean(selectedSidecar)}
                         onClick={() => selectedTrack && moveTrack(selectedTrack.uid, 1)}
                         title={t("mux.moveTrackDown")}
                       >
@@ -1034,84 +1184,248 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                               row.operation.override_title ?? row.track.title ?? "";
 
                             return (
-                              <tr
-                                key={row.uid}
-                                className={`${row.uid === tab.selectedTrackUid ? "selected" : ""} ${
-                                  dropped ? "dropped" : ""
-                                }`}
-                                onClick={() =>
-                                  updateCurrent((prev) => ({ ...prev, selectedTrackUid: row.uid }))
-                                }
-                                onContextMenu={(e) => openTracksContextMenu(e, row)}
-                              >
-                                <td
-                                  onClick={(e) => e.stopPropagation()}
-                                  style={{ textAlign: "center" }}
+                              <React.Fragment key={row.uid}>
+                                <tr
+                                  className={`${
+                                    row.uid === tab.selectedTrackUid && !selectedSidecar
+                                      ? "selected"
+                                      : ""
+                                  } ${dropped ? "dropped" : ""}`}
+                                  onClick={() =>
+                                    updateCurrent((prev) => ({
+                                      ...prev,
+                                      selectedTrackUid: row.uid,
+                                      selectedSidecarUid: null,
+                                    }))
+                                  }
+                                  onContextMenu={(e) => openTracksContextMenu(e, row)}
                                 >
-                                  <input
-                                    type="checkbox"
-                                    checked={!dropped}
-                                    onChange={() => toggleTrackEnabled(row)}
-                                  />
-                                </td>
-                                <td>
-                                  <span className={`track-type-cell track-type-${row.track.kind}`}>
-                                    {row.track.kind === "video" ? (
-                                      <Film size={13} className="track-type-icon" />
-                                    ) : row.track.kind === "audio" ? (
-                                      <Volume2 size={13} className="track-type-icon" />
-                                    ) : row.track.kind === "subtitle" ? (
-                                      <Subtitles size={13} className="track-type-icon" />
-                                    ) : row.track.kind === "chapters" ? (
-                                      <Bookmark size={13} className="track-type-icon" />
-                                    ) : (
-                                      <FileText size={13} className="track-type-icon" />
-                                    )}
-                                    <span>{formatTrackKind(row.track.kind)}</span>
-                                  </span>
-                                </td>
-                                <td>
-                                  <div style={{ fontWeight: 600 }}>{row.track.codec_name}</div>
-                                  <div className="badge-row">
-                                    {badges.map((b, i) => (
-                                      <span key={i} className={`badge badge-${b.tone}`}>
-                                        {b.label}
-                                      </span>
-                                    ))}
-                                  </div>
-                                </td>
-                                <td>
-                                  <span
-                                    className={`badge ${
-                                      dropped
-                                        ? "badge-err"
-                                        : row.operation.action.op === "copy"
-                                          ? "badge-info"
-                                          : "badge-atmos"
-                                    }`}
+                                  <td
+                                    onClick={(e) => e.stopPropagation()}
+                                    style={{ textAlign: "center" }}
                                   >
-                                    {formatActionSummary(row.operation.action, t)}
-                                  </span>
-                                </td>
-                                <td className="mono">{effLang}</td>
-                                <td
-                                  style={{
-                                    maxWidth: 180,
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                  title={effTitle}
-                                >
-                                  {effTitle || "-"}
-                                </td>
-                                <td
-                                  className={`mono src-cell src-color-${row.sourceInputIndex % 8}`}
-                                  title={tab.sources[row.sourceInputIndex]?.path ?? ""}
-                                >
-                                  #{row.sourceInputIndex}:{row.track.index}
-                                </td>
-                              </tr>
+                                    <input
+                                      type="checkbox"
+                                      checked={!dropped}
+                                      onChange={() => toggleTrackEnabled(row)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <span className={`track-type-cell track-type-${row.track.kind}`}>
+                                      {row.track.kind === "video" ? (
+                                        <Film size={13} className="track-type-icon" />
+                                      ) : row.track.kind === "audio" ? (
+                                        <Volume2 size={13} className="track-type-icon" />
+                                      ) : row.track.kind === "subtitle" ? (
+                                        <Subtitles size={13} className="track-type-icon" />
+                                      ) : row.track.kind === "chapters" ? (
+                                        <Bookmark size={13} className="track-type-icon" />
+                                      ) : (
+                                        <FileText size={13} className="track-type-icon" />
+                                      )}
+                                      <span>{formatTrackKind(row.track.kind)}</span>
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div style={{ fontWeight: 600 }}>{row.track.codec_name}</div>
+                                    <div className="badge-row">
+                                      {badges.map((b, i) => (
+                                        <span key={i} className={`badge badge-${b.tone}`}>
+                                          {b.label}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`badge ${
+                                        dropped
+                                          ? "badge-err"
+                                          : row.operation.action.op === "copy"
+                                            ? "badge-info"
+                                            : "badge-atmos"
+                                      }`}
+                                    >
+                                      {formatActionSummary(row.operation.action, t)}
+                                    </span>
+                                  </td>
+                                  <td className="mono">{effLang}</td>
+                                  <td
+                                    style={{
+                                      maxWidth: 180,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    title={effTitle}
+                                  >
+                                    {effTitle || "-"}
+                                  </td>
+                                  <td
+                                    className={`mono src-cell src-color-${row.sourceInputIndex % 8}`}
+                                    title={tab.sources[row.sourceInputIndex]?.path ?? ""}
+                                  >
+                                    #{row.sourceInputIndex}:{row.track.index}
+                                  </td>
+                                </tr>
+                                {tab.outputMode === "demux" &&
+                                  (row.demuxSidecars ?? []).map((sc) => {
+                                    const dvInfo =
+                                      row.track.details.type === "video"
+                                        ? row.track.details.hdr.dolby_vision
+                                        : null;
+                                    const scTitle =
+                                      sc.sidecarType === "dv_rpu"
+                                        ? t("demux.sidecar.rpuTitle")
+                                        : sc.sidecarType === "dv_bl"
+                                          ? t("demux.sidecar.blTitle")
+                                          : sc.sidecarType === "dv_el"
+                                            ? t("demux.sidecar.elTitle")
+                                            : t("demux.sidecar.hdr10pTitle");
+                                    const scKindShort =
+                                      sc.sidecarType === "dv_rpu"
+                                        ? "DV RPU"
+                                        : sc.sidecarType === "dv_bl"
+                                          ? "DV BL"
+                                          : sc.sidecarType === "dv_el"
+                                            ? "DV EL"
+                                            : "HDR10+";
+                                    const scClass =
+                                      sc.sidecarType === "dv_rpu"
+                                        ? "sidecar-rpu"
+                                        : sc.sidecarType === "dv_bl"
+                                          ? "sidecar-bl"
+                                          : sc.sidecarType === "dv_el"
+                                            ? "sidecar-el"
+                                            : "sidecar-hdr10p";
+                                    const scActionLabel = !sc.enabled
+                                      ? t("action.drop")
+                                      : sc.sidecarType === "dv_rpu"
+                                        ? sc.convertTo81
+                                          ? t("action.extractRpu81")
+                                          : t("action.extractRpu")
+                                        : sc.sidecarType === "dv_bl"
+                                          ? t("demux.sidecar.actionExtractBl")
+                                          : sc.sidecarType === "dv_el"
+                                            ? t("demux.sidecar.actionExtractEl")
+                                            : t("demux.sidecar.actionExtractHdr10p");
+                                    const scSelected =
+                                      selectedSidecar?.sidecar.uid === sc.uid;
+
+                                    return (
+                                      <tr
+                                        key={sc.uid}
+                                        className={`track-subrow ${scSelected ? "selected" : ""} ${
+                                          !sc.enabled ? "dropped" : ""
+                                        }`}
+                                        onClick={() =>
+                                          updateCurrent((prev) => ({
+                                            ...prev,
+                                            selectedTrackUid: row.uid,
+                                            selectedSidecarUid: sc.uid,
+                                          }))
+                                        }
+                                        onContextMenu={(e) =>
+                                          openSidecarContextMenu(e, row, sc)
+                                        }
+                                      >
+                                        <td
+                                          onClick={(e) => e.stopPropagation()}
+                                          style={{ textAlign: "center" }}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={sc.enabled}
+                                            onChange={() =>
+                                              toggleSidecarEnabled(row.uid, sc.uid)
+                                            }
+                                          />
+                                        </td>
+                                        <td>
+                                          <span
+                                            className={`track-subrow-indent track-type-cell track-type-${scClass}`}
+                                          >
+                                            <CornerDownRight
+                                              size={11}
+                                              className="track-subrow-tree-icon"
+                                            />
+                                            <Sparkles size={12} className="track-type-icon" />
+                                            <span>{scKindShort}</span>
+                                          </span>
+                                        </td>
+                                        <td>
+                                          <div style={{ fontWeight: 500 }}>{scTitle}</div>
+                                          <div className="badge-row">
+                                            {sc.sidecarType === "dv_rpu" && dvInfo && (
+                                              <span className="badge badge-dv">
+                                                {dvInfo.profile === "profile7"
+                                                  ? "P7"
+                                                  : dvInfo.profile === "profile8_1"
+                                                    ? "P8.1"
+                                                    : dvInfo.profile === "profile5"
+                                                      ? "P5"
+                                                      : "DV"}
+                                              </span>
+                                            )}
+                                            {sc.sidecarType === "dv_rpu" && sc.convertTo81 && (
+                                              <span className="badge badge-atmos">→ 8.1</span>
+                                            )}
+                                            {sc.sidecarType === "dv_rpu" && sc.cropRpu && (
+                                              <span className="badge badge-info">Crop L5</span>
+                                            )}
+                                            {sc.sidecarType === "dv_bl" && (
+                                              <span className="badge badge-info">
+                                                {t("demux.sidecar.badgeNoDv")}
+                                              </span>
+                                            )}
+                                            {sc.sidecarType === "dv_el" &&
+                                              dvInfo?.enhancement_layer &&
+                                              dvInfo.enhancement_layer !== "unknown" && (
+                                                <span className="badge badge-warn">
+                                                  {dvInfo.enhancement_layer.toUpperCase()}
+                                                </span>
+                                              )}
+                                            {sc.sidecarType === "hdr10_plus" && (
+                                              <span className="badge badge-hdr10plus">
+                                                SMPTE 2094-40
+                                              </span>
+                                            )}
+                                          </div>
+                                        </td>
+                                        <td>
+                                          <span
+                                            className={`badge ${
+                                              !sc.enabled ? "badge-err" : "badge-info"
+                                            }`}
+                                          >
+                                            {scActionLabel}
+                                          </span>
+                                        </td>
+                                        <td className="mono">-</td>
+                                        <td
+                                          style={{
+                                            maxWidth: 180,
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            whiteSpace: "nowrap",
+                                            color: "var(--text-muted)",
+                                          }}
+                                          title={sc.filenameOverride ?? ""}
+                                        >
+                                          {sc.filenameOverride || "-"}
+                                        </td>
+                                        <td
+                                          className={`mono src-cell src-color-${
+                                            row.sourceInputIndex % 8
+                                          }`}
+                                          title={tab.sources[row.sourceInputIndex]?.path ?? ""}
+                                        >
+                                          #{row.sourceInputIndex}:{row.track.index}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                              </React.Fragment>
                             );
                           })}
                         </tbody>
@@ -1123,11 +1437,14 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
 
               {/* Right-hand MKVToolNix-style Properties panel */}
               <TrackPropertiesPanel
+                outputMode={tab.outputMode}
                 selectedRow={selectedTrack}
+                selectedSidecar={selectedSidecar}
                 sources={tab.sources}
                 hardware={hardware}
                 isBusy={tab.isBusy}
                 onUpdateRow={handleTrackUpdate}
+                onUpdateSidecar={handleSidecarUpdate}
                 onDetectCrop={async (sourceIdx) => {
                   const src = tab.sources[sourceIdx];
                   if (!src) return null;
@@ -1150,17 +1467,19 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                       value={tab.outputMode}
                       onChange={(e) => {
                         const mode = e.target.value as "mux" | "demux" | "bluray";
+                        const nextOutputPath =
+                          mode === "mux"
+                            ? tab.outputPath.trim()
+                              ? replaceOutputExtension(tab.outputPath, tab.targetContainer)
+                              : tab.sources[0]
+                                ? suggestMuxOutputPath(tab.sources[0].path, tab.targetContainer)
+                                : ""
+                            : tab.outputPath;
                         updateCurrent((prev) => ({
                           ...prev,
                           outputMode: mode,
-                          outputPath:
-                            mode === "mux"
-                              ? prev.outputPath.trim()
-                                ? replaceOutputExtension(prev.outputPath, prev.targetContainer)
-                                : prev.sources[0]
-                                  ? suggestMuxOutputPath(prev.sources[0].path, prev.targetContainer)
-                                  : ""
-                              : prev.outputPath,
+                          selectedSidecarUid: mode === "demux" ? prev.selectedSidecarUid : null,
+                          outputPath: nextOutputPath,
                           demuxDir:
                             mode === "demux"
                               ? prev.demuxDir.trim() ||
@@ -1174,6 +1493,13 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                           validationReport: null,
                           dagPlan: null,
                         }));
+                        if (mode !== "demux" && nextOutputPath.trim()) {
+                          void onResolveOutputPath(
+                            tab.id,
+                            nextOutputPath,
+                            mode === "bluray" && !tab.blurayAsIso
+                          );
+                        }
                       }}
                     >
                       <option value="mux">{t("mux.mode.mux")}</option>
@@ -1339,49 +1665,9 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                         />
                         <span>{t("mux.extractAttachments")}</span>
                       </label>
-                      <label
-                        className="prop-inline"
-                        style={!hasActiveVideoTrack ? { opacity: 0.55 } : undefined}
-                        title={!hasActiveVideoTrack ? t("mux.demuxHdrRequiresVideo") : undefined}
-                      >
-                        <input
-                          type="checkbox"
-                          disabled={!hasActiveVideoTrack}
-                          checked={hasActiveVideoTrack && tab.extractRpu}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              extractRpu: e.target.checked,
-                              validationReport: null,
-                              dagPlan: null,
-                            }))
-                          }
-                        />
-                        <span>{t("mux.extractRpu")}</span>
-                      </label>
-                      <label
-                        className="prop-inline"
-                        style={!hasActiveVideoTrack ? { opacity: 0.55 } : undefined}
-                        title={!hasActiveVideoTrack ? t("mux.demuxHdrRequiresVideo") : undefined}
-                      >
-                        <input
-                          type="checkbox"
-                          disabled={!hasActiveVideoTrack}
-                          checked={hasActiveVideoTrack && tab.extractHdr10Plus}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              extractHdr10Plus: e.target.checked,
-                              validationReport: null,
-                              dagPlan: null,
-                            }))
-                          }
-                        />
-                        <span>{t("mux.extractHdr10Plus")}</span>
-                      </label>
-                      {!hasActiveVideoTrack && (
-                        <div className="demux-quick-hint">{t("mux.demuxHdrRequiresVideo")}</div>
-                      )}
+                      <div className="demux-quick-hint" style={{ marginTop: 4 }}>
+                        {t("demux.sidecar.outputTabHint")}
+                      </div>
                     </>
                   )}
 
@@ -1904,50 +2190,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                 />
                 <span>{t("mux.demuxCreateFolderShort")}</span>
               </label>
-              <span className="demux-quick-sep" />
-              <label
-                className={!hasActiveVideoTrack ? "is-disabled" : undefined}
-                title={!hasActiveVideoTrack ? t("mux.demuxHdrRequiresVideo") : t("mux.extractRpu")}
-              >
-                <input
-                  type="checkbox"
-                  disabled={!hasActiveVideoTrack}
-                  checked={hasActiveVideoTrack && tab.extractRpu}
-                  onChange={(e) =>
-                    updateCurrent((prev) => ({
-                      ...prev,
-                      extractRpu: e.target.checked,
-                      validationReport: null,
-                      dagPlan: null,
-                    }))
-                  }
-                />
-                <span>{t("mux.demuxRpuShort")}</span>
-              </label>
-              <label
-                className={!hasActiveVideoTrack ? "is-disabled" : undefined}
-                title={
-                  !hasActiveVideoTrack ? t("mux.demuxHdrRequiresVideo") : t("mux.extractHdr10Plus")
-                }
-              >
-                <input
-                  type="checkbox"
-                  disabled={!hasActiveVideoTrack}
-                  checked={hasActiveVideoTrack && tab.extractHdr10Plus}
-                  onChange={(e) =>
-                    updateCurrent((prev) => ({
-                      ...prev,
-                      extractHdr10Plus: e.target.checked,
-                      validationReport: null,
-                      dagPlan: null,
-                    }))
-                  }
-                />
-                <span>{t("mux.demuxHdr10PlusShort")}</span>
-              </label>
-              {!hasActiveVideoTrack && (
-                <span className="demux-quick-hint">({t("mux.demuxHdrRequiresVideo")})</span>
-              )}
             </div>
           )}
 

@@ -5,8 +5,9 @@ use crate::hdr::{
     RpuStudioEditSpec,
 };
 use crate::job::{
-    DagPlan, FelBakeEncoderBackend, JobSpec, TargetAudioCodec, TargetSubtitleFormat,
-    TargetVideoCodec, ValidationReport, VideoEncoderBackend,
+    DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource, JobSpec,
+    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
+    VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
 use crate::toolchain::ToolchainStatus;
@@ -161,6 +162,13 @@ pub enum IpcMethod {
     /// Removes all completed, failed, or cancelled jobs from queue history,
     /// keeping any queued or running jobs intact.
     ClearFinishedJobs,
+    /// Resolves a candidate output file or directory path against existing filesystem entries
+    /// and active queued/running jobs, appending `_2`, `_3`, ... on collision.
+    ResolveOutputPath {
+        path: PathBuf,
+        #[serde(default)]
+        is_directory: bool,
+    },
 }
 
 /// NDJSON message emitted by the daemon to the GUI: either a response to a request,
@@ -255,6 +263,11 @@ pub enum IpcResult {
     JobsCleared {
         removed_count: usize,
     },
+    OutputPathResolved {
+        original_path: PathBuf,
+        resolved_path: PathBuf,
+        renamed: bool,
+    },
 }
 
 /// Summary descriptor of a Rule Engine Smart Preset (built-in or custom user preset).
@@ -316,6 +329,60 @@ pub struct CustomPresetSpec {
     pub drop_commentary: bool,
     #[serde(default = "default_true")]
     pub verify_output: bool,
+    /// When `is_demux` is true, extract Dolby Vision RPU sidecar (.bin) from video tracks.
+    #[serde(default)]
+    pub demux_extract_rpu: bool,
+    /// When `is_demux` is true, extract Dolby Vision Base Layer (BL.hevc) from video tracks.
+    #[serde(default)]
+    pub demux_extract_bl: bool,
+    /// When `is_demux` is true, extract Dolby Vision Enhancement Layer (EL.hevc) from Profile 7 video tracks.
+    #[serde(default)]
+    pub demux_extract_el: bool,
+    /// When `is_demux` is true, extract HDR10+ dynamic metadata (.json) from video tracks.
+    #[serde(default)]
+    pub demux_extract_hdr10_plus: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "dv_rule", rename_all = "snake_case")]
+pub enum CustomDvRule {
+    #[default]
+    Keep,
+    Strip,
+    ConvertProfile {
+        #[serde(default)]
+        target_profile: DvConvertTargetProfile,
+        #[serde(default = "default_true")]
+        crop_rpu: bool,
+    },
+    BakeDv7FelTo81 {
+        #[serde(default)]
+        backend: Option<FelBakeEncoderBackend>,
+        #[serde(default = "default_qvbr_20")]
+        quality: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default = "default_true")]
+        auto_crop: bool,
+        #[serde(default = "default_true")]
+        use_vs_resizer: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "hdr10p_rule", rename_all = "snake_case")]
+pub enum CustomHdr10PlusRule {
+    #[default]
+    Keep,
+    Strip,
+    ConvertToDv81 {
+        #[serde(default)]
+        peak_source: Hdr10PlusPeakSource,
+        #[serde(default)]
+        drop_hdr10_plus_after: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +391,12 @@ pub struct CustomPresetSpec {
 pub enum CustomVideoRule {
     Copy,
     Drop,
+    AdvancedHdr {
+        #[serde(default)]
+        dolby_vision: CustomDvRule,
+        #[serde(default)]
+        hdr10_plus: CustomHdr10PlusRule,
+    },
     ConvertDv7To81 {
         #[serde(default = "default_true")]
         crop_rpu: bool,
@@ -554,6 +627,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: true,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
         let c_json = serde_json::to_string(&custom).unwrap();
         let parsed_c: CustomPresetSpec = serde_json::from_str(&c_json).unwrap();
@@ -562,13 +639,48 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.7.0".into(),
+                protocol_version: "1.8.0".into(),
                 daemon_version: "1.1.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };
         let msg_json = serde_json::to_string(&msg).unwrap();
         let _: IpcMessage = serde_json::from_str(&msg_json).unwrap();
+
+        let resolve_req = IpcRequest {
+            id: "req-resolve".into(),
+            method: IpcMethod::ResolveOutputPath {
+                path: PathBuf::from(r"D:\Video\movie_muxed.mkv"),
+                is_directory: false,
+            },
+        };
+        let resolve_req_json = serde_json::to_string(&resolve_req).unwrap();
+        let parsed_resolve_req: IpcRequest = serde_json::from_str(&resolve_req_json).unwrap();
+        assert!(matches!(
+            parsed_resolve_req.method,
+            IpcMethod::ResolveOutputPath {
+                is_directory: false,
+                ..
+            }
+        ));
+
+        let resolve_resp = IpcMessage::Response {
+            id: "req-resolve".into(),
+            result: IpcResult::OutputPathResolved {
+                original_path: PathBuf::from(r"D:\Video\movie_muxed.mkv"),
+                resolved_path: PathBuf::from(r"D:\Video\movie_muxed_2.mkv"),
+                renamed: true,
+            },
+        };
+        let resolve_resp_json = serde_json::to_string(&resolve_resp).unwrap();
+        let parsed_resolve_resp: IpcMessage = serde_json::from_str(&resolve_resp_json).unwrap();
+        assert!(matches!(
+            parsed_resolve_resp,
+            IpcMessage::Response {
+                result: IpcResult::OutputPathResolved { renamed: true, .. },
+                ..
+            }
+        ));
 
         let gpu_custom = CustomPresetSpec {
             id: "my_gpu_auto".into(),
@@ -593,6 +705,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: false,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
         let gpu_json = serde_json::to_string(&gpu_custom).unwrap();
         let parsed_gpu: CustomPresetSpec = serde_json::from_str(&gpu_json).unwrap();
@@ -657,6 +773,68 @@ mod tests {
             CustomVideoRule::BakeDv7FelTo81 {
                 backend: Some(FelBakeEncoderBackend::NvEncC),
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn advanced_hdr_and_demux_sidecars_roundtrip() {
+        use crate::job::{
+            DemuxSidecarKind, DemuxSidecarSpec, DvProcessingMode, Hdr10PlusProcessingMode,
+            HdrProcessingOp,
+        };
+
+        let op = HdrProcessingOp::Advanced {
+            dolby_vision: DvProcessingMode::ConvertProfile {
+                target_profile: DvConvertTargetProfile::Profile81PreserveMapping,
+                crop_rpu: true,
+                explicit_crop: None,
+            },
+            hdr10_plus: Hdr10PlusProcessingMode::Strip,
+        };
+        let op_json = serde_json::to_string(&op).unwrap();
+        let parsed_op: HdrProcessingOp = serde_json::from_str(&op_json).unwrap();
+        let (dv, h10p) = parsed_op.to_advanced_pair().expect("advanced pair");
+        assert!(matches!(
+            dv,
+            DvProcessingMode::ConvertProfile {
+                target_profile: DvConvertTargetProfile::Profile81PreserveMapping,
+                crop_rpu: true,
+                ..
+            }
+        ));
+        assert!(matches!(h10p, Hdr10PlusProcessingMode::Strip));
+
+        let sidecar = DemuxSidecarSpec {
+            source_input_index: 0,
+            source_track_index: 0,
+            kind: DemuxSidecarKind::DolbyVisionRpu {
+                convert_to_81: true,
+                crop_rpu: true,
+            },
+            filename_override: Some("custom_rpu.bin".into()),
+        };
+        let sc_json = serde_json::to_string(&sidecar).unwrap();
+        let parsed_sc: DemuxSidecarSpec = serde_json::from_str(&sc_json).unwrap();
+        assert_eq!(parsed_sc, sidecar);
+
+        let adv_rule = CustomVideoRule::AdvancedHdr {
+            dolby_vision: CustomDvRule::Keep,
+            hdr10_plus: CustomHdr10PlusRule::ConvertToDv81 {
+                peak_source: Hdr10PlusPeakSource::MaxSclLuminance,
+                drop_hdr10_plus_after: true,
+            },
+        };
+        let rule_json = serde_json::to_string(&adv_rule).unwrap();
+        let parsed_adv: CustomVideoRule = serde_json::from_str(&rule_json).unwrap();
+        assert!(matches!(
+            parsed_adv,
+            CustomVideoRule::AdvancedHdr {
+                dolby_vision: CustomDvRule::Keep,
+                hdr10_plus: CustomHdr10PlusRule::ConvertToDv81 {
+                    peak_source: Hdr10PlusPeakSource::MaxSclLuminance,
+                    drop_hdr10_plus_after: true,
+                },
             }
         ));
     }

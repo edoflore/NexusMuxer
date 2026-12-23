@@ -804,6 +804,37 @@
           ]
         }
       }
+    },
+    {
+      "description": "Resolves a candidate output file or directory path against existing filesystem entries and active queued/running jobs, appending `_2`, `_3`, ... on collision.",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "resolve_output_path"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "is_directory": {
+              "default": false,
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            }
+          }
+        }
+      }
     }
   ],
   "required": [
@@ -995,6 +1026,167 @@
         }
       ]
     },
+    "CustomDvRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "convert_profile"
+              ]
+            },
+            "target_profile": {
+              "default": "profile81_lossless",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DvConvertTargetProfile"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "bake_dv7_fel_to81"
+              ]
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "use_vs_resizer": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "CustomHdr10PlusRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "drop_hdr10_plus_after": {
+              "default": false,
+              "type": "boolean"
+            },
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "convert_to_dv81"
+              ]
+            },
+            "peak_source": {
+              "default": "histogram",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Hdr10PlusPeakSource"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
     "CustomPresetSpec": {
       "description": "Declarative definition of a custom Smart Preset saved by the user in `%AppData%\\NexusMuxer\\presets\\<id>.json`.",
       "type": "object",
@@ -1009,6 +1201,26 @@
       "properties": {
         "audio_rule": {
           "$ref": "#/definitions/CustomAudioRule"
+        },
+        "demux_extract_bl": {
+          "description": "When `is_demux` is true, extract Dolby Vision Base Layer (BL.hevc) from video tracks.",
+          "default": false,
+          "type": "boolean"
+        },
+        "demux_extract_el": {
+          "description": "When `is_demux` is true, extract Dolby Vision Enhancement Layer (EL.hevc) from Profile 7 video tracks.",
+          "default": false,
+          "type": "boolean"
+        },
+        "demux_extract_hdr10_plus": {
+          "description": "When `is_demux` is true, extract HDR10+ dynamic metadata (.json) from video tracks.",
+          "default": false,
+          "type": "boolean"
+        },
+        "demux_extract_rpu": {
+          "description": "When `is_demux` is true, extract Dolby Vision RPU sidecar (.bin) from video tracks.",
+          "default": false,
+          "type": "boolean"
         },
         "description": {
           "type": "string"
@@ -1181,6 +1393,40 @@
               "type": "string",
               "enum": [
                 "drop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "dolby_vision": {
+              "default": {
+                "dv_rule": "keep"
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CustomDvRule"
+                }
+              ]
+            },
+            "hdr10_plus": {
+              "default": {
+                "hdr10p_rule": "keep"
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CustomHdr10PlusRule"
+                }
+              ]
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "advanced_hdr"
               ]
             }
           }
@@ -1394,6 +1640,315 @@
         }
       ]
     },
+    "DemuxSidecarKind": {
+      "description": "Subordinate DV / HDR metadata or layer extraction kind for Demux mode.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "sidecar"
+          ],
+          "properties": {
+            "convert_to_81": {
+              "default": false,
+              "type": "boolean"
+            },
+            "crop_rpu": {
+              "default": false,
+              "type": "boolean"
+            },
+            "sidecar": {
+              "type": "string",
+              "enum": [
+                "dolby_vision_rpu"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "sidecar"
+          ],
+          "properties": {
+            "sidecar": {
+              "type": "string",
+              "enum": [
+                "dolby_vision_base_layer"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "sidecar"
+          ],
+          "properties": {
+            "sidecar": {
+              "type": "string",
+              "enum": [
+                "dolby_vision_enhancement_layer"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "sidecar"
+          ],
+          "properties": {
+            "sidecar": {
+              "type": "string",
+              "enum": [
+                "hdr10_plus_json"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DemuxSidecarSpec": {
+      "description": "Declarative sidecar extraction attached to a specific video track in Demux mode.",
+      "type": "object",
+      "required": [
+        "kind",
+        "source_input_index",
+        "source_track_index"
+      ],
+      "properties": {
+        "filename_override": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/DemuxSidecarKind"
+        },
+        "source_input_index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "source_track_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DvConvertTargetProfile": {
+      "description": "Target Dolby Vision profile for lossless `dovi_tool convert` operations.",
+      "oneOf": [
+        {
+          "description": "Mode 2: converts to Profile 8.1 and removes luma/chroma mapping (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile81_lossless"
+          ]
+        },
+        {
+          "description": "Mode 5: converts to Profile 8.1 while preserving luma/chroma mapping (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile81_preserve_mapping"
+          ]
+        },
+        {
+          "description": "Mode 1: converts RPU to Profile 7 MEL compatibility (keeps EL).",
+          "type": "string",
+          "enum": [
+            "profile7_mel"
+          ]
+        },
+        {
+          "description": "Mode 4: converts RPU to Profile 8.4 HLG compatibility (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile84_hlg"
+          ]
+        }
+      ]
+    },
+    "DvProcessingMode": {
+      "description": "Dolby Vision operation inside `HdrProcessingOp::Advanced`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "dv_op"
+          ],
+          "properties": {
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_op"
+          ],
+          "properties": {
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_op"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "convert_profile"
+              ]
+            },
+            "explicit_crop": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CropBox"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_profile": {
+              "default": "profile81_lossless",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DvConvertTargetProfile"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "backend",
+            "crop",
+            "dv_op",
+            "quality"
+          ],
+          "properties": {
+            "backend": {
+              "$ref": "#/definitions/FelBakeEncoderBackend"
+            },
+            "crop": {
+              "$ref": "#/definitions/VideoCropMode"
+            },
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "bake_dv7_fel_to81"
+              ]
+            },
+            "gpu_device_id": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "type": "number",
+              "format": "float"
+            },
+            "use_vs_resizer": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_op",
+            "rpu_input_index"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "inject_rpu"
+              ]
+            },
+            "explicit_crop": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CropBox"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rpu_input_index": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_op",
+            "el_input_index"
+          ],
+          "properties": {
+            "discard_el": {
+              "default": false,
+              "type": "boolean"
+            },
+            "dv_op": {
+              "type": "string",
+              "enum": [
+                "mux_external_el"
+              ]
+            },
+            "el_input_index": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
     "DynamicHdrPlotKind": {
       "description": "Chart type supported by `export_dynamic_hdr_plot`.",
       "type": "string",
@@ -1412,6 +1967,95 @@
         "qsv_enc_c",
         "vce_enc_c",
         "x265"
+      ]
+    },
+    "Hdr10PlusPeakSource": {
+      "description": "Peak brightness source passed to `dovi_tool generate --hdr10plus-peak-source`.",
+      "type": "string",
+      "enum": [
+        "histogram",
+        "histogram99",
+        "max_scl",
+        "max_scl_luminance"
+      ]
+    },
+    "Hdr10PlusProcessingMode": {
+      "description": "HDR10+ operation inside `HdrProcessingOp::Advanced`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_op"
+          ],
+          "properties": {
+            "hdr10p_op": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_op"
+          ],
+          "properties": {
+            "hdr10p_op": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_op",
+            "json_input_index"
+          ],
+          "properties": {
+            "hdr10p_op": {
+              "type": "string",
+              "enum": [
+                "inject_json"
+              ]
+            },
+            "json_input_index": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_op"
+          ],
+          "properties": {
+            "drop_hdr10_plus_after": {
+              "default": false,
+              "type": "boolean"
+            },
+            "hdr10p_op": {
+              "type": "string",
+              "enum": [
+                "convert_to_dv81"
+              ]
+            },
+            "peak_source": {
+              "default": "histogram",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Hdr10PlusPeakSource"
+                }
+              ]
+            }
+          }
+        }
       ]
     },
     "JobOutputMode": {
@@ -1491,8 +2135,6 @@
           "required": [
             "extract_attachments",
             "extract_chapters",
-            "extract_hdr10_plus",
-            "extract_rpu",
             "mode",
             "output_dir"
           ],
@@ -1504,11 +2146,13 @@
               "type": "boolean"
             },
             "extract_hdr10_plus": {
-              "description": "Extracts HDR10+ dynamic metadata (.json) if present in the video stream.",
+              "description": "Legacy flag: extracts HDR10+ dynamic metadata (.json) if present in the video stream.",
+              "default": false,
               "type": "boolean"
             },
             "extract_rpu": {
-              "description": "Extracts Dolby Vision RPU (.bin) if present in the video stream.",
+              "description": "Legacy flag: extracts Dolby Vision RPU (.bin) if present in the video stream.",
+              "default": false,
               "type": "boolean"
             },
             "filename_prefix": {
@@ -1526,6 +2170,14 @@
             },
             "output_dir": {
               "type": "string"
+            },
+            "sidecars": {
+              "description": "Per-track subordinate DV/HDR demux sidecars (independent of whether the parent video track is copied or dropped).",
+              "default": [],
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/DemuxSidecarSpec"
+              }
             }
           }
         }
@@ -2092,6 +2744,41 @@
                   "type": "string",
                   "enum": [
                     "demux_dv_layers"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Composable Dolby Vision + HDR10+ processing executed in a single job.",
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "dolby_vision": {
+                  "default": {
+                    "dv_op": "keep"
+                  },
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/DvProcessingMode"
+                    }
+                  ]
+                },
+                "hdr10_plus": {
+                  "default": {
+                    "hdr10p_op": "keep"
+                  },
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/Hdr10PlusProcessingMode"
+                    }
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "advanced"
                   ]
                 }
               }

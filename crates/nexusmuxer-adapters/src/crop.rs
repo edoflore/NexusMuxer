@@ -277,6 +277,7 @@ async fn sample_point(
             null_sink,
         ]);
 
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
@@ -285,7 +286,7 @@ async fn sample_point(
         hwaccel.unwrap_or("cpu")
     );
 
-    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
         .await
         .map_err(|_| AdapterError::Timeout {
             tool: ToolKind::Ffmpeg,

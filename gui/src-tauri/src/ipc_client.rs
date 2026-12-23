@@ -250,9 +250,25 @@ impl IpcClientManager {
                 rx_one
             };
 
-            match tokio::time::timeout(Duration::from_secs(300), rx).await {
-                Ok(Ok(res)) => return res,
-                Ok(Err(_)) => {
+            let recv_res = match request_timeout(&method) {
+                Some(limit) => match tokio::time::timeout(limit, rx).await {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        if let Some(active) = self.conn.lock().await.as_ref() {
+                            active.pending.lock().await.remove(&req_id);
+                        }
+                        return Err(IpcCommandError::internal(format!(
+                            "IPC daemon response timed out ({}s)",
+                            limit.as_secs()
+                        )));
+                    }
+                },
+                None => rx.await,
+            };
+
+            match recv_res {
+                Ok(res) => return res,
+                Err(_) => {
                     self.disconnect_current().await;
                     if !attempted_reconnect {
                         attempted_reconnect = true;
@@ -260,14 +276,6 @@ impl IpcClientManager {
                     }
                     return Err(IpcCommandError::internal(
                         "Daemon connection dropped during request",
-                    ));
-                }
-                Err(_) => {
-                    if let Some(active) = self.conn.lock().await.as_ref() {
-                        active.pending.lock().await.remove(&req_id);
-                    }
-                    return Err(IpcCommandError::internal(
-                        "IPC daemon response timed out (300s)",
                     ));
                 }
             }
@@ -646,4 +654,96 @@ fn find_tools_dir() -> Option<PathBuf> {
     }
 
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn request_timeout(method: &IpcMethod) -> Option<Duration> {
+    match method {
+        IpcMethod::InspectDynamicHdrStats { .. }
+        | IpcMethod::InspectDvFel { .. }
+        | IpcMethod::EditRpuMetadata { .. }
+        | IpcMethod::ExportDynamicHdrPlot { .. }
+        | IpcMethod::SubmitBatch { .. } => None,
+        _ => Some(Duration::from_secs(300)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexusmuxer_protocol::{DynamicHdrPlotKind, RpuStudioEditSpec};
+
+    #[test]
+    fn long_running_ipc_methods_have_no_wall_clock_timeout() {
+        assert_eq!(
+            request_timeout(&IpcMethod::InspectDynamicHdrStats {
+                path: PathBuf::from("movie.mkv"),
+                max_points: None,
+            }),
+            None
+        );
+        assert_eq!(
+            request_timeout(&IpcMethod::InspectDvFel {
+                path: PathBuf::from("movie.mkv"),
+                deep_scan: true,
+                pixel_verify: false,
+            }),
+            None
+        );
+        assert_eq!(
+            request_timeout(&IpcMethod::EditRpuMetadata {
+                spec: RpuStudioEditSpec {
+                    input_path: PathBuf::from("movie.mkv"),
+                    output_path: PathBuf::from("out_RPU.bin"),
+                    mode: None,
+                    remove_cmv4: false,
+                    remove_mapping: false,
+                    crop_l5: false,
+                    drop_l5: false,
+                    source_rpu_for_levels: None,
+                    copy_rpu_levels: Vec::new(),
+                    allow_cmv4_transfer: false,
+                    add_cmv4_default_metadata: false,
+                    l6: None,
+                    l9_primaries: None,
+                    l11_content_type: None,
+                },
+            }),
+            None
+        );
+        assert_eq!(
+            request_timeout(&IpcMethod::ExportDynamicHdrPlot {
+                input_path: PathBuf::from("movie.mkv"),
+                output_path: PathBuf::from("plot.png"),
+                plot_kind: DynamicHdrPlotKind::DoviL1,
+                target_nits: None,
+            }),
+            None
+        );
+        assert_eq!(
+            request_timeout(&IpcMethod::SubmitBatch {
+                input_dir: PathBuf::from("in"),
+                output_dir: PathBuf::from("out"),
+                preset_id: "default".into(),
+                recursive: false,
+                extensions: None,
+                preferred_languages: None,
+                scratch_dir: None,
+                max_parallel_cpu: None,
+                max_parallel_gpu: None,
+                enable_streaming_pipe: None,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_ipc_methods_keep_300s_timeout() {
+        assert_eq!(request_timeout(&IpcMethod::Ping), Some(Duration::from_secs(300)));
+        assert_eq!(
+            request_timeout(&IpcMethod::Probe {
+                path: PathBuf::from("movie.mkv"),
+            }),
+            Some(Duration::from_secs(300))
+        );
+    }
 }

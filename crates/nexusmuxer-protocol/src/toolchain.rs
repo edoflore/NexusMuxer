@@ -17,7 +17,6 @@ pub enum ToolKind {
     DoviTool,
     Hdr10PlusTool,
     MediaInfoCli,
-    MediaInfoDll,
     NvEncC,
     QsvEncC,
     VceEncC,
@@ -39,7 +38,6 @@ impl ToolKind {
         ToolKind::DoviTool,
         ToolKind::Hdr10PlusTool,
         ToolKind::MediaInfoCli,
-        ToolKind::MediaInfoDll,
         ToolKind::NvEncC,
         ToolKind::QsvEncC,
         ToolKind::VceEncC,
@@ -61,7 +59,6 @@ impl ToolKind {
             ToolKind::DoviTool => "dovi_tool.exe",
             ToolKind::Hdr10PlusTool => "hdr10plus_tool.exe",
             ToolKind::MediaInfoCli => "MediaInfo.exe",
-            ToolKind::MediaInfoDll => "MediaInfo.dll",
             ToolKind::NvEncC => "NVEncC64.exe",
             ToolKind::QsvEncC => "QSVEncC64.exe",
             ToolKind::VceEncC => "VCEEncC64.exe",
@@ -88,19 +85,13 @@ impl ToolKind {
     }
 
     pub fn is_library(self) -> bool {
-        matches!(
-            self,
-            ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2
-        )
+        matches!(self, ToolKind::FelBaker | ToolKind::Ffms2)
     }
 
     /// True for hybrid GUI/CLI Windows binaries that must not be queried with `--version`
     /// to avoid triggering modal dialogs during availability checks.
     pub fn skip_version_spawn(self) -> bool {
-        matches!(
-            self,
-            ToolKind::MediaInfoDll | ToolKind::FelBaker | ToolKind::Ffms2
-        )
+        matches!(self, ToolKind::FelBaker | ToolKind::Ffms2)
     }
 
     /// Indicates whether the tool is required for core remuxing and Dolby Vision features.

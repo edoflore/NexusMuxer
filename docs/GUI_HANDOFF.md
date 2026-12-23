@@ -9,8 +9,8 @@ Rust back-end over the NDJSON IPC protocol, without needing to inspect the inter
 ## 1. Identity, Paths, and Daemon Lifecycle
 
 - **Official Name:** NexusMuxer (short alias: NexMux)
-- **Back-End Version:** `1.1.2` (see `Cargo.toml` for current release version)
-- **IPC Protocol Version:** `1.7.0` (Complex FEL detection & automatic Profile 7 → 8.1 FEL baking via VapourSynth + `felbaker`, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export; see `crates/nexusmuxer-protocol`)
+- **Back-End Version:** `1.2.0` (see `Cargo.toml` for current release version)
+- **IPC Protocol Version:** `1.8.0` (composable `HdrProcessingOp::Advanced` & `CustomVideoRule::AdvancedHdr`, independent `DemuxSidecarSpec` tracks in Demux mode, `resolve_output_path` collision suffixing, Complex FEL detection & Profile 7 → 8.1 FEL baking, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export, live `AnalysisProgress` events; see `crates/nexusmuxer-protocol`)
 - **Windows IPC Channel (Named Pipe):** `\\.\pipe\nexusmuxer-ipc`
 - **IPC Fallback (embedding/debug):** `nexusmuxer.exe serve --stdio`
 - **Win32 Session AppMutex:** `NexusMuxerAppMutex` (shared with Inno Setup `AppMutex`)
@@ -18,7 +18,7 @@ Rust back-end over the NDJSON IPC protocol, without needing to inspect the inter
   - `NexusMuxer-v<ver>.exe` (versioned desktop GUI executable)
   - `bin\nexusmuxer.exe` + NTFS hardlink `bin\nexmux.exe`
   - `tools\` (isolated open-source toolchain with subdirectories `ffmpeg\`, `gpac\`, `nvencc\`, `qsvencc\`, `vceencc\`, `subtitleedit\`)
-  - `schemas\` (16 JSON Schema files exported by `nexmux export-schema`)
+  - `schemas\` (21 JSON Schema files exported by `nexmux export-schema`)
 - **Persistent User Data (`%AppData%\NexusMuxer\`):**
   - `jobs_history.json` (job history and recent queue)
   - `presets\<preset_id>.json` (custom user-saved Smart Presets)
@@ -49,7 +49,7 @@ broadcast events for all active jobs (`kind: "event"`).
 
 ### Example Responses and Events (`IpcMessage`)
 ```json
-{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.7.0","daemon_version":"1.1.2","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
+{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.8.0","daemon_version":"1.2.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
 {"kind":"event","event":{"event":"node_progress","job_id":"a1b2c3d4e5f6","node_id":"dv7_to_81_pipe_op0","percent":42.5,"throughput_mb_s":null,"eta_seconds":51}}
 {"kind":"error","id":"req-9","code":-32007,"message":"Pre-flight validation failed","details":{"is_valid":false,"issues":[...]}}
 ```
@@ -65,7 +65,11 @@ broadcast events for all active jobs (`kind: "event"`).
 | `get_hardware` | *(none)* | `hardware` | Detected GPU adapters, VRAM, encode/decode capabilities (served from cache) |
 | `refresh_hardware` | *(none)* | `hardware` | Force a live GPU re-probe and refresh in-memory and disk cache |
 | `probe` | `path` | `media_graph` | Drag-and-drop analysis of containers and elementary streams |
-| `crop_detect` | `path`, `prefer_cuda?` | `auto_crop` | Hardware-accelerated black-bar detection |
+| `crop_detect` | `path`, `prefer_cuda?`, `prefer_hwaccel?` | `auto_crop` | Hardware-accelerated black-bar detection |
+| `inspect_dv_fel` | `path`, `deep_scan?`, `pixel_verify?` | `dv_fel_analysis` | Complex Dolby Vision Profile 7 FEL detection with optional VapourSynth pixel verification |
+| `inspect_dynamic_hdr_stats` | `path`, `max_points?` | `dynamic_hdr_stats` | Dynamic Dolby Vision RPU (L1/L2/L8) and HDR10+ chart data and fake/static DV diagnostics |
+| `edit_rpu_metadata` | `spec` (`RpuStudioEditSpec`) | `rpu_edited` | Atomic Dolby Vision RPU metadata edits (`dovi_tool editor`) with before/after summary |
+| `export_dynamic_hdr_plot` | `input_path`, `output_path`, `plot_kind`, `target_nits?` | `dynamic_hdr_plot_exported` | High-resolution PNG chart export (reuses cached extracted RPU/HDR10+ artifacts) |
 | `list_presets` | *(none)* | `presets` | Unified list of built-in + custom presets (`is_custom`) |
 | `get_custom_preset` | `preset_id` | `custom_preset` | Load a user preset into the preset editor |
 | `save_custom_preset` | `preset` (`CustomPresetSpec`) | `custom_preset_saved` | Save/update a user preset in `%AppData%\NexusMuxer\presets` |
@@ -75,10 +79,13 @@ broadcast events for all active jobs (`kind: "event"`).
 | `submit_batch` | `input_dir`, `output_dir`, `preset_id`, `recursive?`, `extensions?`, `preferred_languages?`, `scratch_dir?`, `max_parallel_cpu?`, `max_parallel_gpu?`, `enable_streaming_pipe?` | `batch_submitted` | Apply preset to all files in folder and enqueue them in `JobManager` |
 | `validate_job` | `spec`, `enable_streaming_pipe?` | `validation` | Live pre-flight check: errors/warnings/fixes and scratch space estimate |
 | `plan_job` | `spec`, `run_auto_crop?`, `enable_streaming_pipe?` | `plan` | Dry-run DAG graph preview (including `ffmpeg \| dovi_tool` pipes) |
-| `submit_job` | `spec`, `max_parallel_cpu?`, `max_parallel_gpu?`, `enable_streaming_pipe?` | `job_submitted` | Enqueue job in background and begin streaming `JobEvent`s |
+| `submit_job` | `spec`, `max_parallel_cpu?`, `max_parallel_gpu?`, `enable_streaming_pipe?`, `start_immediately?` | `job_submitted` | Enqueue job in background and begin streaming `JobEvent`s |
+| `force_start_job` | `job_id` | `job_force_started` | Force immediate parallel start for a queued job |
 | `cancel_job` | `job_id` | `job_cancelled` | Immediate stop (closes Win32 Job Object, terminating child processes) |
 | `get_job_status` | `job_id` | `job_status` | Status and aggregated progress of a single job |
 | `list_jobs` | *(none)* | `jobs_list` | Active queue and persistent job history |
+| `clear_finished_jobs` | *(none)* | `jobs_cleared` | Remove completed, failed, or cancelled jobs from history |
+| `resolve_output_path` | `path`, `is_directory?` | `output_path_resolved` | Resolve candidate output path collisions by appending `_2`, `_3`, ... |
 
 ---
 

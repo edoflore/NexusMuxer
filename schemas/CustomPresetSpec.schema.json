@@ -15,6 +15,26 @@
     "audio_rule": {
       "$ref": "#/definitions/CustomAudioRule"
     },
+    "demux_extract_bl": {
+      "description": "When `is_demux` is true, extract Dolby Vision Base Layer (BL.hevc) from video tracks.",
+      "default": false,
+      "type": "boolean"
+    },
+    "demux_extract_el": {
+      "description": "When `is_demux` is true, extract Dolby Vision Enhancement Layer (EL.hevc) from Profile 7 video tracks.",
+      "default": false,
+      "type": "boolean"
+    },
+    "demux_extract_hdr10_plus": {
+      "description": "When `is_demux` is true, extract HDR10+ dynamic metadata (.json) from video tracks.",
+      "default": false,
+      "type": "boolean"
+    },
+    "demux_extract_rpu": {
+      "description": "When `is_demux` is true, extract Dolby Vision RPU sidecar (.bin) from video tracks.",
+      "default": false,
+      "type": "boolean"
+    },
     "description": {
       "type": "string"
     },
@@ -201,6 +221,167 @@
         }
       ]
     },
+    "CustomDvRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "crop_rpu": {
+              "default": true,
+              "type": "boolean"
+            },
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "convert_profile"
+              ]
+            },
+            "target_profile": {
+              "default": "profile81_lossless",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DvConvertTargetProfile"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "dv_rule"
+          ],
+          "properties": {
+            "auto_crop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "backend": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FelBakeEncoderBackend"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dv_rule": {
+              "type": "string",
+              "enum": [
+                "bake_dv7_fel_to81"
+              ]
+            },
+            "preset": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "quality": {
+              "default": 20.0,
+              "type": "number",
+              "format": "float"
+            },
+            "use_vs_resizer": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "CustomHdr10PlusRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "keep"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "strip"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "hdr10p_rule"
+          ],
+          "properties": {
+            "drop_hdr10_plus_after": {
+              "default": false,
+              "type": "boolean"
+            },
+            "hdr10p_rule": {
+              "type": "string",
+              "enum": [
+                "convert_to_dv81"
+              ]
+            },
+            "peak_source": {
+              "default": "histogram",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Hdr10PlusPeakSource"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
     "CustomSubtitleRule": {
       "oneOf": [
         {
@@ -309,6 +490,40 @@
               "type": "string",
               "enum": [
                 "drop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule"
+          ],
+          "properties": {
+            "dolby_vision": {
+              "default": {
+                "dv_rule": "keep"
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CustomDvRule"
+                }
+              ]
+            },
+            "hdr10_plus": {
+              "default": {
+                "hdr10p_rule": "keep"
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CustomHdr10PlusRule"
+                }
+              ]
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "advanced_hdr"
               ]
             }
           }
@@ -522,6 +737,39 @@
         }
       ]
     },
+    "DvConvertTargetProfile": {
+      "description": "Target Dolby Vision profile for lossless `dovi_tool convert` operations.",
+      "oneOf": [
+        {
+          "description": "Mode 2: converts to Profile 8.1 and removes luma/chroma mapping (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile81_lossless"
+          ]
+        },
+        {
+          "description": "Mode 5: converts to Profile 8.1 while preserving luma/chroma mapping (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile81_preserve_mapping"
+          ]
+        },
+        {
+          "description": "Mode 1: converts RPU to Profile 7 MEL compatibility (keeps EL).",
+          "type": "string",
+          "enum": [
+            "profile7_mel"
+          ]
+        },
+        {
+          "description": "Mode 4: converts RPU to Profile 8.4 HLG compatibility (discards EL).",
+          "type": "string",
+          "enum": [
+            "profile84_hlg"
+          ]
+        }
+      ]
+    },
     "FelBakeEncoderBackend": {
       "description": "Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.",
       "type": "string",
@@ -530,6 +778,16 @@
         "qsv_enc_c",
         "vce_enc_c",
         "x265"
+      ]
+    },
+    "Hdr10PlusPeakSource": {
+      "description": "Peak brightness source passed to `dovi_tool generate --hdr10plus-peak-source`.",
+      "type": "string",
+      "enum": [
+        "histogram",
+        "histogram99",
+        "max_scl",
+        "max_scl_luminance"
       ]
     },
     "TargetAudioCodec": {

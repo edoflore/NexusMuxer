@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -7,11 +7,13 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Loader2,
   Sliders,
 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import type {
+  AnalysisProgressEvent,
   DynamicHdrPlotKind,
   DynamicHdrStats,
   L1PlotPoint,
@@ -19,7 +21,13 @@ import type {
   RpuStudioEditSpec,
   TrimPlotPoint,
 } from "../types/ipc";
-import { basename, dirname, extractErrorMessage, formatBytes } from "../utils/format";
+import {
+  basename,
+  dirname,
+  extractErrorMessage,
+  formatBytes,
+  formatEta,
+} from "../utils/format";
 
 interface DynamicHdrDiagnosticsPanelProps {
   filePath: string;
@@ -122,11 +130,43 @@ export const DynamicHdrDiagnosticsPanel: React.FC<DynamicHdrDiagnosticsPanelProp
     () => new Set(["lift", "gain", "gamma", "saturation"])
   );
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [panelOpen, setPanelOpen] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [opProgress, setOpProgress] = useState<AnalysisProgressEvent | null>(null);
 
   // RPU Metadata Studio state
   const [studioOpen, setStudioOpen] = useState(false);
   const [studioBusy, setStudioBusy] = useState(false);
+
+  useEffect(() => {
+    if (!exporting && !studioBusy) {
+      setOpProgress(null);
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    ipcApi
+      .onAnalysisProgress((ev) => {
+        if (
+          ev.operation === "export_dynamic_hdr_plot" ||
+          ev.operation === "edit_rpu_metadata"
+        ) {
+          setOpProgress(ev);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [exporting, studioBusy]);
   const [editMode, setEditMode] = useState<string>("");
   const [removeCmv4, setRemoveCmv4] = useState(false);
   const [removeMapping, setRemoveMapping] = useState(false);
@@ -636,10 +676,15 @@ export const DynamicHdrDiagnosticsPanel: React.FC<DynamicHdrDiagnosticsPanelProp
   return (
     <div className="panel-box hdr-diag-panel">
       <div className="panel-header">
-        <div className="prop-inline">
+        <button
+          type="button"
+          className="panel-header-toggle"
+          onClick={() => setPanelOpen((prev) => !prev)}
+        >
+          {panelOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <BarChart3 size={14} />
           <span>{t("hdr.panelTitle")}</span>
-        </div>
+        </button>
         {availableTabs.length > 0 && (
           <div className="panel-header-actions">
             <button
@@ -647,14 +692,58 @@ export const DynamicHdrDiagnosticsPanel: React.FC<DynamicHdrDiagnosticsPanelProp
               disabled={exporting}
               onClick={() => void handleExportPng()}
             >
-              <Download size={13} />
+              {exporting ? (
+                <Loader2 size={13} className="icon-spin" />
+              ) : (
+                <Download size={13} />
+              )}
               <span>{t("hdr.exportPng")}</span>
             </button>
           </div>
         )}
       </div>
 
+      {panelOpen && (
       <div className="prop-section-body">
+        {(exporting || studioBusy) && (
+          <div className="analysis-progress-card">
+            <div className="analysis-progress-top">
+              <div className="analysis-progress-title">
+                <Loader2 size={14} className="icon-spin" />
+                <span>
+                  {exporting ? t("hdr.exportPng") : t("hdr.studio.title")}
+                </span>
+              </div>
+              <div className="analysis-progress-stats mono">
+                {opProgress?.percent != null && (
+                  <strong>{opProgress.percent.toFixed(1)}%</strong>
+                )}
+                {opProgress?.throughput_mb_s != null &&
+                  opProgress.throughput_mb_s > 0 && (
+                    <span>{opProgress.throughput_mb_s.toFixed(1)} MB/s</span>
+                  )}
+                {opProgress?.eta_seconds != null && (
+                  <span>ETA {formatEta(opProgress.eta_seconds)}</span>
+                )}
+              </div>
+            </div>
+            <div className="analysis-progress-track">
+              {opProgress?.percent != null ? (
+                <div
+                  className="analysis-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, opProgress.percent))}%`,
+                  }}
+                />
+              ) : (
+                <div className="analysis-progress-fill indeterminate" />
+              )}
+            </div>
+            <div className="analysis-progress-msg mono">
+              {opProgress?.message ?? t("info.progressWorking")}
+            </div>
+          </div>
+        )}
         {dv && (
           <>
             <div className={`alert-box ${verdictTone}`}>
@@ -1033,7 +1122,11 @@ export const DynamicHdrDiagnosticsPanel: React.FC<DynamicHdrDiagnosticsPanelProp
                     disabled={studioBusy}
                     onClick={() => void handleApplyRpuEdit()}
                   >
-                    <Sliders size={13} />
+                    {studioBusy ? (
+                      <Loader2 size={13} className="icon-spin" />
+                    ) : (
+                      <Sliders size={13} />
+                    )}
                     <span>{t("hdr.studio.applyButton")}</span>
                   </button>
                 </div>
@@ -1096,6 +1189,7 @@ export const DynamicHdrDiagnosticsPanel: React.FC<DynamicHdrDiagnosticsPanelProp
           <div className="alert-box warn">{stats.warnings.join(" | ")}</div>
         )}
       </div>
+      )}
     </div>
   );
 };

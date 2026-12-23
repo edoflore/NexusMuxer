@@ -62,10 +62,11 @@ pub async fn identify(mkvmerge_bin: &Path, target: &Path) -> Result<MkvIdentifyO
     let mut cmd = Command::new(mkvmerge_bin);
     cmd.args(["--ui-language", "en", "-J"]).arg(target);
 
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
         .map_err(|_| AdapterError::Timeout {
             tool: ToolKind::MkvMerge,

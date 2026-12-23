@@ -46,11 +46,14 @@ const SystemView = lazy(() =>
 import { useI18n } from "./i18n";
 import {
   buildJobSpecFromTab,
+  createDemuxSidecarsForTrack,
   normalizeTrackAction,
   type AppMeta,
   type AppNavSection,
   type AutoCropResult,
   type DaemonConnectionInfo,
+  type DemuxSidecarRowState,
+  type DemuxSidecarSpec,
   type HardwareCapabilities,
   type JobEvent,
   type JobSpec,
@@ -79,6 +82,61 @@ interface ToastItem {
   text: string;
 }
 
+function applyDemuxSidecarsFromSpec(
+  rows: TrackRowState[],
+  sidecars: DemuxSidecarSpec[],
+  legacyExtractRpu: boolean,
+  legacyExtractHdr10Plus: boolean
+): TrackRowState[] {
+  const hasExplicit = sidecars.length > 0;
+  let usedLegacyVideo = false;
+  return rows.map((row) => {
+    const existing = row.demuxSidecars ?? [];
+    if (existing.length === 0) return row;
+    const isFirstVideo = !usedLegacyVideo && row.track.kind === "video";
+    if (isFirstVideo) usedLegacyVideo = true;
+    const nextSidecars: DemuxSidecarRowState[] = existing.map((sc) => {
+      if (hasExplicit) {
+        const matched = sidecars.find((specSc) => {
+          if (
+            specSc.source_input_index !== row.sourceInputIndex ||
+            specSc.source_track_index !== row.track.index
+          ) {
+            return false;
+          }
+          if (sc.sidecarType === "dv_rpu") return specSc.kind.sidecar === "dolby_vision_rpu";
+          if (sc.sidecarType === "dv_bl") return specSc.kind.sidecar === "dolby_vision_base_layer";
+          if (sc.sidecarType === "dv_el") {
+            return specSc.kind.sidecar === "dolby_vision_enhancement_layer";
+          }
+          return specSc.kind.sidecar === "hdr10_plus_json";
+        });
+        if (!matched) {
+          return { ...sc, enabled: false };
+        }
+        return {
+          ...sc,
+          enabled: true,
+          convertTo81:
+            matched.kind.sidecar === "dolby_vision_rpu"
+              ? Boolean(matched.kind.convert_to_81)
+              : false,
+          cropRpu:
+            matched.kind.sidecar === "dolby_vision_rpu"
+              ? Boolean(matched.kind.crop_rpu)
+              : false,
+          filenameOverride: matched.filename_override ?? null,
+        };
+      }
+      if (!isFirstVideo) return { ...sc, enabled: false };
+      if (sc.sidecarType === "dv_rpu") return { ...sc, enabled: legacyExtractRpu };
+      if (sc.sidecarType === "hdr10_plus") return { ...sc, enabled: legacyExtractHdr10Plus };
+      return { ...sc, enabled: false };
+    });
+    return { ...row, demuxSidecars: nextSidecars };
+  });
+}
+
 function createEmptyMuxTab(): MuxTabState {
   return {
     id: makeUid("tab"),
@@ -87,6 +145,7 @@ function createEmptyMuxTab(): MuxTabState {
     tracks: [],
     selectedSourceUid: null,
     selectedTrackUid: null,
+    selectedSidecarUid: null,
     outputMode: "mux",
     outputPath: "",
     demuxDir: "",
@@ -100,8 +159,6 @@ function createEmptyMuxTab(): MuxTabState {
     blurayAsIso: false,
     extractChapters: true,
     extractAttachments: false,
-    extractRpu: true,
-    extractHdr10Plus: true,
     scratchDir: "",
     cleanupPolicy: "delete_on_success_keep_on_error",
     verifyOutput: true,
@@ -142,6 +199,8 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab()]);
+  const tabsRef = useRef<MuxTabState[]>(tabs);
+  tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingInfoPath, setPendingInfoPath] = useState<string | null>(null);
@@ -161,10 +220,30 @@ export const App: React.FC = () => {
 
   const notify = useCallback((kind: ToastItem["kind"], text: string) => {
     const id = makeUid("toast");
-    setToasts((prev) => [...prev.slice(-4), { id, kind, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5500);
+    setToasts((prev) => {
+      if (kind === "error") {
+        return [...prev, { id, kind, text }];
+      }
+      const next: ToastItem[] = [...prev, { id, kind, text }];
+      let transientCount = next.filter((item) => item.kind !== "error").length;
+      if (transientCount <= 4) {
+        return next;
+      }
+      const result: ToastItem[] = [];
+      for (const item of next) {
+        if (item.kind !== "error" && transientCount > 4) {
+          transientCount -= 1;
+          continue;
+        }
+        result.push(item);
+      }
+      return result;
+    });
+    if (kind !== "error") {
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 5500);
+    }
   }, []);
 
   const refreshSystemAndData = useCallback(async (forceHardwareRefresh = false) => {
@@ -631,6 +710,26 @@ export const App: React.FC = () => {
     []
   );
 
+  const resolveTabOutputPath = useCallback(
+    async (tabId: string, candidatePath: string, isDirectory = false) => {
+      const trimmed = candidatePath.trim();
+      if (!trimmed) return;
+      try {
+        const res = await ipcApi.resolveOutputPath(trimmed, isDirectory);
+        if (res.renamed && res.resolved_path !== trimmed) {
+          updateTab(tabId, (tabItem) =>
+            tabItem.outputPath.trim() === trimmed
+              ? { ...tabItem, outputPath: res.resolved_path }
+              : tabItem
+          );
+        }
+      } catch {
+        // Leave the candidate unchanged if daemon is temporarily unavailable
+      }
+    },
+    [updateTab]
+  );
+
   const handleNewTab = useCallback(() => {
     const t = createEmptyMuxTab();
     setTabs((prev) => [...prev, t]);
@@ -668,6 +767,20 @@ export const App: React.FC = () => {
           probed.push(...batch);
         }
 
+        const tabBefore = tabsRef.current.find((item) => item.id === tabId);
+        let preResolvedSuggestedOutput = "";
+        if (tabBefore && !tabBefore.outputPath.trim() && probed.length > 0) {
+          const firstCandidatePath = tabBefore.sources[0]?.path ?? probed[0].path;
+          const candidate = suggestMuxOutputPath(firstCandidatePath, tabBefore.targetContainer);
+          preResolvedSuggestedOutput = candidate;
+          try {
+            const resolved = await ipcApi.resolveOutputPath(candidate, false);
+            preResolvedSuggestedOutput = resolved.resolved_path;
+          } catch {
+            // Fall back to raw suggestion if daemon is temporarily unavailable
+          }
+        }
+
         updateTab(tabId, (t) => {
           const existingPaths = new Set(t.sources.map((s) => s.path.toLowerCase()));
           const nextSources: SourceEntry[] = [...t.sources];
@@ -693,6 +806,7 @@ export const App: React.FC = () => {
                 sourceInputIndex,
                 track: tr,
                 lastActiveAction: { op: "copy" },
+                demuxSidecars: createDemuxSidecarsForTrack(tr, makeUid),
                 operation: {
                   source_input_index: sourceInputIndex,
                   source_track_index: tr.index,
@@ -712,6 +826,7 @@ export const App: React.FC = () => {
           const firstInput = nextSources[0]?.path;
           const nextOutputPath =
             t.outputPath.trim() ||
+            preResolvedSuggestedOutput ||
             (firstInput ? suggestMuxOutputPath(firstInput, t.targetContainer) : "");
           const nextDemuxDir =
             t.demuxDir.trim() ||
@@ -844,21 +959,28 @@ export const App: React.FC = () => {
               ? dirname(t.sources[0].path).replace(/[\\/]+$/, "").toLowerCase()
               : "";
             const outDirNorm = spec.output.output_dir.replace(/[\\/]+$/, "").toLowerCase();
+            const syncedTracks = applyDemuxSidecarsFromSpec(
+              updatedTracks,
+              spec.output.sidecars ?? [],
+              Boolean(spec.output.extract_rpu),
+              Boolean(spec.output.extract_hdr10_plus)
+            );
             nextState = {
               ...nextState,
+              tracks: syncedTracks,
               outputMode: "demux",
+              selectedSidecarUid: null,
               demuxDir: spec.output.output_dir,
               demuxCreateFolder: srcDir ? outDirNorm !== srcDir : true,
               demuxPrefix: spec.output.filename_prefix ?? "",
               extractChapters: spec.output.extract_chapters,
               extractAttachments: spec.output.extract_attachments,
-              extractRpu: spec.output.extract_rpu,
-              extractHdr10Plus: spec.output.extract_hdr10_plus,
             };
           } else {
             nextState = {
               ...nextState,
               outputMode: "bluray",
+              selectedSidecarUid: null,
               outputPath: spec.output.output_path,
               blurayAsIso: spec.output.as_iso,
             };
@@ -980,7 +1102,15 @@ export const App: React.FC = () => {
           enable_streaming_pipe: current.enableStreamingPipe,
           start_immediately: startImmediately,
         });
-        updateTab(tabId, (tItem) => ({ ...tItem, isBusy: false, busyLabel: null }));
+        updateTab(tabId, (tItem) => ({
+          ...tItem,
+          isBusy: false,
+          busyLabel: null,
+          outputPath:
+            tItem.outputMode !== "demux" && summary.output_path
+              ? summary.output_path
+              : tItem.outputPath,
+        }));
         setJobs((prev) => [summary, ...prev.filter((j) => j.job_id !== summary.job_id)]);
         const fallbackOutPath =
           spec.output.mode === "demux" ? spec.output.output_dir : spec.output.output_path;
@@ -1044,9 +1174,20 @@ export const App: React.FC = () => {
             operation: { ...op, action: act },
           });
         }
+        const baseTracks = nextTracks.length > 0 ? nextTracks : t.tracks;
+        const finalTracks =
+          spec.output.mode === "demux"
+            ? applyDemuxSidecarsFromSpec(
+                baseTracks,
+                spec.output.sidecars ?? [],
+                Boolean(spec.output.extract_rpu),
+                Boolean(spec.output.extract_hdr10_plus)
+              )
+            : baseTracks;
         return {
           ...t,
-          tracks: nextTracks.length > 0 ? nextTracks : t.tracks,
+          tracks: finalTracks,
+          selectedSidecarUid: null,
           scratchDir: spec.scratch_dir ?? "",
           cleanupPolicy: spec.cleanup_policy,
           verifyOutput: spec.verify_output,
@@ -1071,8 +1212,6 @@ export const App: React.FC = () => {
                   demuxPrefix: spec.output.filename_prefix ?? "",
                   extractChapters: spec.output.extract_chapters,
                   extractAttachments: spec.output.extract_attachments,
-                  extractRpu: spec.output.extract_rpu,
-                  extractHdr10Plus: spec.output.extract_hdr10_plus,
                 }
               : {
                   outputMode: "bluray" as const,
@@ -1366,6 +1505,7 @@ export const App: React.FC = () => {
               onPlanTab={planTab}
               onSubmitTab={submitTab}
               onDetectCrop={detectCropForPath}
+              onResolveOutputPath={resolveTabOutputPath}
               onOpenContextMenu={openContextMenu}
               onInspectSourcePath={(path) => {
                 setPendingInfoPath(path);
@@ -1464,12 +1604,19 @@ export const App: React.FC = () => {
 
       {toasts.length > 0 && (
         <div className="toast-stack">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast-item ${t.kind}`}>
-              <span>{t.text}</span>
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`toast-item ${toast.kind}`}
+              role={toast.kind === "error" ? "alert" : "status"}
+            >
+              <span>{toast.text}</span>
               <button
-                className="btn btn-sm btn-icon"
-                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                type="button"
+                className="btn btn-sm btn-icon toast-close-btn"
+                title={t("common.close")}
+                aria-label={t("common.close")}
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== toast.id))}
               >
                 <X size={12} />
               </button>

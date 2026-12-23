@@ -5,7 +5,10 @@ import type {
   ContainerFormat,
   CropBox,
   DagPlan,
+  DemuxSidecarSpec,
+  DvProcessingMode,
   FelBakeEncoderBackend,
+  Hdr10PlusProcessingMode,
   JobOutputMode,
   JobSpec,
   MediaGraph,
@@ -73,7 +76,154 @@ export type HdrProcessingAction =
       op: "process_hdr";
       mode: "demux_dv_layers";
       include_el: boolean;
+    }
+  | {
+      op: "process_hdr";
+      mode: "advanced";
+      dolby_vision: DvProcessingMode;
+      hdr10_plus: Hdr10PlusProcessingMode;
     };
+
+/** Normalizes any non-demux `HdrProcessingAction` into a composable `(dolby_vision, hdr10_plus)` pair. */
+export function toAdvancedHdrPair(action: HdrProcessingAction): {
+  dolby_vision: DvProcessingMode;
+  hdr10_plus: Hdr10PlusProcessingMode;
+} {
+  switch (action.mode) {
+    case "advanced":
+      return {
+        dolby_vision: action.dolby_vision ?? { dv_op: "keep" },
+        hdr10_plus: action.hdr10_plus ?? { hdr10p_op: "keep" },
+      };
+    case "convert_dv7_to81":
+      return {
+        dolby_vision: {
+          dv_op: "convert_profile",
+          target_profile: "profile81_lossless",
+          crop_rpu: action.crop_rpu,
+          explicit_crop: action.explicit_crop ?? null,
+        },
+        hdr10_plus: { hdr10p_op: "keep" },
+      };
+    case "bake_dv7_fel_to81":
+      return {
+        dolby_vision: {
+          dv_op: "bake_dv7_fel_to81",
+          backend: action.backend,
+          gpu_device_id: action.gpu_device_id ?? null,
+          quality: action.quality,
+          preset: action.preset ?? null,
+          crop: action.crop,
+          use_vs_resizer: action.use_vs_resizer,
+        },
+        hdr10_plus: { hdr10p_op: "keep" },
+      };
+    case "strip_dolby_vision_to_hdr10":
+      return {
+        dolby_vision: { dv_op: "strip" },
+        hdr10_plus: { hdr10p_op: "keep" },
+      };
+    case "strip_hdr10_plus":
+      return {
+        dolby_vision: { dv_op: "keep" },
+        hdr10_plus: { hdr10p_op: "strip" },
+      };
+    case "convert_hdr10_plus_to_dv81":
+      return {
+        dolby_vision: { dv_op: "keep" },
+        hdr10_plus: {
+          hdr10p_op: "convert_to_dv81",
+          peak_source: "histogram",
+          drop_hdr10_plus_after: false,
+        },
+      };
+    case "inject_rpu":
+      return {
+        dolby_vision: {
+          dv_op: "inject_rpu",
+          rpu_input_index: action.rpu_input_index,
+          crop_rpu: action.crop_rpu,
+          explicit_crop: action.explicit_crop ?? null,
+        },
+        hdr10_plus: { hdr10p_op: "keep" },
+      };
+    case "inject_hdr10_plus":
+      return {
+        dolby_vision: { dv_op: "keep" },
+        hdr10_plus: {
+          hdr10p_op: "inject_json",
+          json_input_index: action.json_input_index,
+        },
+      };
+    case "extract_rpu_only":
+    case "demux_dv_layers":
+      return {
+        dolby_vision: { dv_op: "keep" },
+        hdr10_plus: { hdr10p_op: "keep" },
+      };
+  }
+}
+
+export type DemuxSidecarType = "dv_rpu" | "dv_bl" | "dv_el" | "hdr10_plus";
+
+export interface DemuxSidecarRowState {
+  uid: string;
+  sidecarType: DemuxSidecarType;
+  enabled: boolean;
+  convertTo81: boolean;
+  cropRpu: boolean;
+  filenameOverride: string | null;
+}
+
+export function createDemuxSidecarsForTrack(
+  track: Track,
+  makeUidFn: (prefix: string) => string
+): DemuxSidecarRowState[] {
+  if (track.kind !== "video" || track.details.type !== "video") {
+    return [];
+  }
+  const list: DemuxSidecarRowState[] = [];
+  const dv = track.details.hdr.dolby_vision;
+  if (dv) {
+    list.push({
+      uid: makeUidFn("sc_rpu"),
+      sidecarType: "dv_rpu",
+      enabled: true,
+      convertTo81: false,
+      cropRpu: false,
+      filenameOverride: null,
+    });
+    list.push({
+      uid: makeUidFn("sc_bl"),
+      sidecarType: "dv_bl",
+      enabled: false,
+      convertTo81: false,
+      cropRpu: false,
+      filenameOverride: null,
+    });
+    if (dv.profile === "profile7") {
+      list.push({
+        uid: makeUidFn("sc_el"),
+        sidecarType: "dv_el",
+        enabled: false,
+        convertTo81: false,
+        cropRpu: false,
+        filenameOverride: null,
+      });
+    }
+  }
+  if (track.details.hdr.has_hdr10_plus) {
+    list.push({
+      uid: makeUidFn("sc_h10p"),
+      sidecarType: "hdr10_plus",
+      enabled: true,
+      convertTo81: false,
+      cropRpu: false,
+      filenameOverride: null,
+    });
+  }
+  return list;
+}
 
 export type NormalizedTrackAction =
   | { op: "copy" }
@@ -173,6 +323,7 @@ export interface TrackRowState {
   track: Track;
   operation: NormalizedTrackOperation;
   lastActiveAction: NormalizedTrackAction;
+  demuxSidecars?: DemuxSidecarRowState[];
 }
 
 export type MuxSubTab = "source" | "output" | "presets" | "preflight";
@@ -184,6 +335,7 @@ export interface MuxTabState {
   tracks: TrackRowState[];
   selectedSourceUid: string | null;
   selectedTrackUid: string | null;
+  selectedSidecarUid: string | null;
   outputMode: "mux" | "demux" | "bluray";
   outputPath: string;
   demuxDir: string;
@@ -197,8 +349,6 @@ export interface MuxTabState {
   blurayAsIso: boolean;
   extractChapters: boolean;
   extractAttachments: boolean;
-  extractRpu: boolean;
-  extractHdr10Plus: boolean;
   scratchDir: string;
   cleanupPolicy: CleanupPolicy;
   verifyOutput: boolean;
@@ -245,17 +395,56 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
   const effectiveExtractChapters =
     chapterRows.length > 0 ? hasEnabledChapterRow : tab.extractChapters;
   if (tab.outputMode === "demux") {
-    const hasActiveVideo = tab.tracks.some(
-      (row) => row.track.kind === "video" && row.operation.action.op !== "drop"
-    );
+    const sidecars: DemuxSidecarSpec[] = [];
+    for (const row of tab.tracks) {
+      const sourceIdx = inputIndexByUid.get(row.sourceUid) ?? row.operation.source_input_index;
+      for (const sc of row.demuxSidecars ?? []) {
+        if (!sc.enabled) continue;
+        const filename_override = sc.filenameOverride?.trim() ? sc.filenameOverride.trim() : null;
+        if (sc.sidecarType === "dv_rpu") {
+          sidecars.push({
+            source_input_index: sourceIdx,
+            source_track_index: row.track.index,
+            kind: {
+              sidecar: "dolby_vision_rpu",
+              convert_to_81: sc.convertTo81,
+              crop_rpu: sc.cropRpu,
+            },
+            filename_override,
+          });
+        } else if (sc.sidecarType === "dv_bl") {
+          sidecars.push({
+            source_input_index: sourceIdx,
+            source_track_index: row.track.index,
+            kind: { sidecar: "dolby_vision_base_layer" },
+            filename_override,
+          });
+        } else if (sc.sidecarType === "dv_el") {
+          sidecars.push({
+            source_input_index: sourceIdx,
+            source_track_index: row.track.index,
+            kind: { sidecar: "dolby_vision_enhancement_layer" },
+            filename_override,
+          });
+        } else if (sc.sidecarType === "hdr10_plus") {
+          sidecars.push({
+            source_input_index: sourceIdx,
+            source_track_index: row.track.index,
+            kind: { sidecar: "hdr10_plus_json" },
+            filename_override,
+          });
+        }
+      }
+    }
     output = {
       mode: "demux",
       output_dir: tab.demuxDir.trim() || tab.outputPath.trim(),
       filename_prefix: tab.demuxPrefix.trim() ? tab.demuxPrefix.trim() : null,
       extract_chapters: effectiveExtractChapters,
       extract_attachments: tab.extractAttachments,
-      extract_rpu: hasActiveVideo && tab.extractRpu,
-      extract_hdr10_plus: hasActiveVideo && tab.extractHdr10Plus,
+      extract_rpu: false,
+      extract_hdr10_plus: false,
+      sidecars,
     };
   } else if (tab.outputMode === "bluray") {
     output = {

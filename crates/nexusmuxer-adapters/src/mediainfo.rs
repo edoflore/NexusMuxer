@@ -78,10 +78,11 @@ pub async fn probe(mediainfo_bin: &Path, target: &Path) -> Result<MediaInfoOutpu
     let mut cmd = Command::new(mediainfo_bin);
     cmd.arg("--Output=JSON").arg(target);
 
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
         .map_err(|_| AdapterError::Timeout {
             tool: ToolKind::MediaInfoCli,
@@ -164,10 +165,11 @@ pub async fn probe_text(
     let mut cmd = Command::new(mediainfo_bin);
     cmd.arg(target);
 
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
         .map_err(|_| AdapterError::Timeout {
             tool: ToolKind::MediaInfoCli,

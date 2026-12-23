@@ -107,10 +107,11 @@ pub async fn probe(ffprobe_bin: &Path, target: &Path) -> Result<FfprobeOutput, A
     ])
     .arg(target);
 
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
         .map_err(|_| AdapterError::Timeout {
             tool: ToolKind::Ffprobe,

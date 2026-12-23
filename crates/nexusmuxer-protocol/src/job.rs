@@ -50,11 +50,43 @@ pub enum JobOutputMode {
         filename_prefix: Option<String>,
         extract_chapters: bool,
         extract_attachments: bool,
-        /// Extracts Dolby Vision RPU (.bin) if present in the video stream.
+        /// Legacy flag: extracts Dolby Vision RPU (.bin) if present in the video stream.
+        #[serde(default)]
         extract_rpu: bool,
-        /// Extracts HDR10+ dynamic metadata (.json) if present in the video stream.
+        /// Legacy flag: extracts HDR10+ dynamic metadata (.json) if present in the video stream.
+        #[serde(default)]
         extract_hdr10_plus: bool,
+        /// Per-track subordinate DV/HDR demux sidecars (independent of whether the parent video track is copied or dropped).
+        #[serde(default)]
+        sidecars: Vec<DemuxSidecarSpec>,
     },
+}
+
+/// Declarative sidecar extraction attached to a specific video track in Demux mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DemuxSidecarSpec {
+    pub source_input_index: usize,
+    pub source_track_index: u32,
+    pub kind: DemuxSidecarKind,
+    #[serde(default)]
+    pub filename_override: Option<String>,
+}
+
+/// Subordinate DV / HDR metadata or layer extraction kind for Demux mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "sidecar", rename_all = "snake_case")]
+pub enum DemuxSidecarKind {
+    DolbyVisionRpu {
+        #[serde(default)]
+        convert_to_81: bool,
+        #[serde(default)]
+        crop_rpu: bool,
+    },
+    DolbyVisionBaseLayer,
+    DolbyVisionEnhancementLayer,
+    Hdr10PlusJson,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +172,201 @@ pub enum HdrProcessingOp {
     /// Demuxes separate Dolby Vision layers (BL.hevc + EL.hevc / RPU.bin).
     DemuxDvLayers {
         include_el: bool,
+    },
+    /// Composable Dolby Vision + HDR10+ processing executed in a single job.
+    Advanced {
+        #[serde(default)]
+        dolby_vision: DvProcessingMode,
+        #[serde(default)]
+        hdr10_plus: Hdr10PlusProcessingMode,
+    },
+}
+
+impl HdrProcessingOp {
+    /// Normalizes any non-demux `HdrProcessingOp` variant into a composable
+    /// `(Dolby Vision, HDR10+)` pair. Returns `None` for legacy demux-only variants.
+    pub fn to_advanced_pair(&self) -> Option<(DvProcessingMode, Hdr10PlusProcessingMode)> {
+        match self {
+            HdrProcessingOp::Advanced {
+                dolby_vision,
+                hdr10_plus,
+            } => Some((dolby_vision.clone(), hdr10_plus.clone())),
+            HdrProcessingOp::ConvertDv7To81 {
+                crop_rpu,
+                explicit_crop,
+            } => Some((
+                DvProcessingMode::ConvertProfile {
+                    target_profile: DvConvertTargetProfile::Profile81Lossless,
+                    crop_rpu: *crop_rpu,
+                    explicit_crop: *explicit_crop,
+                },
+                Hdr10PlusProcessingMode::Keep,
+            )),
+            HdrProcessingOp::BakeDv7FelTo81 {
+                backend,
+                gpu_device_id,
+                quality,
+                preset,
+                crop,
+                use_vs_resizer,
+            } => Some((
+                DvProcessingMode::BakeDv7FelTo81 {
+                    backend: *backend,
+                    gpu_device_id: *gpu_device_id,
+                    quality: *quality,
+                    preset: preset.clone(),
+                    crop: *crop,
+                    use_vs_resizer: *use_vs_resizer,
+                },
+                Hdr10PlusProcessingMode::Keep,
+            )),
+            HdrProcessingOp::StripDolbyVisionToHdr10 => {
+                Some((DvProcessingMode::Strip, Hdr10PlusProcessingMode::Keep))
+            }
+            HdrProcessingOp::StripHdr10Plus => {
+                Some((DvProcessingMode::Keep, Hdr10PlusProcessingMode::Strip))
+            }
+            HdrProcessingOp::ConvertHdr10PlusToDv81 => Some((
+                DvProcessingMode::Keep,
+                Hdr10PlusProcessingMode::ConvertToDv81 {
+                    peak_source: Hdr10PlusPeakSource::Histogram,
+                    drop_hdr10_plus_after: false,
+                },
+            )),
+            HdrProcessingOp::InjectRpu {
+                rpu_input_index,
+                crop_rpu,
+                explicit_crop,
+            } => Some((
+                DvProcessingMode::InjectRpu {
+                    rpu_input_index: *rpu_input_index,
+                    crop_rpu: *crop_rpu,
+                    explicit_crop: *explicit_crop,
+                },
+                Hdr10PlusProcessingMode::Keep,
+            )),
+            HdrProcessingOp::InjectHdr10Plus { json_input_index } => Some((
+                DvProcessingMode::Keep,
+                Hdr10PlusProcessingMode::InjectJson {
+                    json_input_index: *json_input_index,
+                },
+            )),
+            HdrProcessingOp::ExtractRpuOnly { .. } | HdrProcessingOp::DemuxDvLayers { .. } => None,
+        }
+    }
+}
+
+/// Target Dolby Vision profile for lossless `dovi_tool convert` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DvConvertTargetProfile {
+    /// Mode 2: converts to Profile 8.1 and removes luma/chroma mapping (discards EL).
+    #[default]
+    Profile81Lossless,
+    /// Mode 5: converts to Profile 8.1 while preserving luma/chroma mapping (discards EL).
+    Profile81PreserveMapping,
+    /// Mode 1: converts RPU to Profile 7 MEL compatibility (keeps EL).
+    Profile7Mel,
+    /// Mode 4: converts RPU to Profile 8.4 HLG compatibility (discards EL).
+    Profile84Hlg,
+}
+
+impl DvConvertTargetProfile {
+    pub fn dovi_mode_arg(self) -> &'static str {
+        match self {
+            DvConvertTargetProfile::Profile81Lossless => "2",
+            DvConvertTargetProfile::Profile81PreserveMapping => "5",
+            DvConvertTargetProfile::Profile7Mel => "1",
+            DvConvertTargetProfile::Profile84Hlg => "4",
+        }
+    }
+
+    pub fn discard_el(self) -> bool {
+        !matches!(self, DvConvertTargetProfile::Profile7Mel)
+    }
+}
+
+/// Dolby Vision operation inside `HdrProcessingOp::Advanced`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "dv_op", rename_all = "snake_case")]
+pub enum DvProcessingMode {
+    #[default]
+    Keep,
+    Strip,
+    ConvertProfile {
+        #[serde(default)]
+        target_profile: DvConvertTargetProfile,
+        #[serde(default = "default_true")]
+        crop_rpu: bool,
+        #[serde(default)]
+        explicit_crop: Option<CropBox>,
+    },
+    BakeDv7FelTo81 {
+        backend: FelBakeEncoderBackend,
+        #[serde(default)]
+        gpu_device_id: Option<u32>,
+        quality: f32,
+        #[serde(default)]
+        preset: Option<String>,
+        crop: VideoCropMode,
+        #[serde(default = "default_true")]
+        use_vs_resizer: bool,
+    },
+    InjectRpu {
+        rpu_input_index: usize,
+        #[serde(default = "default_true")]
+        crop_rpu: bool,
+        #[serde(default)]
+        explicit_crop: Option<CropBox>,
+    },
+    MuxExternalEl {
+        el_input_index: usize,
+        #[serde(default)]
+        discard_el: bool,
+    },
+}
+
+/// Peak brightness source passed to `dovi_tool generate --hdr10plus-peak-source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Hdr10PlusPeakSource {
+    #[default]
+    Histogram,
+    Histogram99,
+    MaxScl,
+    MaxSclLuminance,
+}
+
+impl Hdr10PlusPeakSource {
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Hdr10PlusPeakSource::Histogram => "histogram",
+            Hdr10PlusPeakSource::Histogram99 => "histogram99",
+            Hdr10PlusPeakSource::MaxScl => "max-scl",
+            Hdr10PlusPeakSource::MaxSclLuminance => "max-scl-luminance",
+        }
+    }
+}
+
+/// HDR10+ operation inside `HdrProcessingOp::Advanced`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "hdr10p_op", rename_all = "snake_case")]
+pub enum Hdr10PlusProcessingMode {
+    #[default]
+    Keep,
+    Strip,
+    InjectJson {
+        json_input_index: usize,
+    },
+    ConvertToDv81 {
+        #[serde(default)]
+        peak_source: Hdr10PlusPeakSource,
+        #[serde(default)]
+        drop_hdr10_plus_after: bool,
     },
 }
 

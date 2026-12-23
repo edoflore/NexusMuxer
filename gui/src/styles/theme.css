@@ -412,24 +412,6 @@ textarea:disabled {
   flex-shrink: 0;
 }
 
-.sidebar-brand {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 0 10px 0;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--bg-rail-border);
-}
-
-.sidebar-brand-logo {
-  width: 42px;
-  height: 42px;
-  display: block;
-  border-radius: 10px;
-  user-select: none;
-  pointer-events: none;
-}
-
 .rail-btn {
   position: relative;
   display: flex;
@@ -1332,6 +1314,8 @@ textarea:disabled {
   flex-direction: column;
   gap: 6px;
   max-width: 420px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
 }
 
 .toast-item {
@@ -1344,6 +1328,15 @@ textarea:disabled {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+}
+
+.toast-item span {
+  word-break: break-word;
+  user-select: text;
+}
+
+.toast-item .toast-close-btn {
+  flex-shrink: 0;
 }
 
 .toast-item.error {
@@ -1733,6 +1726,79 @@ textarea:disabled {
   color: var(--track-chapters-fg);
 }
 
+/* Subordinate DV/HDR demux sidecar rows beneath video tracks (Demux mode only) */
+.data-table.tracks-table tbody tr.track-subrow {
+  background: rgba(130, 160, 210, 0.045);
+  font-size: 10.5px;
+}
+
+.data-table.tracks-table tbody tr.track-subrow:hover {
+  background: rgba(76, 155, 232, 0.11);
+}
+
+.data-table.tracks-table tbody tr.track-subrow.selected {
+  background: rgba(76, 155, 232, 0.22);
+}
+
+.data-table.tracks-table tbody tr.track-subrow.dropped {
+  opacity: 0.55;
+}
+
+.track-subrow-indent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 14px;
+  color: var(--text-secondary);
+}
+
+.track-subrow-tree-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.track-type-sidecar-rpu .track-type-icon {
+  color: #b794f4;
+}
+
+.track-type-sidecar-bl .track-type-icon {
+  color: #63b3ed;
+}
+
+.track-type-sidecar-el .track-type-icon {
+  color: #f6ad55;
+}
+
+.track-type-sidecar-hdr10p .track-type-icon {
+  color: #68d391;
+}
+
+/* Composable Advanced DV & HDR option sub-groups */
+.hdr-subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.hdr-subgroup-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 3px;
+  margin-bottom: 2px;
+}
+
+.hdr-subgroup.is-disabled {
+  opacity: 0.65;
+}
+
 /* Queue log levels (theme-aware) */
 .log-line {
   font-size: 11.5px;
@@ -1773,6 +1839,61 @@ textarea:disabled {
 
 .hdr-diag-panel {
   border-color: var(--border-strong);
+}
+
+/* Info Tool vertical scroll layout: prevents flex crushing/overlap when HDR/FEL panels are open */
+.info-tool-page {
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.info-tool-page > * {
+  flex-shrink: 0;
+}
+
+.info-tool-page .panel-box {
+  min-height: auto;
+  flex-shrink: 0;
+}
+
+.info-empty-panel {
+  flex: 1 0 180px;
+}
+
+.info-graph-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 0 auto;
+  min-width: 0;
+}
+
+.info-tracks-panel {
+  flex: 1 0 auto;
+}
+
+.info-tracks-panel > .table-scroll {
+  flex: 1 0 auto;
+  min-height: auto;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+
+.panel-header-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.panel-header-toggle:hover {
+  color: var(--accent-blue);
 }
 
 .hdr-meta-strip {

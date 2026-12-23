@@ -3,13 +3,17 @@ use nexusmuxer_adapters::crop;
 use nexusmuxer_core::batch::BatchScanner;
 use nexusmuxer_core::hardware::HardwareProber;
 use nexusmuxer_core::hdr_analysis::{
-    edit_rpu_metadata_with_progress, export_dynamic_hdr_plot, inspect_dv_fel_with_progress,
-    inspect_dynamic_hdr_stats_with_progress, HdrProgressCallback,
+    edit_rpu_metadata_with_progress_cached, export_dynamic_hdr_plot_with_progress_cached,
+    inspect_dv_fel_with_progress_cached, inspect_dynamic_hdr_stats_with_progress_cached,
+    HdrProgressCallback,
 };
 use nexusmuxer_core::inspector::{MediaGraphCache, MediaInspector};
 use nexusmuxer_core::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
 use nexusmuxer_core::queue::{JobManager, SubmitJobError};
 use nexusmuxer_core::runner::JobRunner;
+use nexusmuxer_core::scratch::{
+    resolve_unique_dir_path, resolve_unique_file_path, resolve_unique_job_output,
+};
 use nexusmuxer_core::toolchain::{ToolchainConfig, ToolchainManager};
 use nexusmuxer_protocol::{
     AnalysisProgressEvent, HardwareCapabilities, IpcMessage, IpcMethod, IpcRequest, IpcResult,
@@ -500,8 +504,15 @@ async fn dispatch_request(
         } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
             let cb = make_progress_cb(&id, "inspect_dv_fel", out_tx);
-            match inspect_dv_fel_with_progress(&path, deep_scan, pixel_verify, &manager, Some(cb))
-                .await
+            match inspect_dv_fel_with_progress_cached(
+                &path,
+                deep_scan,
+                pixel_verify,
+                &manager,
+                Some(state.graph_cache.as_ref()),
+                Some(cb),
+            )
+            .await
             {
                 Ok(res) => IpcMessage::Response {
                     id,
@@ -514,8 +525,14 @@ async fn dispatch_request(
         IpcMethod::InspectDynamicHdrStats { path, max_points } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
             let cb = make_progress_cb(&id, "inspect_dynamic_hdr_stats", out_tx);
-            match inspect_dynamic_hdr_stats_with_progress(&path, max_points, &manager, Some(cb))
-                .await
+            match inspect_dynamic_hdr_stats_with_progress_cached(
+                &path,
+                max_points,
+                &manager,
+                Some(state.graph_cache.as_ref()),
+                Some(cb),
+            )
+            .await
             {
                 Ok(res) => IpcMessage::Response {
                     id,
@@ -528,7 +545,14 @@ async fn dispatch_request(
         IpcMethod::EditRpuMetadata { spec } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
             let cb = make_progress_cb(&id, "edit_rpu_metadata", out_tx);
-            match edit_rpu_metadata_with_progress(&spec, &manager, Some(cb)).await {
+            match edit_rpu_metadata_with_progress_cached(
+                &spec,
+                &manager,
+                Some(state.graph_cache.as_ref()),
+                Some(cb),
+            )
+            .await
+            {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::RpuEdited(res),
@@ -544,7 +568,18 @@ async fn dispatch_request(
             target_nits,
         } => {
             let manager = ToolchainManager::new(state.tc_config.clone());
-            match export_dynamic_hdr_plot(&input_path, &output_path, plot_kind, target_nits, &manager).await {
+            let cb = make_progress_cb(&id, "export_dynamic_hdr_plot", out_tx);
+            match export_dynamic_hdr_plot_with_progress_cached(
+                &input_path,
+                &output_path,
+                plot_kind,
+                target_nits,
+                &manager,
+                Some(state.graph_cache.as_ref()),
+                Some(cb),
+            )
+            .await
+            {
                 Ok(res) => IpcMessage::Response {
                     id,
                     result: IpcResult::DynamicHdrPlotExported(res),
@@ -618,10 +653,14 @@ async fn dispatch_request(
                 &opts,
                 &state.preset_store,
             ) {
-                Ok(applied) => IpcMessage::Response {
-                    id,
-                    result: IpcResult::PresetApplied(applied),
-                },
+                Ok(mut applied) => {
+                    let active = state.job_manager.active_output_paths().await;
+                    resolve_unique_job_output(&mut applied.job_spec.output, &active);
+                    IpcMessage::Response {
+                        id,
+                        result: IpcResult::PresetApplied(applied),
+                    }
+                }
                 Err(e) => err_msg(id, -32005, e.to_string(), None),
             }
         }
@@ -632,20 +671,24 @@ async fn dispatch_request(
             preset_id,
             recursive,
             extensions,
-        } => match BatchScanner::scan(
-            &input_dir,
-            &output_dir,
-            &preset_id,
-            recursive,
-            extensions.as_deref(),
-            &state.preset_store,
-        ) {
-            Ok(scan) => IpcMessage::Response {
-                id,
-                result: IpcResult::BatchScanned(scan),
-            },
-            Err(e) => err_msg(id, -32012, e.to_string(), None),
-        },
+        } => {
+            let active = state.job_manager.active_output_paths().await;
+            match BatchScanner::scan_with_reserved(
+                &input_dir,
+                &output_dir,
+                &preset_id,
+                recursive,
+                extensions.as_deref(),
+                &state.preset_store,
+                &active,
+            ) {
+                Ok(scan) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::BatchScanned(scan),
+                },
+                Err(e) => err_msg(id, -32012, e.to_string(), None),
+            }
+        }
 
         IpcMethod::SubmitBatch {
             input_dir,
@@ -703,7 +746,7 @@ async fn dispatch_request(
         }
 
         IpcMethod::PlanJob {
-            spec,
+            mut spec,
             run_auto_crop,
             enable_streaming_pipe,
         } => {
@@ -722,6 +765,8 @@ async fn dispatch_request(
                 let details = serde_json::to_value(&ctx.validation).ok();
                 return err_msg(id, -32007, "Pre-flight validation failed", details);
             }
+            let active = state.job_manager.active_output_paths().await;
+            resolve_unique_job_output(&mut spec.output, &active);
             match runner.build_plan(&spec, &ctx, run_auto_crop).await {
                 Ok(planned) => IpcMessage::Response {
                     id,
@@ -796,6 +841,24 @@ async fn dispatch_request(
             IpcMessage::Response {
                 id,
                 result: IpcResult::JobsCleared { removed_count },
+            }
+        }
+
+        IpcMethod::ResolveOutputPath { path, is_directory } => {
+            let active = state.job_manager.active_output_paths().await;
+            let resolved_path = if is_directory {
+                resolve_unique_dir_path(&path, &active)
+            } else {
+                resolve_unique_file_path(&path, &active)
+            };
+            let renamed = resolved_path != path;
+            IpcMessage::Response {
+                id,
+                result: IpcResult::OutputPathResolved {
+                    original_path: path,
+                    resolved_path,
+                    renamed,
+                },
             }
         }
     }

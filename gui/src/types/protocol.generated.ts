@@ -101,6 +101,11 @@ export type CustomVideoRule =
       rule: "drop";
     }
   | {
+      dolby_vision?: CustomDvRule;
+      hdr10_plus?: CustomHdr10PlusRule;
+      rule: "advanced_hdr";
+    }
+  | {
       crop_rpu?: boolean;
       rule: "convert_dv7_to81";
     }
@@ -144,12 +149,67 @@ export type CustomVideoRule =
       rule: "transcode_gpu";
     };
 /**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "CustomDvRule".
+ */
+export type CustomDvRule =
+  | {
+      dv_rule: "keep";
+    }
+  | {
+      dv_rule: "strip";
+    }
+  | {
+      crop_rpu?: boolean;
+      dv_rule: "convert_profile";
+      target_profile?: DvConvertTargetProfile & string;
+    }
+  | {
+      auto_crop?: boolean;
+      backend?: FelBakeEncoderBackend | null;
+      dv_rule: "bake_dv7_fel_to81";
+      preset?: string | null;
+      quality?: number;
+      use_vs_resizer?: boolean;
+    };
+/**
+ * Target Dolby Vision profile for lossless `dovi_tool convert` operations.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "DvConvertTargetProfile".
+ */
+export type DvConvertTargetProfile =
+  "profile81_lossless" | "profile81_preserve_mapping" | "profile7_mel" | "profile84_hlg";
+/**
  * Encoder backend used when baking Dolby Vision Profile 7 FEL into Profile 8.1.
  *
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "FelBakeEncoderBackend".
  */
 export type FelBakeEncoderBackend = "nv_enc_c" | "qsv_enc_c" | "vce_enc_c" | "x265";
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "CustomHdr10PlusRule".
+ */
+export type CustomHdr10PlusRule =
+  | {
+      hdr10p_rule: "keep";
+    }
+  | {
+      hdr10p_rule: "strip";
+    }
+  | {
+      drop_hdr10_plus_after?: boolean;
+      hdr10p_rule: "convert_to_dv81";
+      peak_source?: Hdr10PlusPeakSource & string;
+    };
+/**
+ * Peak brightness source passed to `dovi_tool generate --hdr10plus-peak-source`.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "Hdr10PlusPeakSource".
+ */
+export type Hdr10PlusPeakSource = "histogram" | "histogram99" | "max_scl" | "max_scl_luminance";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "TargetVideoCodec".
@@ -346,6 +406,14 @@ export type IpcResult =
         removed_count: number;
       };
       type: "jobs_cleared";
+    }
+  | {
+      data: {
+        original_path: string;
+        renamed: boolean;
+        resolved_path: string;
+      };
+      type: "output_path_resolved";
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -362,7 +430,6 @@ export type ToolKind =
   | "dovi_tool"
   | "hdr10_plus_tool"
   | "media_info_cli"
-  | "media_info_dll"
   | "nv_enc_c"
   | "qsv_enc_c"
   | "vce_enc_c"
@@ -474,19 +541,44 @@ export type JobOutputMode =
       extract_attachments: boolean;
       extract_chapters: boolean;
       /**
-       * Extracts HDR10+ dynamic metadata (.json) if present in the video stream.
+       * Legacy flag: extracts HDR10+ dynamic metadata (.json) if present in the video stream.
        */
-      extract_hdr10_plus: boolean;
+      extract_hdr10_plus?: boolean;
       /**
-       * Extracts Dolby Vision RPU (.bin) if present in the video stream.
+       * Legacy flag: extracts Dolby Vision RPU (.bin) if present in the video stream.
        */
-      extract_rpu: boolean;
+      extract_rpu?: boolean;
       /**
        * Optional filename prefix for extracted files (defaults to the first input's stem if None).
        */
       filename_prefix?: string | null;
       mode: "demux";
       output_dir: string;
+      /**
+       * Per-track subordinate DV/HDR demux sidecars (independent of whether the parent video track is copied or dropped).
+       */
+      sidecars?: DemuxSidecarSpec[];
+    };
+/**
+ * Subordinate DV / HDR metadata or layer extraction kind for Demux mode.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "DemuxSidecarKind".
+ */
+export type DemuxSidecarKind =
+  | {
+      convert_to_81?: boolean;
+      crop_rpu?: boolean;
+      sidecar: "dolby_vision_rpu";
+    }
+  | {
+      sidecar: "dolby_vision_base_layer";
+    }
+  | {
+      sidecar: "dolby_vision_enhancement_layer";
+    }
+  | {
+      sidecar: "hdr10_plus_json";
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -544,6 +636,11 @@ export type TrackAction =
       | {
           include_el: boolean;
           mode: "demux_dv_layers";
+        }
+      | {
+          dolby_vision?: DvProcessingMode;
+          hdr10_plus?: Hdr10PlusProcessingMode;
+          mode: "advanced";
         }
     )
   | {
@@ -619,6 +716,67 @@ export type VideoCropMode =
       mode: "manual";
       right: number;
       top: number;
+    };
+/**
+ * Dolby Vision operation inside `HdrProcessingOp::Advanced`.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "DvProcessingMode".
+ */
+export type DvProcessingMode =
+  | {
+      dv_op: "keep";
+    }
+  | {
+      dv_op: "strip";
+    }
+  | {
+      crop_rpu?: boolean;
+      dv_op: "convert_profile";
+      explicit_crop?: CropBox | null;
+      target_profile?: DvConvertTargetProfile & string;
+    }
+  | {
+      backend: FelBakeEncoderBackend;
+      crop: VideoCropMode;
+      dv_op: "bake_dv7_fel_to81";
+      gpu_device_id?: number | null;
+      preset?: string | null;
+      quality: number;
+      use_vs_resizer?: boolean;
+    }
+  | {
+      crop_rpu?: boolean;
+      dv_op: "inject_rpu";
+      explicit_crop?: CropBox | null;
+      rpu_input_index: number;
+    }
+  | {
+      discard_el?: boolean;
+      dv_op: "mux_external_el";
+      el_input_index: number;
+    };
+/**
+ * HDR10+ operation inside `HdrProcessingOp::Advanced`.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "Hdr10PlusProcessingMode".
+ */
+export type Hdr10PlusProcessingMode =
+  | {
+      hdr10p_op: "keep";
+    }
+  | {
+      hdr10p_op: "strip";
+    }
+  | {
+      hdr10p_op: "inject_json";
+      json_input_index: number;
+    }
+  | {
+      drop_hdr10_plus_after?: boolean;
+      hdr10p_op: "convert_to_dv81";
+      peak_source?: Hdr10PlusPeakSource & string;
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -892,6 +1050,13 @@ export type IpcRequest =
     }
   | {
       method: "clear_finished_jobs";
+    }
+  | {
+      method: "resolve_output_path";
+      params: {
+        is_directory?: boolean;
+        path: string;
+      };
     };
 
 export interface NexusMuxerProtocolBundle {
@@ -1059,6 +1224,22 @@ export interface JobSummary {
  */
 export interface CustomPresetSpec {
   audio_rule: CustomAudioRule;
+  /**
+   * When `is_demux` is true, extract Dolby Vision Base Layer (BL.hevc) from video tracks.
+   */
+  demux_extract_bl?: boolean;
+  /**
+   * When `is_demux` is true, extract Dolby Vision Enhancement Layer (EL.hevc) from Profile 7 video tracks.
+   */
+  demux_extract_el?: boolean;
+  /**
+   * When `is_demux` is true, extract HDR10+ dynamic metadata (.json) from video tracks.
+   */
+  demux_extract_hdr10_plus?: boolean;
+  /**
+   * When `is_demux` is true, extract Dolby Vision RPU sidecar (.bin) from video tracks.
+   */
+  demux_extract_rpu?: boolean;
   description: string;
   drop_commentary?: boolean;
   /**
@@ -1664,6 +1845,18 @@ export interface JobSpec {
    * If true, runs an automatic MediaInfo verification on the final output file (Mux mode).
    */
   verify_output: boolean;
+}
+/**
+ * Declarative sidecar extraction attached to a specific video track in Demux mode.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "DemuxSidecarSpec".
+ */
+export interface DemuxSidecarSpec {
+  filename_override?: string | null;
+  kind: DemuxSidecarKind;
+  source_input_index: number;
+  source_track_index: number;
 }
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema

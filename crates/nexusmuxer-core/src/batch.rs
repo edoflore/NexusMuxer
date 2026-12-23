@@ -1,5 +1,7 @@
 use crate::presets::{CustomPresetStore, PresetError, RuleEngine};
+use crate::scratch::{normalize_path_key, resolve_unique_dir_path, resolve_unique_file_path};
 use nexusmuxer_protocol::{BatchFileEntry, BatchScanResult, ContainerFormat};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -29,6 +31,27 @@ impl BatchScanner {
         recursive: bool,
         extensions: Option<&[String]>,
         custom_store: &CustomPresetStore,
+    ) -> Result<BatchScanResult, BatchError> {
+        Self::scan_with_reserved(
+            input_dir,
+            output_dir,
+            preset_id,
+            recursive,
+            extensions,
+            custom_store,
+            &HashSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_with_reserved(
+        input_dir: &Path,
+        output_dir: &Path,
+        preset_id: &str,
+        recursive: bool,
+        extensions: Option<&[String]>,
+        custom_store: &CustomPresetStore,
+        initial_reserved: &HashSet<String>,
     ) -> Result<BatchScanResult, BatchError> {
         if !input_dir.is_dir() {
             return Err(BatchError::InvalidInputDir(input_dir.to_path_buf()));
@@ -60,6 +83,7 @@ impl BatchScanner {
 
         let mut items = Vec::with_capacity(raw_files.len());
         let mut total_size_bytes: u64 = 0;
+        let mut reserved = initial_reserved.clone();
 
         for input_path in raw_files {
             let rel = input_path
@@ -71,8 +95,14 @@ impl BatchScanner {
                 .unwrap_or(0);
             total_size_bytes = total_size_bytes.saturating_add(file_size_bytes);
 
-            let suggested_output_path =
+            let raw_out =
                 build_batch_output_path(output_dir, &rel, preset_info.is_demux, target_ext);
+            let suggested_output_path = if preset_info.is_demux {
+                resolve_unique_dir_path(&raw_out, &reserved)
+            } else {
+                resolve_unique_file_path(&raw_out, &reserved)
+            };
+            reserved.insert(normalize_path_key(&suggested_output_path));
 
             items.push(BatchFileEntry {
                 input_path,
@@ -216,6 +246,32 @@ mod tests {
         assert!(demux_res.items[0]
             .suggested_output_path
             .ends_with(Path::new("Season 01").join("ep01")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_scan_resolves_existing_and_intra_batch_collisions() {
+        let root = std::env::temp_dir().join(format!(
+            "nexmux_batch_col_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let in_dir = root.join("in");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        std::fs::write(in_dir.join("ep01.mkv"), b"1").unwrap();
+        std::fs::write(in_dir.join("ep01.mp4"), b"2").unwrap();
+        std::fs::write(out_dir.join("ep01.mp4"), b"existing").unwrap();
+
+        let store = CustomPresetStore::with_dir(root.join("presets"));
+        let res = BatchScanner::scan(&in_dir, &out_dir, "universal_mp4_dv", false, None, &store)
+            .expect("Batch scan should succeed");
+
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].suggested_output_path, out_dir.join("ep01_2.mp4"));
+        assert_eq!(res.items[1].suggested_output_path, out_dir.join("ep01_3.mp4"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

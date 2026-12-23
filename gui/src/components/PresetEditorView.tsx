@@ -5,17 +5,73 @@ import { useI18n } from "../i18n";
 import type {
   ContainerFormat,
   CustomAudioRule,
+  CustomDvRule,
+  CustomHdr10PlusRule,
   CustomPresetSpec,
   CustomSubtitleRule,
   CustomVideoRule,
+  DvConvertTargetProfile,
   FelBakeEncoderBackend,
   HardwareCapabilities,
+  Hdr10PlusPeakSource,
   PresetInfo,
   TargetAudioCodec,
   TargetSubtitleFormat,
   TargetVideoCodec,
   VideoEncoderBackend,
 } from "../types/ipc";
+
+function normalizeCustomVideoRule(rule: CustomVideoRule): CustomVideoRule {
+  switch (rule.rule) {
+    case "convert_dv7_to81":
+      return {
+        rule: "advanced_hdr",
+        dolby_vision: {
+          dv_rule: "convert_profile",
+          target_profile: "profile81_lossless",
+          crop_rpu: rule.crop_rpu ?? true,
+        },
+        hdr10_plus: { hdr10p_rule: "keep" },
+      };
+    case "bake_dv7_fel_to81":
+      return {
+        rule: "advanced_hdr",
+        dolby_vision: {
+          dv_rule: "bake_dv7_fel_to81",
+          backend: rule.backend ?? null,
+          quality: rule.quality ?? 18,
+          preset: rule.preset ?? null,
+          auto_crop: rule.auto_crop ?? true,
+          use_vs_resizer: rule.use_vs_resizer ?? true,
+        },
+        hdr10_plus: { hdr10p_rule: "keep" },
+      };
+    case "strip_dv_to_hdr10":
+      return {
+        rule: "advanced_hdr",
+        dolby_vision: { dv_rule: "strip" },
+        hdr10_plus: { hdr10p_rule: "keep" },
+      };
+    case "strip_hdr10_plus":
+      return {
+        rule: "advanced_hdr",
+        dolby_vision: { dv_rule: "keep" },
+        hdr10_plus: { hdr10p_rule: "strip" },
+      };
+    case "convert_hdr10_plus_to_dv81":
+      return {
+        rule: "advanced_hdr",
+        dolby_vision: { dv_rule: "keep" },
+        hdr10_plus: {
+          hdr10p_rule: "convert_to_dv81",
+          peak_source: "histogram",
+          drop_hdr10_plus_after: false,
+        },
+      };
+    default:
+      return rule;
+  }
+}
 import { extractErrorMessage } from "../utils/format";
 
 interface PresetEditorViewProps {
@@ -44,7 +100,15 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
-    video_rule: { rule: "convert_dv7_to81", crop_rpu: true },
+    video_rule: {
+      rule: "advanced_hdr",
+      dolby_vision: {
+        dv_rule: "convert_profile",
+        target_profile: "profile81_lossless",
+        crop_rpu: true,
+      },
+      hdr10_plus: { hdr10p_rule: "keep" },
+    },
     audio_rule: {
       rule: "keep_preferred_convert_dts",
       target_codec: "eac3",
@@ -55,6 +119,10 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
     keep_attachments: false,
     drop_commentary: true,
     verify_output: true,
+    demux_extract_rpu: false,
+    demux_extract_bl: false,
+    demux_extract_el: false,
+    demux_extract_hdr10_plus: false,
   });
 
   const [draft, setDraft] = useState<CustomPresetSpec>(() => createEmptyCustomPreset());
@@ -70,7 +138,10 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
     try {
       const spec = await ipcApi.getCustomPreset(preset.id);
       if (spec) {
-        setDraft(spec);
+        setDraft({
+          ...spec,
+          video_rule: normalizeCustomVideoRule(spec.video_rule),
+        });
         setLangText((spec.preferred_languages ?? ["eng"]).join(", "));
       }
     } catch (err) {
@@ -285,9 +356,9 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                 <div className="prop-row">
                   <label className="prop-label">{t("presetEditor.videoAction")}</label>
                   <select
-                    value={draft.video_rule.rule}
+                    value={normalizeCustomVideoRule(draft.video_rule).rule}
                     onChange={(e) => {
-                      const r = e.target.value as CustomVideoRule["rule"];
+                      const r = e.target.value;
                       let video_rule: CustomVideoRule;
                       switch (r) {
                         case "copy":
@@ -296,27 +367,16 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                         case "drop":
                           video_rule = { rule: "drop" };
                           break;
-                        case "convert_dv7_to81":
-                          video_rule = { rule: "convert_dv7_to81", crop_rpu: true };
-                          break;
-                        case "bake_dv7_fel_to81":
+                        case "advanced_hdr":
                           video_rule = {
-                            rule: "bake_dv7_fel_to81",
-                            backend: null,
-                            quality: 18,
-                            preset: null,
-                            auto_crop: true,
-                            use_vs_resizer: true,
+                            rule: "advanced_hdr",
+                            dolby_vision: {
+                              dv_rule: "convert_profile",
+                              target_profile: "profile81_lossless",
+                              crop_rpu: true,
+                            },
+                            hdr10_plus: { hdr10p_rule: "keep" },
                           };
-                          break;
-                        case "strip_dv_to_hdr10":
-                          video_rule = { rule: "strip_dv_to_hdr10" };
-                          break;
-                        case "strip_hdr10_plus":
-                          video_rule = { rule: "strip_hdr10_plus" };
-                          break;
-                        case "convert_hdr10_plus_to_dv81":
-                          video_rule = { rule: "convert_hdr10_plus_to_dv81" };
                           break;
                         case "transcode_gpu":
                           video_rule = {
@@ -341,133 +401,309 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                             auto_crop: true,
                           };
                           break;
+                        default:
+                          video_rule = { rule: "copy" };
+                          break;
                       }
                       setDraft({ ...draft, video_rule });
                     }}
                   >
                     <option value="copy">{t("presetEditor.video.copy")}</option>
-                    <option value="convert_dv7_to81">{t("presetEditor.video.dv7To81")}</option>
-                    <option value="bake_dv7_fel_to81">{t("presetEditor.video.bakeDv7Fel")}</option>
-                    <option value="strip_dv_to_hdr10">{t("presetEditor.video.stripDv")}</option>
-                    <option value="strip_hdr10_plus">{t("presetEditor.video.stripHdr10Plus")}</option>
-                    <option value="convert_hdr10_plus_to_dv81">
-                      {t("presetEditor.video.hdr10PlusToDv81")}
-                    </option>
+                    <option value="drop">{t("presetEditor.video.drop")}</option>
+                    <option value="advanced_hdr">{t("prop.action.advancedHdr")}</option>
                     <option value="transcode_gpu">{t("presetEditor.video.gpu")}</option>
                     {draft.video_rule.rule === "transcode_nv_enc_c" && (
                       <option value="transcode_nv_enc_c">{t("presetEditor.video.nvencc")}</option>
                     )}
-                    <option value="drop">{t("presetEditor.video.drop")}</option>
                   </select>
                 </div>
 
-                {draft.video_rule.rule === "convert_dv7_to81" && (
-                  <label className="prop-inline">
-                    <input
-                      type="checkbox"
-                      checked={draft.video_rule.crop_rpu ?? true}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          video_rule: { rule: "convert_dv7_to81", crop_rpu: e.target.checked },
-                        })
-                      }
-                    />
-                    <span>{t("prop.applyCropL5Rpu")}</span>
-                  </label>
-                )}
+                {(() => {
+                  const normRule = normalizeCustomVideoRule(draft.video_rule);
+                  if (normRule.rule !== "advanced_hdr") return null;
+                  const dvRule: CustomDvRule = normRule.dolby_vision ?? { dv_rule: "keep" };
+                  const h10pRule: CustomHdr10PlusRule =
+                    normRule.hdr10_plus ?? { hdr10p_rule: "keep" };
+                  const h10pConverting = h10pRule.hdr10p_rule === "convert_to_dv81";
+                  const dvSelect =
+                    dvRule.dv_rule === "bake_dv7_fel_to81" ? "convert_profile" : dvRule.dv_rule;
+                  const profileSelect =
+                    dvRule.dv_rule === "bake_dv7_fel_to81"
+                      ? "bake_dv7_fel_to81"
+                      : dvRule.dv_rule === "convert_profile"
+                        ? dvRule.target_profile ?? "profile81_lossless"
+                        : "profile81_lossless";
+                  const setAdv = (nextDv: CustomDvRule, nextH10p: CustomHdr10PlusRule) =>
+                    setDraft({
+                      ...draft,
+                      video_rule: {
+                        rule: "advanced_hdr",
+                        dolby_vision: nextDv,
+                        hdr10_plus: nextH10p,
+                      },
+                    });
 
-                {draft.video_rule.rule === "bake_dv7_fel_to81" && (
-                  <>
-                    <div className="prop-grid-2">
-                      <div className="prop-row">
-                        <label className="prop-label">{t("prop.fel.backend")}</label>
-                        <select
-                          value={draft.video_rule.backend ?? ""}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                backend:
-                                  e.target.value === ""
-                                    ? null
-                                    : (e.target.value as FelBakeEncoderBackend),
-                                preset: null,
-                              },
-                            })
-                          }
-                        >
-                          <option value="">{t("presetEditor.gpuBackendAuto")}</option>
-                          <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
-                          <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
-                          <option value="vce_enc_c">VCEEncC64 (AMD)</option>
-                          <option value="x265">libx265 (CPU)</option>
-                        </select>
+                  return (
+                    <>
+                      <div className={`hdr-subgroup ${h10pConverting ? "is-disabled" : ""}`}>
+                        <div className="hdr-subgroup-title">{t("prop.hdr.dvGroupTitle")}</div>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.hdr.dvAction")}</label>
+                          <select
+                            value={dvSelect}
+                            disabled={h10pConverting}
+                            onChange={(e) => {
+                              const mode = e.target.value;
+                              if (mode === "strip") {
+                                setAdv({ dv_rule: "strip" }, h10pRule);
+                              } else if (mode === "convert_profile") {
+                                setAdv(
+                                  {
+                                    dv_rule: "convert_profile",
+                                    target_profile: "profile81_lossless",
+                                    crop_rpu: true,
+                                  },
+                                  h10pRule
+                                );
+                              } else {
+                                setAdv({ dv_rule: "keep" }, h10pRule);
+                              }
+                            }}
+                          >
+                            <option value="keep">{t("prop.hdr.keepOriginal")}</option>
+                            <option value="strip">{t("prop.hdr.dvStrip")}</option>
+                            <option value="convert_profile">{t("prop.hdr.dvConvert")}</option>
+                          </select>
+                        </div>
+
+                        {h10pConverting && (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("prop.hdr.dvLockedByHdr10p")}
+                          </div>
+                        )}
+
+                        {(dvRule.dv_rule === "convert_profile" ||
+                          dvRule.dv_rule === "bake_dv7_fel_to81") && (
+                          <>
+                            <div className="prop-row">
+                              <label className="prop-label">{t("prop.hdr.targetProfile")}</label>
+                              <select
+                                value={profileSelect}
+                                onChange={(e) => {
+                                  const target = e.target.value;
+                                  if (target === "bake_dv7_fel_to81") {
+                                    setAdv(
+                                      {
+                                        dv_rule: "bake_dv7_fel_to81",
+                                        backend: null,
+                                        quality: 18,
+                                        preset: null,
+                                        auto_crop: true,
+                                        use_vs_resizer: true,
+                                      },
+                                      h10pRule
+                                    );
+                                  } else {
+                                    setAdv(
+                                      {
+                                        dv_rule: "convert_profile",
+                                        target_profile: target as DvConvertTargetProfile,
+                                        crop_rpu:
+                                          dvRule.dv_rule === "convert_profile"
+                                            ? dvRule.crop_rpu ?? true
+                                            : true,
+                                      },
+                                      h10pRule
+                                    );
+                                  }
+                                }}
+                              >
+                                <option value="profile81_lossless">
+                                  {t("prop.hdr.profile81Lossless")}
+                                </option>
+                                <option value="bake_dv7_fel_to81">
+                                  {t("prop.hdr.profile81BakeFel")}
+                                </option>
+                                <option value="profile81_preserve_mapping">
+                                  {t("prop.hdr.profile81PreserveMap")}
+                                </option>
+                                <option value="profile7_mel">{t("prop.hdr.profile7Mel")}</option>
+                                <option value="profile84_hlg">{t("prop.hdr.profile84Hlg")}</option>
+                              </select>
+                            </div>
+
+                            {dvRule.dv_rule === "convert_profile" && (
+                              <label className="prop-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={dvRule.crop_rpu ?? true}
+                                  onChange={(e) =>
+                                    setAdv({ ...dvRule, crop_rpu: e.target.checked }, h10pRule)
+                                  }
+                                />
+                                <span>{t("prop.applyCropL5Rpu")}</span>
+                              </label>
+                            )}
+
+                            {dvRule.dv_rule === "bake_dv7_fel_to81" && (
+                              <>
+                                <div className="prop-grid-2">
+                                  <div className="prop-row">
+                                    <label className="prop-label">{t("prop.fel.backend")}</label>
+                                    <select
+                                      value={dvRule.backend ?? ""}
+                                      onChange={(e) =>
+                                        setAdv(
+                                          {
+                                            ...dvRule,
+                                            backend:
+                                              e.target.value === ""
+                                                ? null
+                                                : (e.target.value as FelBakeEncoderBackend),
+                                            preset: null,
+                                          },
+                                          h10pRule
+                                        )
+                                      }
+                                    >
+                                      <option value="">{t("presetEditor.gpuBackendAuto")}</option>
+                                      <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                                      <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                                      <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                                      <option value="x265">libx265 (CPU)</option>
+                                    </select>
+                                  </div>
+                                  <div className="prop-row">
+                                    <label className="prop-label">{t("prop.fel.quality")}</label>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={51}
+                                      step={0.5}
+                                      value={dvRule.quality ?? 18}
+                                      onChange={(e) =>
+                                        setAdv(
+                                          {
+                                            ...dvRule,
+                                            quality: Math.max(
+                                              0,
+                                              Math.min(51, Number.parseFloat(e.target.value) || 18)
+                                            ),
+                                          },
+                                          h10pRule
+                                        )
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                                <div className="prop-inline" style={{ gap: 16 }}>
+                                  <label className="prop-inline">
+                                    <input
+                                      type="checkbox"
+                                      checked={dvRule.auto_crop ?? true}
+                                      onChange={(e) =>
+                                        setAdv(
+                                          { ...dvRule, auto_crop: e.target.checked },
+                                          h10pRule
+                                        )
+                                      }
+                                    />
+                                    <span>{t("prop.crop.autoHw")}</span>
+                                  </label>
+                                  <label className="prop-inline">
+                                    <input
+                                      type="checkbox"
+                                      checked={dvRule.use_vs_resizer ?? true}
+                                      onChange={(e) =>
+                                        setAdv(
+                                          { ...dvRule, use_vs_resizer: e.target.checked },
+                                          h10pRule
+                                        )
+                                      }
+                                    />
+                                    <span>{t("prop.fel.useVsResizer")}</span>
+                                  </label>
+                                </div>
+                              </>
+                            )}
+                          </>
+                        )}
                       </div>
-                      <div className="prop-row">
-                        <label className="prop-label">{t("prop.fel.quality")}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={51}
-                          step={0.5}
-                          value={draft.video_rule.quality ?? 18}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                quality: Math.max(
-                                  0,
-                                  Math.min(51, Number.parseFloat(e.target.value) || 18)
-                                ),
-                              },
-                            })
-                          }
-                        />
+
+                      <div className="hdr-subgroup">
+                        <div className="hdr-subgroup-title">{t("prop.hdr.hdr10pGroupTitle")}</div>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.hdr.hdr10pAction")}</label>
+                          <select
+                            value={h10pRule.hdr10p_rule}
+                            onChange={(e) => {
+                              const mode = e.target.value;
+                              if (mode === "convert_to_dv81") {
+                                setAdv(
+                                  { dv_rule: "keep" },
+                                  {
+                                    hdr10p_rule: "convert_to_dv81",
+                                    peak_source: "histogram",
+                                    drop_hdr10_plus_after: false,
+                                  }
+                                );
+                              } else if (mode === "strip") {
+                                setAdv(dvRule, { hdr10p_rule: "strip" });
+                              } else {
+                                setAdv(dvRule, { hdr10p_rule: "keep" });
+                              }
+                            }}
+                          >
+                            <option value="keep">{t("prop.hdr.keepOriginal")}</option>
+                            <option value="strip">{t("prop.hdr.hdr10pStrip")}</option>
+                            <option value="convert_to_dv81">
+                              {t("prop.action.hdr10PlusToDv81")}
+                            </option>
+                          </select>
+                        </div>
+
+                        {h10pRule.hdr10p_rule === "convert_to_dv81" && (
+                          <>
+                            <div className="prop-row">
+                              <label className="prop-label">{t("prop.hdr.peakSource")}</label>
+                              <select
+                                value={h10pRule.peak_source ?? "histogram"}
+                                onChange={(e) =>
+                                  setAdv(dvRule, {
+                                    ...h10pRule,
+                                    peak_source: e.target.value as Hdr10PlusPeakSource,
+                                  })
+                                }
+                              >
+                                <option value="histogram">{t("prop.hdr.peakHistogram")}</option>
+                                <option value="histogram99">
+                                  {t("prop.hdr.peakHistogram99")}
+                                </option>
+                                <option value="max_scl">{t("prop.hdr.peakMaxScl")}</option>
+                                <option value="max_scl_luminance">
+                                  {t("prop.hdr.peakMaxSclLum")}
+                                </option>
+                              </select>
+                            </div>
+                            <label className="prop-inline">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(h10pRule.drop_hdr10_plus_after)}
+                                onChange={(e) =>
+                                  setAdv(dvRule, {
+                                    ...h10pRule,
+                                    drop_hdr10_plus_after: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span>{t("prop.hdr.dropHdr10pAfter")}</span>
+                            </label>
+                          </>
+                        )}
                       </div>
-                    </div>
-                    <div className="prop-inline" style={{ gap: 16 }}>
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={draft.video_rule.auto_crop ?? true}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                auto_crop: e.target.checked,
-                              },
-                            })
-                          }
-                        />
-                        <span>{t("prop.crop.autoHw")}</span>
-                      </label>
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={draft.video_rule.use_vs_resizer ?? true}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "bake_dv7_fel_to81" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                use_vs_resizer: e.target.checked,
-                              },
-                            })
-                          }
-                        />
-                        <span>{t("prop.fel.useVsResizer")}</span>
-                      </label>
-                    </div>
-                  </>
-                )}
+                    </>
+                  );
+                })()}
 
                 {draft.video_rule.rule === "transcode_gpu" && (
                   <>
@@ -846,6 +1082,56 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                     <span>{t("presetEditor.verifyMediaInfo")}</span>
                   </label>
                 </div>
+
+                {draft.is_demux && (
+                  <div className="hdr-subgroup" style={{ marginTop: 6 }}>
+                    <div className="hdr-subgroup-title">
+                      {t("presetEditor.demuxSidecarsTitle")}
+                    </div>
+                    <div className="prop-grid-2">
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.demux_extract_rpu)}
+                          onChange={(e) =>
+                            setDraft({ ...draft, demux_extract_rpu: e.target.checked })
+                          }
+                        />
+                        <span>{t("demux.sidecar.rpuTitle")}</span>
+                      </label>
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.demux_extract_bl)}
+                          onChange={(e) =>
+                            setDraft({ ...draft, demux_extract_bl: e.target.checked })
+                          }
+                        />
+                        <span>{t("demux.sidecar.blTitle")}</span>
+                      </label>
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.demux_extract_el)}
+                          onChange={(e) =>
+                            setDraft({ ...draft, demux_extract_el: e.target.checked })
+                          }
+                        />
+                        <span>{t("demux.sidecar.elTitle")}</span>
+                      </label>
+                      <label className="prop-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.demux_extract_hdr10_plus)}
+                          onChange={(e) =>
+                            setDraft({ ...draft, demux_extract_hdr10_plus: e.target.checked })
+                          }
+                        />
+                        <span>{t("demux.sidecar.hdr10pTitle")}</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>

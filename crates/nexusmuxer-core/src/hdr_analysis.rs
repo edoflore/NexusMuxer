@@ -1,4 +1,4 @@
-use crate::inspector::MediaInspector;
+use crate::inspector::{InspectError, MediaGraphCache, MediaInspector};
 use crate::toolchain::{apply_tool_runtime_env, ToolchainManager};
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::extension_metadata::blocks::{
@@ -15,9 +15,12 @@ use nexusmuxer_protocol::{
     DolbyVisionRpuStats, DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind,
     DynamicHdrStats, EnhancementLayerType, FakeDvAssessment, FakeDvVerdict, FelClassification,
     FelRecommendedAction, FelSamplePoint, Hdr10PlusPlotPoint, Hdr10PlusStats, L1PlotPoint,
-    L1SummaryStats, L5ActiveAreaSummary, L6StaticMetadataEntry, RpuCompactSummary, RpuEditResult,
-    RpuStudioEditSpec, ToolKind, TrackDetails, TrackKind, TrimAggregateSummary, TrimChannelStats,
-    TrimPlotPoint,
+    L1SummaryStats, L5ActiveAreaSummary, L6StaticMetadataEntry, MediaGraph, RpuCompactSummary,
+    RpuEditResult, RpuStudioEditSpec, ToolKind, TrackDetails, TrackKind, TrimAggregateSummary,
+    TrimChannelStats, TrimPlotPoint,
+};
+use nexusmuxer_win32::{
+    disable_process_power_throttling, set_process_priority, ProcessPriority, Win32JobObject,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -26,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -69,6 +72,10 @@ const FEL_PEAK_EXCESS_THRESHOLD_NITS: f64 = 50.0;
 const FEL_DEFAULT_BL_PEAK_NITS: f64 = 1000.0;
 const QUICK_SCAN_SAMPLE_COUNT: usize = 10;
 const QUICK_SCAN_CONCURRENCY: usize = 3;
+const MAX_HDR_CACHE_FILES: usize = 6;
+const STALE_PART_FILE_MAX_AGE: Duration = Duration::from_secs(3600);
+/// 8 MiB kernel buffer for direct Win32 OS pipe (`ffmpeg -> dovi_tool / hdr10plus_tool`).
+const HDR_OS_PIPE_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum HdrAnalysisError {
@@ -124,6 +131,245 @@ impl Drop for TempWorkDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+fn hdr_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("nexmux_hdr_cache")
+}
+
+fn fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn cache_fingerprint_hex(path: &Path, kind: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let norm = canon
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x84222325cbf29ce4u64;
+    for chunk in [
+        kind.as_bytes(),
+        &[0x1f],
+        norm.as_bytes(),
+        &size.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+    ] {
+        h1 = fnv1a_64(h1, chunk);
+        h2 = fnv1a_64(h2, chunk);
+    }
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+fn cached_artifact_if_present(input_path: &Path, kind: &str, ext: &str) -> Option<PathBuf> {
+    let fp = cache_fingerprint_hex(input_path, kind)?;
+    let candidate = hdr_cache_dir().join(format!("{fp}_{kind}.{ext}"));
+    if candidate.is_file() && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > 0) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn prune_hdr_cache_dir(dir: &Path, keep_newest: usize, protect: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut finalized: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == protect || !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.contains(".part.") {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > STALE_PART_FILE_MAX_AGE)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        finalized.push((modified, path));
+    }
+
+    finalized.sort_by(|a, b| b.0.cmp(&a.0));
+    let keep_other = keep_newest.saturating_sub(1);
+    for (_, old_path) in finalized.into_iter().skip(keep_other) {
+        let _ = std::fs::remove_file(&old_path);
+    }
+}
+
+async fn get_or_extract_rpu_cached(
+    input_path: &Path,
+    tools: &HashMap<ToolKind, PathBuf>,
+    total_duration_sec: Option<f64>,
+    progress_cb: Option<&HdrProgressCallback>,
+) -> Result<PathBuf, HdrAnalysisError> {
+    if is_rpu_bin_file(input_path) {
+        return Ok(input_path.to_path_buf());
+    }
+
+    let Some(fp) = cache_fingerprint_hex(input_path, "rpu") else {
+        let dir = hdr_cache_dir();
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join(format!("uncached_{}_rpu.bin", uuid::Uuid::new_v4().simple()));
+        extract_rpu_to_file(input_path, &out, None, None, tools, total_duration_sec, progress_cb)
+            .await?;
+        return Ok(out);
+    };
+
+    let cache_dir = hdr_cache_dir();
+    let cache_path = cache_dir.join(format!("{fp}_rpu.bin"));
+    if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 0) {
+        emit_progress(
+            progress_cb,
+            "extracting_rpu",
+            "Using cached Dolby Vision RPU...",
+            Some(100.0),
+            None,
+            None,
+        );
+        return Ok(cache_path);
+    }
+
+    std::fs::create_dir_all(&cache_dir)?;
+    let part_path = cache_dir.join(format!("{fp}_rpu.part.{}.bin", uuid::Uuid::new_v4().simple()));
+    emit_progress(
+        progress_cb,
+        "extracting_rpu",
+        "Extracting Dolby Vision RPU...",
+        Some(0.0),
+        None,
+        None,
+    );
+    if let Err(err) = extract_rpu_to_file(
+        input_path,
+        &part_path,
+        None,
+        None,
+        tools,
+        total_duration_sec,
+        progress_cb,
+    )
+    .await
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    if !part_path.is_file() || std::fs::metadata(&part_path).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(HdrAnalysisError::RpuParseFailed(
+            "No Dolby Vision RPU data found in source.".into(),
+        ));
+    }
+
+    if std::fs::rename(&part_path, &cache_path).is_err() {
+        if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::remove_file(&part_path);
+        } else {
+            atomic_commit_file(&part_path, &cache_path)?;
+        }
+    }
+    prune_hdr_cache_dir(&cache_dir, MAX_HDR_CACHE_FILES, &cache_path);
+    Ok(cache_path)
+}
+
+async fn get_or_extract_hdr10plus_cached(
+    input_path: &Path,
+    tools: &HashMap<ToolKind, PathBuf>,
+    total_duration_sec: Option<f64>,
+    progress_cb: Option<&HdrProgressCallback>,
+) -> Result<PathBuf, HdrAnalysisError> {
+    if is_hdr10plus_json_file(input_path) {
+        return Ok(input_path.to_path_buf());
+    }
+
+    let Some(fp) = cache_fingerprint_hex(input_path, "hdr10plus") else {
+        let dir = hdr_cache_dir();
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join(format!(
+            "uncached_{}_hdr10plus.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        extract_hdr10plus_to_file(input_path, &out, tools, total_duration_sec, progress_cb).await?;
+        return Ok(out);
+    };
+
+    let cache_dir = hdr_cache_dir();
+    let cache_path = cache_dir.join(format!("{fp}_hdr10plus.json"));
+    if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 0) {
+        emit_progress(
+            progress_cb,
+            "extracting_hdr10plus",
+            "Using cached HDR10+ metadata...",
+            Some(100.0),
+            None,
+            None,
+        );
+        return Ok(cache_path);
+    }
+
+    std::fs::create_dir_all(&cache_dir)?;
+    let part_path = cache_dir.join(format!(
+        "{fp}_hdr10plus.part.{}.json",
+        uuid::Uuid::new_v4().simple()
+    ));
+    emit_progress(
+        progress_cb,
+        "extracting_hdr10plus",
+        "Extracting HDR10+ metadata...",
+        Some(0.0),
+        None,
+        None,
+    );
+    if let Err(err) =
+        extract_hdr10plus_to_file(input_path, &part_path, tools, total_duration_sec, progress_cb)
+            .await
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    if !part_path.is_file() || std::fs::metadata(&part_path).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(HdrAnalysisError::UnsupportedInput(
+            "No HDR10+ metadata found in source.".into(),
+        ));
+    }
+
+    if std::fs::rename(&part_path, &cache_path).is_err() {
+        if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::remove_file(&part_path);
+        } else {
+            atomic_commit_file(&part_path, &cache_path)?;
+        }
+    }
+    prune_hdr_cache_dir(&cache_dir, MAX_HDR_CACHE_FILES, &cache_path);
+    Ok(cache_path)
 }
 
 /// Converts a 12-bit SMPTE ST 2084 PQ code value (0..=4095) into linear luminance in nits (cd/m^2).
@@ -196,9 +442,32 @@ fn part_path_for(final_path: &Path, fallback_ext: &str) -> PathBuf {
 fn build_hidden_command(program: &Path, tool: ToolKind) -> Command {
     let mut cmd = Command::new(program);
     apply_tool_runtime_env(&mut cmd, tool, program, None);
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(nexusmuxer_win32::CREATE_NO_WINDOW);
     cmd
+}
+
+fn attach_analysis_child_controls(pid: Option<u32>, job: Option<&Win32JobObject>) {
+    if let Some(pid) = pid {
+        if let Some(j) = job {
+            let _ = j.assign_pid(pid);
+        }
+        let _ = set_process_priority(pid, ProcessPriority::BelowNormal);
+        let _ = disable_process_power_throttling(pid);
+    }
+}
+
+async fn inspect_container_metadata(
+    path: &Path,
+    tools: &HashMap<ToolKind, PathBuf>,
+    graph_cache: Option<&MediaGraphCache>,
+) -> Result<MediaGraph, InspectError> {
+    let inspector = MediaInspector::new(tools.clone());
+    match graph_cache {
+        Some(cache) => inspector.inspect_cached(path, cache).await,
+        None => inspector.inspect(path).await,
+    }
 }
 
 async fn run_tool_capture(
@@ -215,7 +484,11 @@ async fn run_tool_capture(
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
     }
-    let output = cmd.output().await?;
+    let job = Win32JobObject::new().ok();
+    let child = cmd.spawn()?;
+    attach_analysis_child_controls(child.id(), job.as_ref());
+    let output = child.wait_with_output().await?;
+    drop(job);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
@@ -362,7 +635,7 @@ async fn run_piped_extract(
     progress_ctx: Option<(&str, &str, Option<f64>, Option<&HdrProgressCallback>)>,
 ) -> Result<(), HdrAnalysisError> {
     #[cfg(windows)]
-    let pipe = nexusmuxer_win32::create_large_pipe(4 * 1024 * 1024).ok();
+    let pipe = nexusmuxer_win32::create_large_pipe(HDR_OS_PIPE_BUFFER_BYTES).ok();
     #[cfg(not(windows))]
     let pipe: Option<(Stdio, Stdio)> = None;
 
@@ -387,8 +660,10 @@ async fn run_piped_extract(
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        let job = Win32JobObject::new().ok();
         let mut prod = prod_cmd.spawn()?;
         drop(prod_cmd);
+        attach_analysis_child_controls(prod.id(), job.as_ref());
         let mut cons = match cons_cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -399,6 +674,7 @@ async fn run_piped_extract(
             }
         };
         drop(cons_cmd);
+        attach_analysis_child_controls(cons.id(), job.as_ref());
 
         let mut prod_err = prod.stderr.take();
         let mut cons_err = cons.stderr.take();
@@ -427,6 +703,7 @@ async fn run_piped_extract(
         });
 
         let (p_status, c_status) = tokio::join!(prod.wait(), cons.wait());
+        drop(job);
         let p_stderr = p_err_task.await.unwrap_or_default();
         let c_stderr = c_err_task.await.unwrap_or_default();
 
@@ -466,8 +743,18 @@ async fn run_piped_extract(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
+    let job = Win32JobObject::new().ok();
     let mut prod = prod_cmd.spawn()?;
-    let mut cons = cons_cmd.spawn()?;
+    attach_analysis_child_controls(prod.id(), job.as_ref());
+    let mut cons = match cons_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = prod.kill().await;
+            let _ = prod.wait().await;
+            return Err(e.into());
+        }
+    };
+    attach_analysis_child_controls(cons.id(), job.as_ref());
 
     let mut prod_out = prod.stdout.take().expect("producer stdout piped");
     let mut cons_in = cons.stdin.take().expect("consumer stdin piped");
@@ -510,6 +797,7 @@ async fn run_piped_extract(
     });
 
     let (p_status, c_status) = tokio::join!(prod.wait(), cons.wait());
+    drop(job);
     let _ = pump.await;
     let p_stderr = p_err_task.await.unwrap_or_default();
     let c_stderr = c_err_task.await.unwrap_or_default();
@@ -1822,7 +2110,11 @@ print(json.dumps({{"max": max_d, "avg": avg_d}}))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd.output().await?;
+    let job = Win32JobObject::new().ok();
+    let child = cmd.spawn()?;
+    attach_analysis_child_controls(child.id(), job.as_ref());
+    let output = child.wait_with_output().await?;
+    drop(job);
     if !output.status.success() {
         return Err(HdrAnalysisError::ToolFailed {
             tool: ToolKind::VsPipe,
@@ -1856,6 +2148,19 @@ pub async fn inspect_dv_fel_with_progress(
     toolchain: &ToolchainManager,
     progress: Option<HdrProgressCallback>,
 ) -> Result<DvFelAnalysis, HdrAnalysisError> {
+    inspect_dv_fel_with_progress_cached(path, deep_scan, pixel_verify, toolchain, None, progress)
+        .await
+}
+
+/// Same as [`inspect_dv_fel_with_progress`] while reusing a shared `MediaGraphCache` when available.
+pub async fn inspect_dv_fel_with_progress_cached(
+    path: &Path,
+    deep_scan: bool,
+    pixel_verify: bool,
+    toolchain: &ToolchainManager,
+    graph_cache: Option<&MediaGraphCache>,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DvFelAnalysis, HdrAnalysisError> {
     if !path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(path.to_path_buf()));
     }
@@ -1876,8 +2181,7 @@ pub async fn inspect_dv_fel_with_progress(
             None,
             None,
         );
-        let inspector = MediaInspector::new(tools.clone());
-        match inspector.inspect(path).await {
+        match inspect_container_metadata(path, &tools, graph_cache).await {
             Ok(graph) => {
                 duration_sec = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
                 if let Some(video) = graph.tracks.iter().find(|t| t.kind == TrackKind::Video) {
@@ -1923,30 +2227,8 @@ pub async fn inspect_dv_fel_with_progress(
     let mut total_frames_sampled = 0usize;
 
     if use_full_scan {
-        let rpu_path = if is_rpu_bin_file(path) {
-            path.to_path_buf()
-        } else {
-            let tmp_rpu = work_dir.path().join("full_rpu.bin");
-            emit_progress(
-                progress.as_ref(),
-                "extracting_rpu",
-                "Extracting full Dolby Vision RPU stream...",
-                Some(0.0),
-                None,
-                None,
-            );
-            extract_rpu_to_file(
-                path,
-                &tmp_rpu,
-                None,
-                None,
-                &tools,
-                duration_sec,
-                progress.as_ref(),
-            )
-            .await?;
-            tmp_rpu
-        };
+        let rpu_path =
+            get_or_extract_rpu_cached(path, &tools, duration_sec, progress.as_ref()).await?;
 
         emit_progress(
             progress.as_ref(),
@@ -2208,6 +2490,18 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
     toolchain: &ToolchainManager,
     progress: Option<HdrProgressCallback>,
 ) -> Result<DynamicHdrStats, HdrAnalysisError> {
+    inspect_dynamic_hdr_stats_with_progress_cached(path, max_points, toolchain, None, progress)
+        .await
+}
+
+/// Same as [`inspect_dynamic_hdr_stats_with_progress`] while reusing a shared `MediaGraphCache` when available.
+pub async fn inspect_dynamic_hdr_stats_with_progress_cached(
+    path: &Path,
+    max_points: Option<usize>,
+    toolchain: &ToolchainManager,
+    graph_cache: Option<&MediaGraphCache>,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DynamicHdrStats, HdrAnalysisError> {
     if !path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(path.to_path_buf()));
     }
@@ -2222,11 +2516,13 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
 
     if is_rpu_bin_file(path) {
         let p = path.to_path_buf();
-        let rpus = tokio::task::spawn_blocking(move || parse_rpu_file(&p))
-            .await
-            .map_err(|e| HdrAnalysisError::RpuParseFailed(e.to_string()))?
-            .map_err(|e| HdrAnalysisError::RpuParseFailed(e.to_string()))?;
-        dovi_rpu = Some(analyze_rpus(&rpus, None, cap));
+        let stats = tokio::task::spawn_blocking(move || {
+            let rpus = parse_rpu_file(&p).map_err(|e| HdrAnalysisError::RpuParseFailed(e.to_string()))?;
+            Ok::<_, HdrAnalysisError>(analyze_rpus(&rpus, None, cap))
+        })
+        .await
+        .map_err(|e| HdrAnalysisError::RpuParseFailed(e.to_string()))??;
+        dovi_rpu = Some(stats);
         return Ok(DynamicHdrStats {
             path: path.to_path_buf(),
             fps: None,
@@ -2238,8 +2534,14 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
     }
 
     if is_hdr10plus_json_file(path) {
-        let text = std::fs::read_to_string(path)?;
-        hdr10_plus = Some(analyze_hdr10plus_json(&text, None, cap)?);
+        let p = path.to_path_buf();
+        let stats = tokio::task::spawn_blocking(move || {
+            let text = std::fs::read_to_string(&p)?;
+            analyze_hdr10plus_json(&text, None, cap)
+        })
+        .await
+        .map_err(|e| HdrAnalysisError::ProbeFailed(format!("HDR10+ parser task failed: {e}")))??;
+        hdr10_plus = Some(stats);
         return Ok(DynamicHdrStats {
             path: path.to_path_buf(),
             fps: None,
@@ -2262,8 +2564,7 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
             None,
             None,
         );
-        let inspector = MediaInspector::new(tools.clone());
-        match inspector.inspect(path).await {
+        match inspect_container_metadata(path, &tools, graph_cache).await {
             Ok(graph) => {
                 duration_sec = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
                 if let Some(video) = graph.tracks.iter().find(|t| t.kind == TrackKind::Video) {
@@ -2286,30 +2587,9 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
         }
     }
 
-    let work_dir = TempWorkDir::new("nexmux_hdrstats")?;
-
     if try_dv && tools.contains_key(&ToolKind::DoviTool) {
-        let tmp_rpu = work_dir.path().join("stats_rpu.bin");
-        emit_progress(
-            progress.as_ref(),
-            "extracting_rpu",
-            "Extracting Dolby Vision RPU...",
-            Some(0.0),
-            None,
-            None,
-        );
-        match extract_rpu_to_file(
-            path,
-            &tmp_rpu,
-            None,
-            None,
-            &tools,
-            duration_sec,
-            progress.as_ref(),
-        )
-        .await
-        {
-            Ok(()) if tmp_rpu.is_file() && std::fs::metadata(&tmp_rpu).is_ok_and(|m| m.len() > 0) => {
+        match get_or_extract_rpu_cached(path, &tools, duration_sec, progress.as_ref()).await {
+            Ok(rpu_path) => {
                 emit_progress(
                     progress.as_ref(),
                     "parsing_rpu",
@@ -2318,44 +2598,53 @@ pub async fn inspect_dynamic_hdr_stats_with_progress(
                     None,
                     None,
                 );
-                match tokio::task::spawn_blocking(move || parse_rpu_file(&tmp_rpu)).await {
-                    Ok(Ok(rpus)) if !rpus.is_empty() => {
-                        dovi_rpu = Some(analyze_rpus(&rpus, fps, cap));
+                let fps_copy = fps;
+                match tokio::task::spawn_blocking(move || {
+                    parse_rpu_file(&rpu_path)
+                        .map(|rpus| (!rpus.is_empty()).then(|| analyze_rpus(&rpus, fps_copy, cap)))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                {
+                    Ok(Ok(Some(stats))) => {
+                        dovi_rpu = Some(stats);
                     }
+                    Ok(Ok(None)) => {}
                     Ok(Err(e)) => warnings.push(format!("Failed to parse extracted RPU: {e}")),
                     Err(e) => warnings.push(format!("RPU parser task failed: {e}")),
-                    _ => {}
                 }
             }
-            Ok(()) => {}
             Err(e) => warnings.push(format!("Dolby Vision RPU extraction skipped: {e}")),
         }
     }
 
     if try_hdr10p && tools.contains_key(&ToolKind::Hdr10PlusTool) {
-        let tmp_json = work_dir.path().join("stats_hdr10plus.json");
-        emit_progress(
-            progress.as_ref(),
-            "extracting_hdr10plus",
-            "Extracting HDR10+ metadata...",
-            Some(0.0),
-            None,
-            None,
-        );
-        match extract_hdr10plus_to_file(path, &tmp_json, &tools, duration_sec, progress.as_ref())
-            .await
-        {
-            Ok(()) if tmp_json.is_file() && std::fs::metadata(&tmp_json).is_ok_and(|m| m.len() > 0) => {
-                match std::fs::read_to_string(&tmp_json) {
-                    Ok(text) => match analyze_hdr10plus_json(&text, fps, cap) {
-                        Ok(stats) if stats.total_frames > 0 => hdr10_plus = Some(stats),
-                        Ok(_) => {}
-                        Err(e) => warnings.push(format!("Failed to parse HDR10+ JSON: {e}")),
-                    },
-                    Err(e) => warnings.push(format!("Failed to read extracted HDR10+ JSON: {e}")),
+        match get_or_extract_hdr10plus_cached(path, &tools, duration_sec, progress.as_ref()).await {
+            Ok(json_path) => {
+                emit_progress(
+                    progress.as_ref(),
+                    "parsing_hdr10plus",
+                    "Analyzing HDR10+ dynamic metadata...",
+                    None,
+                    None,
+                    None,
+                );
+                let fps_copy = fps;
+                match tokio::task::spawn_blocking(move || {
+                    let text = std::fs::read_to_string(&json_path)
+                        .map_err(|e| format!("Failed to read extracted HDR10+ JSON: {e}"))?;
+                    let stats = analyze_hdr10plus_json(&text, fps_copy, cap)
+                        .map_err(|e| format!("Failed to parse HDR10+ JSON: {e}"))?;
+                    Ok::<_, String>((stats.total_frames > 0).then_some(stats))
+                })
+                .await
+                {
+                    Ok(Ok(Some(stats))) => hdr10_plus = Some(stats),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => warnings.push(e),
+                    Err(e) => warnings.push(format!("HDR10+ parser task failed: {e}")),
                 }
             }
-            Ok(()) => {}
             Err(e) => warnings.push(format!("HDR10+ extraction skipped: {e}")),
         }
     }
@@ -2388,6 +2677,16 @@ pub async fn edit_rpu_metadata_with_progress(
     toolchain: &ToolchainManager,
     progress: Option<HdrProgressCallback>,
 ) -> Result<RpuEditResult, HdrAnalysisError> {
+    edit_rpu_metadata_with_progress_cached(spec, toolchain, None, progress).await
+}
+
+/// Same as [`edit_rpu_metadata_with_progress`] while reusing a shared `MediaGraphCache` when available.
+pub async fn edit_rpu_metadata_with_progress_cached(
+    spec: &RpuStudioEditSpec,
+    toolchain: &ToolchainManager,
+    graph_cache: Option<&MediaGraphCache>,
+    progress: Option<HdrProgressCallback>,
+) -> Result<RpuEditResult, HdrAnalysisError> {
     if !spec.input_path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(spec.input_path.clone()));
     }
@@ -2400,9 +2699,19 @@ pub async fn edit_rpu_metadata_with_progress(
     let mut warnings = Vec::new();
     let mut changes_applied = Vec::new();
 
-    // Allow editing directly from a container (.mkv/.mp4/.ts) or raw .hevc by extracting its RPU first
+    // Allow editing directly from a container (.mkv/.mp4/.ts) or raw .hevc by extracting (or reusing cached) RPU
     let source_rpu_path = if is_rpu_bin_file(&spec.input_path) {
         spec.input_path.clone()
+    } else if let Some(cached) = cached_artifact_if_present(&spec.input_path, "rpu", "bin") {
+        emit_progress(
+            progress.as_ref(),
+            "extracting_rpu",
+            "Using cached Dolby Vision RPU...",
+            Some(100.0),
+            None,
+            None,
+        );
+        cached
     } else {
         let mut dur = None;
         if !is_raw_hevc_file(&spec.input_path) {
@@ -2414,31 +2723,13 @@ pub async fn edit_rpu_metadata_with_progress(
                 None,
                 None,
             );
-            let inspector = MediaInspector::new(tools.clone());
-            if let Ok(graph) = inspector.inspect(&spec.input_path).await {
+            if let Ok(graph) =
+                inspect_container_metadata(&spec.input_path, &tools, graph_cache).await
+            {
                 dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
             }
         }
-        let extracted = work_dir.path().join("source_rpu.bin");
-        emit_progress(
-            progress.as_ref(),
-            "extracting_rpu",
-            "Extracting Dolby Vision RPU from source...",
-            Some(0.0),
-            None,
-            None,
-        );
-        extract_rpu_to_file(
-            &spec.input_path,
-            &extracted,
-            None,
-            None,
-            &tools,
-            dur,
-            progress.as_ref(),
-        )
-        .await?;
-        extracted
+        get_or_extract_rpu_cached(&spec.input_path, &tools, dur, progress.as_ref()).await?
     };
 
     emit_progress(
@@ -2633,12 +2924,53 @@ pub async fn export_dynamic_hdr_plot(
     target_nits: Option<u32>,
     toolchain: &ToolchainManager,
 ) -> Result<DynamicHdrPlotExportResult, HdrAnalysisError> {
+    export_dynamic_hdr_plot_with_progress(
+        input_path,
+        output_path,
+        plot_kind,
+        target_nits,
+        toolchain,
+        None,
+    )
+    .await
+}
+
+/// Same as [`export_dynamic_hdr_plot`] with cached metadata reuse and an optional live progress callback.
+pub async fn export_dynamic_hdr_plot_with_progress(
+    input_path: &Path,
+    output_path: &Path,
+    plot_kind: DynamicHdrPlotKind,
+    target_nits: Option<u32>,
+    toolchain: &ToolchainManager,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DynamicHdrPlotExportResult, HdrAnalysisError> {
+    export_dynamic_hdr_plot_with_progress_cached(
+        input_path,
+        output_path,
+        plot_kind,
+        target_nits,
+        toolchain,
+        None,
+        progress,
+    )
+    .await
+}
+
+/// Same as [`export_dynamic_hdr_plot_with_progress`] while reusing a shared `MediaGraphCache` when available.
+pub async fn export_dynamic_hdr_plot_with_progress_cached(
+    input_path: &Path,
+    output_path: &Path,
+    plot_kind: DynamicHdrPlotKind,
+    target_nits: Option<u32>,
+    toolchain: &ToolchainManager,
+    graph_cache: Option<&MediaGraphCache>,
+    progress: Option<HdrProgressCallback>,
+) -> Result<DynamicHdrPlotExportResult, HdrAnalysisError> {
     if !input_path.is_file() {
         return Err(HdrAnalysisError::InputNotFound(input_path.to_path_buf()));
     }
 
     let tools = toolchain.resolve_paths();
-    let work_dir = TempWorkDir::new("nexmux_hdrplot")?;
     let part_out = part_path_for(output_path, "png");
     let mut warnings = Vec::new();
 
@@ -2649,11 +2981,44 @@ pub async fn export_dynamic_hdr_plot(
                 .ok_or(HdrAnalysisError::MissingTool(ToolKind::Hdr10PlusTool))?;
             let json_path = if is_hdr10plus_json_file(input_path) {
                 input_path.to_path_buf()
+            } else if let Some(cached) = cached_artifact_if_present(input_path, "hdr10plus", "json")
+            {
+                emit_progress(
+                    progress.as_ref(),
+                    "extracting_hdr10plus",
+                    "Using cached HDR10+ metadata...",
+                    Some(100.0),
+                    None,
+                    None,
+                );
+                cached
             } else {
-                let tmp = work_dir.path().join("plot_hdr10plus.json");
-                extract_hdr10plus_to_file(input_path, &tmp, &tools, None, None).await?;
-                tmp
+                let mut dur = None;
+                if progress.is_some() && !is_raw_hevc_file(input_path) {
+                    emit_progress(
+                        progress.as_ref(),
+                        "probing",
+                        "Inspecting container metadata...",
+                        None,
+                        None,
+                        None,
+                    );
+                    if let Ok(graph) =
+                        inspect_container_metadata(input_path, &tools, graph_cache).await
+                    {
+                        dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
+                    }
+                }
+                get_or_extract_hdr10plus_cached(input_path, &tools, dur, progress.as_ref()).await?
             };
+            emit_progress(
+                progress.as_ref(),
+                "rendering_plot",
+                "Rendering PNG chart...",
+                None,
+                None,
+                None,
+            );
             let args = vec![
                 "plot".to_string(),
                 json_path.to_string_lossy().to_string(),
@@ -2671,10 +3036,34 @@ pub async fn export_dynamic_hdr_plot(
                 .ok_or(HdrAnalysisError::MissingTool(ToolKind::DoviTool))?;
             let rpu_path = if is_rpu_bin_file(input_path) {
                 input_path.to_path_buf()
+            } else if let Some(cached) = cached_artifact_if_present(input_path, "rpu", "bin") {
+                emit_progress(
+                    progress.as_ref(),
+                    "extracting_rpu",
+                    "Using cached Dolby Vision RPU...",
+                    Some(100.0),
+                    None,
+                    None,
+                );
+                cached
             } else {
-                let tmp = work_dir.path().join("plot_rpu.bin");
-                extract_rpu_to_file(input_path, &tmp, None, None, &tools, None, None).await?;
-                tmp
+                let mut dur = None;
+                if progress.is_some() && !is_raw_hevc_file(input_path) {
+                    emit_progress(
+                        progress.as_ref(),
+                        "probing",
+                        "Inspecting container metadata...",
+                        None,
+                        None,
+                        None,
+                    );
+                    if let Ok(graph) =
+                        inspect_container_metadata(input_path, &tools, graph_cache).await
+                    {
+                        dur = graph.duration_ms.map(|ms| ms as f64 / 1000.0);
+                    }
+                }
+                get_or_extract_rpu_cached(input_path, &tools, dur, progress.as_ref()).await?
             };
 
             let mut args = vec![
@@ -2723,6 +3112,14 @@ pub async fn export_dynamic_hdr_plot(
                 DynamicHdrPlotKind::Hdr10Plus => unreachable!(),
             }
 
+            emit_progress(
+                progress.as_ref(),
+                "rendering_plot",
+                "Rendering PNG chart...",
+                None,
+                None,
+                None,
+            );
             if let Err(err) = run_tool_capture(dovi, ToolKind::DoviTool, &args, None).await {
                 let _ = std::fs::remove_file(&part_out);
                 return Err(err);
@@ -2808,5 +3205,43 @@ mod tests {
         assert_eq!(format_l9_primary(1), "BT.709");
         assert_eq!(format_l9_primary(2), "BT.2020");
         assert_eq!(format_l9_primary(255), "Custom");
+    }
+
+    #[test]
+    fn cache_fingerprint_is_stable_kind_scoped_and_invalidates_on_size_change() {
+        let dir = TempWorkDir::new("nexmux_hdrcache_fp").unwrap();
+        let file = dir.path().join("sample.mkv");
+        std::fs::write(&file, b"abcd").unwrap();
+
+        let fp_rpu_1 = cache_fingerprint_hex(&file, "rpu").expect("fp rpu");
+        let fp_rpu_2 = cache_fingerprint_hex(&file, "rpu").expect("fp rpu repeat");
+        let fp_h10p = cache_fingerprint_hex(&file, "hdr10plus").expect("fp hdr10plus");
+
+        assert_eq!(fp_rpu_1, fp_rpu_2);
+        assert_ne!(fp_rpu_1, fp_h10p);
+
+        std::fs::write(&file, b"abcdefg").unwrap();
+        let fp_rpu_changed = cache_fingerprint_hex(&file, "rpu").expect("fp rpu changed");
+        assert_ne!(fp_rpu_1, fp_rpu_changed);
+    }
+
+    #[test]
+    fn prune_hdr_cache_dir_keeps_newest_and_protects_active_file() {
+        let dir = TempWorkDir::new("nexmux_hdrcache_prune").unwrap();
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let p = dir.path().join(format!("item_{i}_rpu.bin"));
+            std::fs::write(&p, format!("payload-{i}")).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            files.push(p);
+        }
+
+        // Protect the oldest file and keep only 2 total entries (protect + newest 1).
+        prune_hdr_cache_dir(dir.path(), 2, &files[0]);
+
+        assert!(files[0].is_file(), "protected file must remain");
+        assert!(files[3].is_file(), "newest file must remain");
+        assert!(!files[1].exists(), "older unprotected file should be pruned");
+        assert!(!files[2].exists(), "older unprotected file should be pruned");
     }
 }

@@ -2,7 +2,7 @@ use crate::dag::{DagError, DagExecutor};
 use crate::hardware::HardwareProber;
 use crate::inspector::{InspectError, MediaGraphCache, MediaInspector};
 use crate::planner::{JobPlanner, PlanError, PlannedJob, PlannerOptions};
-use crate::scratch::ScratchManager;
+use crate::scratch::{resolve_unique_job_output, ScratchManager};
 use crate::validator::JobValidator;
 use nexusmuxer_adapters::crop;
 use nexusmuxer_protocol::{
@@ -10,7 +10,7 @@ use nexusmuxer_protocol::{
     MediaGraph, ToolKind, TrackAction, TrackDetails, TrackKind, ValidationReport, VideoCropMode,
 };
 use nexusmuxer_win32::ProcessPriority;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -196,8 +196,19 @@ impl JobRunner {
         event_tx: mpsc::UnboundedSender<JobEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<ExecutionOutcome, JobRunError> {
-        let ctx = self.inspect_and_validate(spec).await?;
-        self.execute_prepared(spec, ctx, event_tx, cancel_rx).await
+        let mut resolved_spec = spec.clone();
+        if let Some((orig, resolved)) =
+            resolve_unique_job_output(&mut resolved_spec.output, &HashSet::new())
+        {
+            info!(
+                "Output path '{}' already exists; saving to '{}'",
+                orig.display(),
+                resolved.display()
+            );
+        }
+        let ctx = self.inspect_and_validate(&resolved_spec).await?;
+        self.execute_prepared(&resolved_spec, ctx, event_tx, cancel_rx)
+            .await
     }
 
     /// Executes a job using an already-validated `PreparedContext` (avoids duplicate inspect/probe).
@@ -208,7 +219,17 @@ impl JobRunner {
         event_tx: mpsc::UnboundedSender<JobEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<ExecutionOutcome, JobRunError> {
-        let planned = self.build_plan(spec, &ctx, true).await?;
+        let mut resolved_spec = spec.clone();
+        if let Some((orig, resolved)) =
+            resolve_unique_job_output(&mut resolved_spec.output, &HashSet::new())
+        {
+            info!(
+                "Output path '{}' already exists; saving to '{}'",
+                orig.display(),
+                resolved.display()
+            );
+        }
+        let planned = self.build_plan(&resolved_spec, &ctx, true).await?;
 
         // Create scratch directory and helper files (.meta / dovi_tool JSON)
         let scratch = ScratchManager::new(&planned.dag.scratch_root, &planned.dag.job_id);
@@ -222,12 +243,12 @@ impl JobRunner {
         }
 
         // In Demux mode, pre-create the destination directory
-        if let JobOutputMode::Demux { output_dir, .. } = &spec.output {
+        if let JobOutputMode::Demux { output_dir, .. } = &resolved_spec.output {
             tokio::fs::create_dir_all(output_dir).await?;
         } else if let JobOutputMode::Bluray {
             output_path,
             as_iso: false,
-        } = &spec.output
+        } = &resolved_spec.output
         {
             tokio::fs::create_dir_all(output_path).await?;
         }
@@ -257,9 +278,9 @@ impl JobRunner {
 
         DagExecutor::execute(planned.dag.clone(), event_tx, cancel_rx).await?;
 
-        let verification = if spec.verify_output {
-            if let JobOutputMode::Mux { output_path, .. } = &spec.output {
-                self.verify_muxed_output(spec, output_path).await
+        let verification = if resolved_spec.verify_output {
+            if let JobOutputMode::Mux { output_path, .. } = &resolved_spec.output {
+                self.verify_muxed_output(&resolved_spec, output_path).await
             } else {
                 None
             }
@@ -427,6 +448,56 @@ impl JobRunner {
                                     if v.hdr.dolby_vision.is_some() {
                                         warnings.push(
                                             "Post-mux verification: final file still contains Dolby Vision metadata."
+                                                .into(),
+                                        );
+                                    }
+                                }
+                                HdrProcessingOp::Advanced {
+                                    dolby_vision,
+                                    hdr10_plus,
+                                } => {
+                                    use nexusmuxer_protocol::{
+                                        DvProcessingMode, Hdr10PlusProcessingMode,
+                                    };
+                                    let expects_dv = matches!(
+                                        hdr10_plus,
+                                        Hdr10PlusProcessingMode::ConvertToDv81 { .. }
+                                    ) || matches!(
+                                        dolby_vision,
+                                        DvProcessingMode::ConvertProfile { .. }
+                                            | DvProcessingMode::BakeDv7FelTo81 { .. }
+                                            | DvProcessingMode::InjectRpu { .. }
+                                            | DvProcessingMode::MuxExternalEl { .. }
+                                    );
+                                    if expects_dv && v.hdr.dolby_vision.is_none() {
+                                        warnings.push(
+                                            "Post-mux verification: Dolby Vision metadata not detected in final file."
+                                                .into(),
+                                        );
+                                    }
+                                    if matches!(dolby_vision, DvProcessingMode::Strip)
+                                        && !matches!(
+                                            hdr10_plus,
+                                            Hdr10PlusProcessingMode::ConvertToDv81 { .. }
+                                        )
+                                        && v.hdr.dolby_vision.is_some()
+                                    {
+                                        warnings.push(
+                                            "Post-mux verification: final file still contains Dolby Vision metadata."
+                                                .into(),
+                                        );
+                                    }
+                                    let expects_no_h10p = matches!(
+                                        hdr10_plus,
+                                        Hdr10PlusProcessingMode::Strip
+                                            | Hdr10PlusProcessingMode::ConvertToDv81 {
+                                                drop_hdr10_plus_after: true,
+                                                ..
+                                            }
+                                    );
+                                    if expects_no_h10p && v.hdr.has_hdr10_plus {
+                                        warnings.push(
+                                            "Post-mux verification: final file still contains HDR10+ metadata."
                                                 .into(),
                                         );
                                     }

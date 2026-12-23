@@ -83,7 +83,6 @@
         "dovi_tool",
         "hdr10_plus_tool",
         "media_info_cli",
-        "media_info_dll",
         "nv_enc_c",
         "qsv_enc_c",
         "vce_enc_c",

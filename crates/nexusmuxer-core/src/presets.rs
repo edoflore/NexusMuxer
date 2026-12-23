@@ -1,7 +1,9 @@
 use crate::scratch::ScratchManager;
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, CleanupPolicy, ContainerFormat, CustomAudioRule, CustomPresetSpec,
-    CustomSubtitleRule, CustomVideoRule, DolbyVisionProfile, HardwareCapabilities, HdrProcessingOp,
+    AudioTranscodeSpec, CleanupPolicy, ContainerFormat, CustomAudioRule, CustomDvRule,
+    CustomHdr10PlusRule, CustomPresetSpec, CustomSubtitleRule, CustomVideoRule, DemuxSidecarKind,
+    DemuxSidecarSpec, DolbyVisionProfile, DvConvertTargetProfile, DvProcessingMode,
+    FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp,
     JobOutputMode, JobSpec, MediaGraph, PresetApplyResult, PresetCategory, PresetInfo,
     SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction, TrackDetails,
     TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode,
@@ -208,10 +210,16 @@ impl CustomPresetStore {
 
 pub fn custom_spec_to_info(spec: &CustomPresetSpec) -> PresetInfo {
     let requires_gpu = matches!(
-        spec.video_rule,
+        &spec.video_rule,
         CustomVideoRule::TranscodeNvEncC { .. }
             | CustomVideoRule::TranscodeGpu { .. }
             | CustomVideoRule::BakeDv7FelTo81 { .. }
+    ) || matches!(
+        &spec.video_rule,
+        CustomVideoRule::AdvancedHdr {
+            dolby_vision: CustomDvRule::BakeDv7FelTo81 { backend, .. },
+            ..
+        } if *backend != Some(FelBakeEncoderBackend::X265)
     );
     let target_hint = if !spec.target_hint.trim().is_empty() {
         spec.target_hint.clone()
@@ -383,6 +391,17 @@ impl RuleEngine {
                                 ));
                                 TrackAction::Copy
                             }
+                            CustomVideoRule::AdvancedHdr {
+                                dolby_vision,
+                                hdr10_plus,
+                            } => resolve_custom_advanced_hdr_action(
+                                in_idx,
+                                t,
+                                dolby_vision,
+                                hdr10_plus,
+                                options,
+                                &mut decisions,
+                            ),
                             CustomVideoRule::Drop => TrackAction::Drop,
                             CustomVideoRule::ConvertDv7To81 { crop_rpu } => {
                                 let is_dv7 = matches!(
@@ -787,6 +806,68 @@ impl RuleEngine {
         }
 
         let output = if custom.is_demux {
+            let mut sidecars = Vec::new();
+            for (in_idx, graph) in graphs.iter().enumerate() {
+                for t in &graph.tracks {
+                    let TrackDetails::Video(v) = &t.details else {
+                        continue;
+                    };
+                    let dv = v.hdr.dolby_vision.as_ref();
+                    if custom.demux_extract_rpu && dv.is_some() {
+                        decisions.push(format!(
+                            "Input #{in_idx} Video #{}: enabled DV RPU (.bin) sidecar extraction.",
+                            t.index
+                        ));
+                        sidecars.push(DemuxSidecarSpec {
+                            source_input_index: in_idx,
+                            source_track_index: t.index,
+                            kind: DemuxSidecarKind::DolbyVisionRpu {
+                                convert_to_81: false,
+                                crop_rpu: false,
+                            },
+                            filename_override: None,
+                        });
+                    }
+                    if custom.demux_extract_bl && dv.is_some() {
+                        decisions.push(format!(
+                            "Input #{in_idx} Video #{}: enabled DV Base Layer (BL.hevc) extraction.",
+                            t.index
+                        ));
+                        sidecars.push(DemuxSidecarSpec {
+                            source_input_index: in_idx,
+                            source_track_index: t.index,
+                            kind: DemuxSidecarKind::DolbyVisionBaseLayer,
+                            filename_override: None,
+                        });
+                    }
+                    if custom.demux_extract_el
+                        && dv.is_some_and(|d| d.profile == DolbyVisionProfile::Profile7)
+                    {
+                        decisions.push(format!(
+                            "Input #{in_idx} Video #{}: enabled DV Enhancement Layer (EL.hevc) extraction.",
+                            t.index
+                        ));
+                        sidecars.push(DemuxSidecarSpec {
+                            source_input_index: in_idx,
+                            source_track_index: t.index,
+                            kind: DemuxSidecarKind::DolbyVisionEnhancementLayer,
+                            filename_override: None,
+                        });
+                    }
+                    if custom.demux_extract_hdr10_plus && v.hdr.has_hdr10_plus {
+                        decisions.push(format!(
+                            "Input #{in_idx} Video #{}: enabled HDR10+ (.json) sidecar extraction.",
+                            t.index
+                        ));
+                        sidecars.push(DemuxSidecarSpec {
+                            source_input_index: in_idx,
+                            source_track_index: t.index,
+                            kind: DemuxSidecarKind::Hdr10PlusJson,
+                            filename_override: None,
+                        });
+                    }
+                }
+            }
             JobOutputMode::Demux {
                 output_dir: options.output_path.clone(),
                 filename_prefix: None,
@@ -794,6 +875,7 @@ impl RuleEngine {
                 extract_attachments: custom.keep_attachments,
                 extract_rpu: false,
                 extract_hdr10_plus: false,
+                sidecars,
             }
         } else {
             let target_container = custom.target_container.unwrap_or(ContainerFormat::Matroska);
@@ -1083,6 +1165,7 @@ fn build_audio_only(
             extract_attachments: false,
             extract_rpu: false,
             extract_hdr10_plus: false,
+            sidecars: Vec::new(),
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
@@ -1112,23 +1195,43 @@ fn build_pure_demux(graphs: &[MediaGraph], options: &PresetApplyOptions) -> Pres
         }
     }
 
-    let first_video = graphs.first().and_then(|g| {
-        g.tracks.iter().find_map(|t| match &t.details {
-            TrackDetails::Video(v) => Some(v),
-            _ => None,
-        })
-    });
-    let extract_rpu = first_video.is_some_and(|v| v.hdr.dolby_vision.is_some());
-    let extract_hdr10_plus = first_video.is_some_and(|v| v.hdr.has_hdr10_plus);
+    let mut sidecars = Vec::new();
+    for (in_idx, graph) in graphs.iter().enumerate() {
+        for t in &graph.tracks {
+            let TrackDetails::Video(v) = &t.details else {
+                continue;
+            };
+            if v.hdr.dolby_vision.is_some() {
+                decisions.push(format!(
+                    "Input #{in_idx} Video #{}: Dolby Vision detected -> enabled RPU.bin sidecar extraction.",
+                    t.index
+                ));
+                sidecars.push(DemuxSidecarSpec {
+                    source_input_index: in_idx,
+                    source_track_index: t.index,
+                    kind: DemuxSidecarKind::DolbyVisionRpu {
+                        convert_to_81: false,
+                        crop_rpu: false,
+                    },
+                    filename_override: None,
+                });
+            }
+            if v.hdr.has_hdr10_plus {
+                decisions.push(format!(
+                    "Input #{in_idx} Video #{}: HDR10+ detected -> enabled hdr10plus.json sidecar extraction.",
+                    t.index
+                ));
+                sidecars.push(DemuxSidecarSpec {
+                    source_input_index: in_idx,
+                    source_track_index: t.index,
+                    kind: DemuxSidecarKind::Hdr10PlusJson,
+                    filename_override: None,
+                });
+            }
+        }
+    }
     let extract_chapters = graphs.first().is_some_and(|g| !g.chapters.is_empty());
     let extract_attachments = graphs.first().is_some_and(|g| g.attachments_count > 0);
-
-    if extract_rpu {
-        decisions.push("Dolby Vision detected: enabled RPU.bin sidecar extraction.".into());
-    }
-    if extract_hdr10_plus {
-        decisions.push("HDR10+ detected: enabled hdr10plus.json sidecar extraction.".into());
-    }
 
     let spec = JobSpec {
         job_id: ScratchManager::generate_job_id(),
@@ -1138,8 +1241,9 @@ fn build_pure_demux(graphs: &[MediaGraph], options: &PresetApplyOptions) -> Pres
             filename_prefix: None,
             extract_chapters,
             extract_attachments,
-            extract_rpu,
-            extract_hdr10_plus,
+            extract_rpu: false,
+            extract_hdr10_plus: false,
+            sidecars,
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
@@ -1152,6 +1256,180 @@ fn build_pure_demux(graphs: &[MediaGraph], options: &PresetApplyOptions) -> Pres
         job_spec: spec,
         decisions,
         warnings: Vec::new(),
+    }
+}
+
+fn resolve_custom_advanced_hdr_action(
+    in_idx: usize,
+    track: &Track,
+    dolby_vision: &CustomDvRule,
+    hdr10_plus: &CustomHdr10PlusRule,
+    options: &PresetApplyOptions,
+    decisions: &mut Vec<String>,
+) -> TrackAction {
+    let TrackDetails::Video(v) = &track.details else {
+        return TrackAction::Copy;
+    };
+    let dv_info = v.hdr.dolby_vision.as_ref();
+    let has_dv = dv_info.is_some();
+    let has_h10p = v.hdr.has_hdr10_plus;
+
+    if let CustomHdr10PlusRule::ConvertToDv81 {
+        peak_source,
+        drop_hdr10_plus_after,
+    } = hdr10_plus
+    {
+        if has_h10p {
+            decisions.push(format!(
+                "Input #{in_idx} Video #{}: convert HDR10+ -> DV 8.1 (peak={peak_source:?}, drop_h10p={drop_hdr10_plus_after}).",
+                track.index
+            ));
+            return TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                dolby_vision: DvProcessingMode::Keep,
+                hdr10_plus: Hdr10PlusProcessingMode::ConvertToDv81 {
+                    peak_source: *peak_source,
+                    drop_hdr10_plus_after: *drop_hdr10_plus_after,
+                },
+            });
+        }
+        return TrackAction::Copy;
+    }
+
+    let eff_dv = match dolby_vision {
+        CustomDvRule::Keep => DvProcessingMode::Keep,
+        CustomDvRule::Strip => {
+            if has_dv {
+                decisions.push(format!(
+                    "Input #{in_idx} Video #{}: strip Dolby Vision -> HDR10.",
+                    track.index
+                ));
+                DvProcessingMode::Strip
+            } else {
+                DvProcessingMode::Keep
+            }
+        }
+        CustomDvRule::ConvertProfile {
+            target_profile,
+            crop_rpu,
+        } => {
+            let should_convert = match dv_info.map(|d| d.profile) {
+                Some(DolbyVisionProfile::Profile7) => true,
+                Some(DolbyVisionProfile::Profile8_1) => matches!(
+                    target_profile,
+                    DvConvertTargetProfile::Profile81PreserveMapping
+                        | DvConvertTargetProfile::Profile7Mel
+                        | DvConvertTargetProfile::Profile84Hlg
+                ),
+                Some(_) => true,
+                None => false,
+            };
+            if should_convert {
+                decisions.push(format!(
+                    "Input #{in_idx} Video #{}: convert DV -> {target_profile:?} (crop_rpu={crop_rpu}).",
+                    track.index
+                ));
+                DvProcessingMode::ConvertProfile {
+                    target_profile: *target_profile,
+                    crop_rpu: *crop_rpu,
+                    explicit_crop: None,
+                }
+            } else {
+                DvProcessingMode::Keep
+            }
+        }
+        CustomDvRule::BakeDv7FelTo81 {
+            backend,
+            quality,
+            preset,
+            auto_crop,
+            use_vs_resizer,
+        } => {
+            if let Some(dv) = dv_info.filter(|d| d.profile == DolbyVisionProfile::Profile7) {
+                let is_mel = dv.enhancement_layer
+                    == Some(nexusmuxer_protocol::EnhancementLayerType::Mel);
+                if is_mel {
+                    decisions.push(format!(
+                        "Input #{in_idx} Video #{}: DV Profile 7 MEL detected -> lossless conversion to Profile 8.1.",
+                        track.index
+                    ));
+                    DvProcessingMode::ConvertProfile {
+                        target_profile: DvConvertTargetProfile::Profile81Lossless,
+                        crop_rpu: *auto_crop,
+                        explicit_crop: None,
+                    }
+                } else {
+                    let resolved_backend = backend.unwrap_or_else(|| {
+                        if let Some(hw) = options.hardware.as_ref() {
+                            if hw.nvencc_available {
+                                FelBakeEncoderBackend::NvEncC
+                            } else if hw.qsvencc_available {
+                                FelBakeEncoderBackend::QsvEncC
+                            } else if hw.vceencc_available {
+                                FelBakeEncoderBackend::VceEncC
+                            } else {
+                                FelBakeEncoderBackend::X265
+                            }
+                        } else {
+                            FelBakeEncoderBackend::NvEncC
+                        }
+                    });
+                    let resolved_device_id = resolved_backend.vendor().and_then(|vendor| {
+                        options
+                            .hardware
+                            .as_ref()
+                            .and_then(|hw| hw.find_gpu(vendor, None))
+                            .map(|g| g.device_id)
+                    });
+                    decisions.push(format!(
+                        "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={quality}).",
+                        track.index
+                    ));
+                    DvProcessingMode::BakeDv7FelTo81 {
+                        backend: resolved_backend,
+                        gpu_device_id: resolved_device_id,
+                        quality: *quality,
+                        preset: preset
+                            .clone()
+                            .or_else(|| Some(resolved_backend.default_preset().into())),
+                        crop: if *auto_crop {
+                            VideoCropMode::AutoHw
+                        } else {
+                            VideoCropMode::None
+                        },
+                        use_vs_resizer: *use_vs_resizer,
+                    }
+                }
+            } else {
+                DvProcessingMode::Keep
+            }
+        }
+    };
+
+    let eff_h10p = match hdr10_plus {
+        CustomHdr10PlusRule::Keep => Hdr10PlusProcessingMode::Keep,
+        CustomHdr10PlusRule::Strip => {
+            if has_h10p {
+                decisions.push(format!(
+                    "Input #{in_idx} Video #{}: strip HDR10+ dynamic metadata.",
+                    track.index
+                ));
+                Hdr10PlusProcessingMode::Strip
+            } else {
+                Hdr10PlusProcessingMode::Keep
+            }
+        }
+        CustomHdr10PlusRule::ConvertToDv81 { .. } => unreachable!(),
+    };
+
+    if matches!(eff_dv, DvProcessingMode::Keep)
+        && matches!(eff_h10p, Hdr10PlusProcessingMode::Keep)
+    {
+        TrackAction::Copy
+    } else {
+        TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+            dolby_vision: eff_dv,
+            hdr10_plus: eff_h10p,
+        })
     }
 }
 
@@ -1445,6 +1723,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: true,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
         let yt_spec = CustomPresetSpec {
             id: "streaming_hdr10_clean_mkv".into(),
@@ -1464,6 +1746,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: true,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
 
         store.save(&lg_spec).unwrap();
@@ -1554,6 +1840,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: true,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
 
         let info = store.save(&custom).expect("Saving custom preset should succeed");
@@ -1614,6 +1904,10 @@ mod tests {
             keep_attachments: false,
             drop_commentary: false,
             verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
         };
         assert!(custom_spec_to_info(&custom).requires_gpu);
 

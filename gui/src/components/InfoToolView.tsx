@@ -214,6 +214,12 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     let unlisten: (() => void) | undefined;
     ipcApi
       .onAnalysisProgress((ev) => {
+        if (
+          ev.operation === "export_dynamic_hdr_plot" ||
+          ev.operation === "edit_rpu_metadata"
+        ) {
+          return;
+        }
         setLiveProgress(ev);
       })
       .then((fn) => {
@@ -364,7 +370,7 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   return (
-    <div className="view-page">
+    <div className="view-page info-tool-page">
       <div className="view-toolbar">
         <div className="prop-inline" style={{ flex: 1 }}>
           <FileSearch size={16} />
@@ -633,14 +639,14 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
       )}
 
       {!graph ? (
-        <div className="panel-box" style={{ flex: 1 }}>
+        <div className="panel-box info-empty-panel">
           <div className="empty-drop-hint">
             <FileSearch size={30} />
             <div>{t("info.emptyHint")}</div>
           </div>
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0, flex: 1 }}>
+        <div className="info-graph-stack">
           <div className="panel-box">
             <div className="panel-header">
               <span>
@@ -721,7 +727,7 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             </div>
           </div>
 
-          <div className="panel-box" style={{ flex: 1 }}>
+          <div className="panel-box info-tracks-panel">
             <div className="panel-header">
               <div className="prop-inline">
                 <span>{t("info.detectedTracks", { count: graph.tracks.length })}</span>

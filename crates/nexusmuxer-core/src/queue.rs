@@ -2,7 +2,9 @@ use crate::batch::{BatchError, BatchScanner};
 use crate::inspector::{MediaGraphCache, MediaInspector};
 use crate::presets::{CustomPresetStore, PresetApplyOptions, RuleEngine};
 use crate::runner::{JobRunError, JobRunner};
-use crate::scratch::ScratchManager;
+use crate::scratch::{
+    normalize_path_key, resolve_unique_job_output, ScratchManager,
+};
 use nexusmuxer_protocol::{
     BatchSkippedFile, BatchSubmitResult, HardwareCapabilities, JobEvent, JobOutputMode,
     JobQueueStatus, JobSpec, JobSummary, JobTerminalStatus, ToolKind, ValidationReport,
@@ -28,6 +30,25 @@ struct ManagedJob {
     force_start_tx: watch::Sender<bool>,
 }
 
+struct PendingOutputReservation {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl PendingOutputReservation {
+    fn new(set: Arc<std::sync::Mutex<HashSet<String>>>, key: String) -> Self {
+        Self { set, key }
+    }
+}
+
+impl Drop for PendingOutputReservation {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 /// Persistent daemon job queue manager: orchestrates background jobs, caps concurrent jobs
 /// to prevent disk I/O saturation, supports immediate cancellation via Win32 Job Objects,
 /// and broadcasts all `JobEvent` updates to connected GUI clients.
@@ -41,6 +62,7 @@ pub struct JobManager {
     priority: ProcessPriority,
     history_path: Option<PathBuf>,
     jobs: Arc<RwLock<HashMap<String, ManagedJob>>>,
+    pending_outputs: Arc<std::sync::Mutex<HashSet<String>>>,
     concurrency_gate: Arc<Semaphore>,
     event_tx: broadcast::Sender<JobEvent>,
 }
@@ -95,6 +117,7 @@ impl JobManager {
             priority: ProcessPriority::BelowNormal,
             history_path,
             jobs: Arc::new(RwLock::new(initial_jobs)),
+            pending_outputs: Arc::new(std::sync::Mutex::new(HashSet::new())),
             concurrency_gate: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
             event_tx,
         }
@@ -114,6 +137,25 @@ impl JobManager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Returns normalized output paths reserved by currently queued, running, or in-flight submitted jobs.
+    pub async fn active_output_paths(&self) -> HashSet<String> {
+        let jobs_guard = self.jobs.read().await;
+        let pending_guard = self
+            .pending_outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut set = HashSet::new();
+        for m in jobs_guard.values() {
+            if matches!(m.summary.status, JobQueueStatus::Queued | JobQueueStatus::Running) {
+                if let Some(ref p) = m.summary.output_path {
+                    set.insert(normalize_path_key(p));
+                }
+            }
+        }
+        set.extend(pending_guard.iter().cloned());
+        set
     }
 
     pub async fn get_status(&self, job_id: &str) -> Option<JobSummary> {
@@ -199,6 +241,44 @@ impl JobManager {
         }
         let job_id = spec.job_id.clone();
 
+        // Reserve a collision-free output path before pre-flight inspection awaits I/O.
+        let pending_guard = {
+            let jobs_guard = self.jobs.read().await;
+            let mut pending_guard = self
+                .pending_outputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut reserved = HashSet::new();
+            for m in jobs_guard.values() {
+                if matches!(m.summary.status, JobQueueStatus::Queued | JobQueueStatus::Running) {
+                    if let Some(ref p) = m.summary.output_path {
+                        reserved.insert(normalize_path_key(p));
+                    }
+                }
+            }
+            reserved.extend(pending_guard.iter().cloned());
+            if let Some((orig, resolved)) = resolve_unique_job_output(&mut spec.output, &reserved) {
+                info!(
+                    "Output path '{}' already exists or is reserved; job '{}' will write to '{}'",
+                    orig.display(),
+                    job_id,
+                    resolved.display()
+                );
+            }
+            match &spec.output {
+                JobOutputMode::Mux { output_path, .. }
+                | JobOutputMode::Bluray { output_path, .. } => {
+                    let key = normalize_path_key(output_path);
+                    pending_guard.insert(key.clone());
+                    Some(PendingOutputReservation::new(
+                        Arc::clone(&self.pending_outputs),
+                        key,
+                    ))
+                }
+                JobOutputMode::Demux { .. } => None,
+            }
+        };
+
         let cpu_slots = max_parallel_cpu
             .unwrap_or(self.default_max_parallel_cpu)
             .max(1);
@@ -272,8 +352,10 @@ impl JobManager {
                 },
             );
         }
+        drop(pending_guard);
 
         let jobs_map = Arc::clone(&self.jobs);
+        let pending_outputs_map = Arc::clone(&self.pending_outputs);
         let gate = Arc::clone(&self.concurrency_gate);
         let broadcast_tx = self.event_tx.clone();
         let history_path = self.history_path.clone();
@@ -306,9 +388,37 @@ impl JobManager {
                 return;
             }
 
+            let renamed_before_start = {
+                let jobs_guard = jobs_map.read().await;
+                let pending_guard = pending_outputs_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut other_active = HashSet::new();
+                for (id, m) in jobs_guard.iter() {
+                    if id != &job_id
+                        && matches!(m.summary.status, JobQueueStatus::Queued | JobQueueStatus::Running)
+                    {
+                        if let Some(ref p) = m.summary.output_path {
+                            other_active.insert(normalize_path_key(p));
+                        }
+                    }
+                }
+                other_active.extend(pending_guard.iter().cloned());
+                resolve_unique_job_output(&mut spec.output, &other_active)
+            };
+
             {
                 let mut guard = jobs_map.write().await;
                 if let Some(m) = guard.get_mut(&job_id) {
+                    if let Some((orig, resolved)) = renamed_before_start {
+                        info!(
+                            "Output path '{}' became occupied while queued; job '{}' will write to '{}'",
+                            orig.display(),
+                            job_id,
+                            resolved.display()
+                        );
+                        m.summary.output_path = Some(resolved);
+                    }
                     m.summary.status = JobQueueStatus::Running;
                     m.started_at = Some(Instant::now());
                     if m.summary.started_at_unix_ms.is_none() {
@@ -869,6 +979,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: false,
                 extract_hdr10_plus: false,
+                sidecars: Vec::new(),
             },
             scratch_dir: None,
             track_ops: Vec::new(),
@@ -888,5 +999,27 @@ mod tests {
             compute_job_display_name(&base_spec(r"D:\Movies\Interstellar_demux")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn active_output_paths_includes_only_queued_and_running_jobs() {
+        let manager = JobManager::new(HashMap::new(), PathBuf::from("."), 2, None, 1);
+        let (mut queued, _) = make_managed("j_q", JobQueueStatus::Queued);
+        queued.summary.output_path = Some(PathBuf::from(r"D:\Out\Alpha_Muxed.mkv"));
+        let (mut running, _) = make_managed("j_r", JobQueueStatus::Running);
+        running.summary.output_path = Some(PathBuf::from(r"D:\Out\beta_muxed.mkv"));
+        let (mut done, _) = make_managed("j_d", JobQueueStatus::Succeeded);
+        done.summary.output_path = Some(PathBuf::from(r"D:\Out\gamma_muxed.mkv"));
+        {
+            let mut guard = manager.jobs.write().await;
+            guard.insert("j_q".into(), queued);
+            guard.insert("j_r".into(), running);
+            guard.insert("j_d".into(), done);
+        }
+
+        let active = manager.active_output_paths().await;
+        assert!(active.contains(&normalize_path_key(std::path::Path::new(r"d:\out\alpha_muxed.mkv"))));
+        assert!(active.contains(&normalize_path_key(std::path::Path::new(r"D:\Out\beta_muxed.mkv"))));
+        assert!(!active.contains(&normalize_path_key(std::path::Path::new(r"D:\Out\gamma_muxed.mkv"))));
     }
 }

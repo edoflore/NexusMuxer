@@ -1,8 +1,10 @@
+use crate::scratch::{resolve_unique_dir_path, resolve_unique_file_path};
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, ContainerFormat, DolbyVisionProfile, FelBakeEncoderBackend,
-    HardwareCapabilities, HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph,
-    TargetAudioCodec, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
-    ValidationIssue, ValidationReport, VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
+    AudioTranscodeSpec, ContainerFormat, DemuxSidecarKind, DolbyVisionProfile, DvConvertTargetProfile,
+    DvProcessingMode, FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode,
+    HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, TargetAudioCodec,
+    TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind, ValidationIssue,
+    ValidationReport, VideoEncoderBackend, VideoHdrEncodeMode, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::free_disk_space_bytes;
 use std::collections::{HashMap, HashSet};
@@ -131,6 +133,7 @@ impl JobValidator {
                 extract_attachments,
                 extract_rpu,
                 extract_hdr10_plus,
+                sidecars,
                 ..
             } => {
                 if let Some(g0) = graphs.first() {
@@ -140,6 +143,149 @@ impl JobValidator {
                     {
                         required_tools.insert(ToolKind::MkvExtract);
                         has_effective_demux_extras = true;
+                    }
+
+                    for (sc_idx, sc) in sidecars.iter().enumerate() {
+                        if sc.source_input_index >= graphs.len() {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "INVALID_SIDECAR_INPUT_INDEX",
+                                format!(
+                                    "sidecars[{sc_idx}]: invalid `source_input_index` {} (total inputs: {}).",
+                                    sc.source_input_index,
+                                    graphs.len()
+                                ),
+                                None,
+                            );
+                            continue;
+                        }
+                        let sc_graph = &graphs[sc.source_input_index];
+                        let Some(sc_track) = sc_graph
+                            .tracks
+                            .iter()
+                            .find(|t| t.index == sc.source_track_index)
+                        else {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "INVALID_SIDECAR_TRACK_INDEX",
+                                format!(
+                                    "sidecars[{sc_idx}]: track #{} does not exist in input #{} ({}).",
+                                    sc.source_track_index,
+                                    sc.source_input_index,
+                                    sc_graph.path.display()
+                                ),
+                                None,
+                            );
+                            continue;
+                        };
+                        let codec_low = format!("{} {}", sc_track.codec_id, sc_track.codec_name)
+                            .to_ascii_lowercase();
+                        let is_hevc = sc_track.kind == TrackKind::Video
+                            && (codec_low.contains("hevc")
+                                || codec_low.contains("h265")
+                                || codec_low.contains("h.265"));
+                        if !is_hevc {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "SIDECAR_REQUIRES_HEVC",
+                                format!(
+                                    "sidecars[{sc_idx}]: DV/HDR10+ sidecar extraction requires an HEVC video track (got {:?} '{}').",
+                                    sc_track.kind, sc_track.codec_name
+                                ),
+                                None,
+                            );
+                            continue;
+                        }
+
+                        has_effective_demux_extras = true;
+                        let parent_video_copied = spec.track_ops.iter().any(|op| {
+                            op.source_input_index == sc.source_input_index
+                                && op.source_track_index == sc.source_track_index
+                                && !matches!(op.action, TrackAction::Drop)
+                        });
+                        if sc_graph.container.is_container() {
+                            if enable_streaming_pipe
+                                && !parent_video_copied
+                                && tool_paths.contains_key(&ToolKind::Ffmpeg)
+                            {
+                                required_tools.insert(ToolKind::Ffmpeg);
+                            } else {
+                                add_demux_tool(sc_graph, sc_track, &mut required_tools);
+                            }
+                        }
+
+                        let (dv_opt, has_h10p) = match &sc_track.details {
+                            TrackDetails::Video(v) => {
+                                (v.hdr.dolby_vision.as_ref(), v.hdr.has_hdr10_plus)
+                            }
+                            _ => (None, false),
+                        };
+
+                        match &sc.kind {
+                            DemuxSidecarKind::DolbyVisionRpu { .. } => {
+                                required_tools.insert(ToolKind::DoviTool);
+                                if dv_opt.is_none() {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Warning,
+                                        "DEMUX_NO_DV_DETECTED",
+                                        format!(
+                                            "No Dolby Vision metadata detected on track #{} (input #{}): RPU extraction may fail.",
+                                            sc.source_track_index, sc.source_input_index
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                            DemuxSidecarKind::DolbyVisionBaseLayer => {
+                                required_tools.insert(ToolKind::DoviTool);
+                                if dv_opt.is_none() {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Warning,
+                                        "DEMUX_NO_DV_DETECTED",
+                                        format!(
+                                            "No Dolby Vision metadata detected on track #{} (input #{}): Base Layer extraction may simply strip nothing.",
+                                            sc.source_track_index, sc.source_input_index
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                            DemuxSidecarKind::DolbyVisionEnhancementLayer => {
+                                required_tools.insert(ToolKind::DoviTool);
+                                if dv_opt.map(|d| d.profile) != Some(DolbyVisionProfile::Profile7) {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Warning,
+                                        "DEMUX_EL_REQUIRES_PROFILE7",
+                                        format!(
+                                            "Enhancement Layer (EL.hevc) extraction requested on track #{} (input #{}), which is not Dolby Vision Profile 7.",
+                                            sc.source_track_index, sc.source_input_index
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                            DemuxSidecarKind::Hdr10PlusJson => {
+                                required_tools.insert(ToolKind::Hdr10PlusTool);
+                                if !has_h10p {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Warning,
+                                        "DEMUX_NO_HDR10PLUS_DETECTED",
+                                        format!(
+                                            "No HDR10+ dynamic metadata detected on track #{} (input #{}): JSON extraction may fail.",
+                                            sc.source_track_index, sc.source_input_index
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
                     }
 
                     if *extract_rpu || *extract_hdr10_plus {
@@ -371,18 +517,59 @@ impl JobValidator {
                         );
                         continue;
                     }
+                    let is_advanced_noop = matches!(
+                        hdr_op,
+                        HdrProcessingOp::Advanced {
+                            dolby_vision: DvProcessingMode::Keep,
+                            hdr10_plus: Hdr10PlusProcessingMode::Keep,
+                        }
+                    );
+                    if is_advanced_noop {
+                        push_issue(
+                            &mut issues,
+                            IssueSeverity::Warning,
+                            "ADVANCED_HDR_NOOP",
+                            format!(
+                                "track_ops[{op_idx}]: Advanced DV & HDR is set to Keep for both Dolby Vision and HDR10+; track will be copied unchanged."
+                            ),
+                            Some("Change Dolby Vision or HDR10+ operation, or set track action to Copy."),
+                        );
+                        continue;
+                    }
                     let uses_streaming_pipe = enable_streaming_pipe
                         && graph.container.is_container()
-                        && matches!(
-                            hdr_op,
+                        && match hdr_op {
                             HdrProcessingOp::ConvertDv7To81 {
                                 explicit_crop: None,
                                 ..
-                            } | HdrProcessingOp::BakeDv7FelTo81 { .. }
-                                | HdrProcessingOp::StripDolbyVisionToHdr10
-                                | HdrProcessingOp::StripHdr10Plus
-                                | HdrProcessingOp::ExtractRpuOnly { .. }
-                        );
+                            }
+                            | HdrProcessingOp::BakeDv7FelTo81 { .. }
+                            | HdrProcessingOp::StripDolbyVisionToHdr10
+                            | HdrProcessingOp::StripHdr10Plus
+                            | HdrProcessingOp::ExtractRpuOnly { .. } => true,
+                            HdrProcessingOp::Advanced {
+                                dolby_vision,
+                                hdr10_plus,
+                            } => {
+                                matches!(
+                                    hdr10_plus,
+                                    Hdr10PlusProcessingMode::Keep | Hdr10PlusProcessingMode::Strip
+                                ) && matches!(
+                                    (dolby_vision, hdr10_plus),
+                                    (DvProcessingMode::Keep, Hdr10PlusProcessingMode::Strip)
+                                        | (DvProcessingMode::Strip, _)
+                                        | (
+                                            DvProcessingMode::ConvertProfile {
+                                                explicit_crop: None,
+                                                ..
+                                            },
+                                            _
+                                        )
+                                        | (DvProcessingMode::BakeDv7FelTo81 { .. }, _)
+                                )
+                            }
+                            _ => false,
+                        };
                     if uses_streaming_pipe {
                         required_tools.insert(ToolKind::Ffmpeg);
                     } else if graph.container.is_container() {
@@ -576,6 +763,50 @@ impl JobValidator {
                     Some("Free up disk space or choose a different destination drive."),
                 );
             }
+        }
+
+        // Notify when destination already exists and will be auto-suffixed (_2, _3, ...).
+        match &spec.output {
+            JobOutputMode::Mux { output_path, .. } if !output_path.as_os_str().is_empty() => {
+                let resolved = resolve_unique_file_path(output_path, &HashSet::new());
+                if resolved != *output_path {
+                    push_issue(
+                        &mut issues,
+                        IssueSeverity::Info,
+                        "OUTPUT_EXISTS_AUTO_RENAME",
+                        format!(
+                            "Output file '{}' already exists. It will automatically be saved as '{}'.",
+                            output_path.display(),
+                            resolved.display()
+                        ),
+                        None,
+                    );
+                }
+            }
+            JobOutputMode::Bluray {
+                output_path,
+                as_iso,
+            } if !output_path.as_os_str().is_empty() => {
+                let resolved = if *as_iso {
+                    resolve_unique_file_path(output_path, &HashSet::new())
+                } else {
+                    resolve_unique_dir_path(output_path, &HashSet::new())
+                };
+                if resolved != *output_path {
+                    push_issue(
+                        &mut issues,
+                        IssueSeverity::Info,
+                        "OUTPUT_EXISTS_AUTO_RENAME",
+                        format!(
+                            "Output target '{}' already exists. It will automatically be saved as '{}'.",
+                            output_path.display(),
+                            resolved.display()
+                        ),
+                        None,
+                    );
+                }
+            }
+            _ => {}
         }
 
         build_report(issues, estimated_peak_scratch_bytes, estimated_output_bytes)
@@ -1009,6 +1240,187 @@ fn validate_hdr_op(
             required_tools.insert(ToolKind::DoviTool);
             *video_stages_multiplier += 1;
         }
+        HdrProcessingOp::Advanced {
+            dolby_vision,
+            hdr10_plus,
+        } => {
+            if matches!(dolby_vision, DvProcessingMode::Keep)
+                && matches!(hdr10_plus, Hdr10PlusProcessingMode::Keep)
+            {
+                return;
+            }
+            if !matches!(dolby_vision, DvProcessingMode::Keep)
+                && matches!(hdr10_plus, Hdr10PlusProcessingMode::ConvertToDv81 { .. })
+            {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "CONFLICTING_DV_HDR10PLUS_OPS",
+                    "Cannot combine a Dolby Vision modification with 'Convert HDR10+ -> DV 8.1'.",
+                    Some("Set Dolby Vision to 'Keep' when generating Dolby Vision 8.1 from HDR10+."),
+                );
+                return;
+            }
+            match dolby_vision {
+                DvProcessingMode::Keep => {}
+                DvProcessingMode::Strip => {
+                    required_tools.insert(ToolKind::DoviTool);
+                    *video_stages_multiplier += 1;
+                }
+                DvProcessingMode::ConvertProfile {
+                    target_profile,
+                    explicit_crop,
+                    ..
+                } => {
+                    required_tools.insert(ToolKind::DoviTool);
+                    *video_stages_multiplier += if explicit_crop.is_some_and(|c| !c.is_zero()) {
+                        2
+                    } else {
+                        1
+                    };
+                    if let TrackDetails::Video(v) = &track.details {
+                        if v.hdr.dolby_vision.is_none() {
+                            push_issue(
+                                issues,
+                                IssueSeverity::Warning,
+                                "NO_DV_DETECTED",
+                                "Dolby Vision profile conversion requested, but MediaInfo/ffprobe did not detect Dolby Vision on this track.",
+                                None,
+                            );
+                        } else if let Some(dv) = &v.hdr.dolby_vision {
+                            if dv.profile == DolbyVisionProfile::Profile7
+                                && dv.enhancement_layer
+                                    == Some(nexusmuxer_protocol::EnhancementLayerType::Fel)
+                                && matches!(
+                                    target_profile,
+                                    DvConvertTargetProfile::Profile81Lossless
+                                        | DvConvertTargetProfile::Profile81PreserveMapping
+                                        | DvConvertTargetProfile::Profile84Hlg
+                                )
+                            {
+                                push_issue(
+                                    issues,
+                                    IssueSeverity::Warning,
+                                    "DV7_FEL_DISCARD_WARNING",
+                                    "This track is Dolby Vision Profile 7 FEL. Converting without baking discards the Enhancement Layer, which can clip brightness/highlights on complex FEL titles.",
+                                    Some("Run 'Inspect Complex FEL' or switch target profile to 'Bake DV7 FEL -> 8.1' to preserve the Enhancement Layer."),
+                                );
+                            }
+                        }
+                    }
+                }
+                DvProcessingMode::BakeDv7FelTo81 {
+                    backend,
+                    gpu_device_id,
+                    quality,
+                    preset,
+                    crop,
+                    use_vs_resizer,
+                } => {
+                    let legacy = HdrProcessingOp::BakeDv7FelTo81 {
+                        backend: *backend,
+                        gpu_device_id: *gpu_device_id,
+                        quality: *quality,
+                        preset: preset.clone(),
+                        crop: *crop,
+                        use_vs_resizer: *use_vs_resizer,
+                    };
+                    validate_hdr_op(
+                        &legacy,
+                        graphs,
+                        track,
+                        hardware,
+                        required_tools,
+                        video_stages_multiplier,
+                        issues,
+                    );
+                }
+                DvProcessingMode::InjectRpu {
+                    rpu_input_index,
+                    crop_rpu,
+                    explicit_crop,
+                } => {
+                    let legacy = HdrProcessingOp::InjectRpu {
+                        rpu_input_index: *rpu_input_index,
+                        crop_rpu: *crop_rpu,
+                        explicit_crop: *explicit_crop,
+                    };
+                    validate_hdr_op(
+                        &legacy,
+                        graphs,
+                        track,
+                        hardware,
+                        required_tools,
+                        video_stages_multiplier,
+                        issues,
+                    );
+                }
+                DvProcessingMode::MuxExternalEl { el_input_index, .. } => {
+                    required_tools.insert(ToolKind::DoviTool);
+                    *video_stages_multiplier += 1;
+                    if *el_input_index >= graphs.len() {
+                        push_issue(
+                            issues,
+                            IssueSeverity::Error,
+                            "INVALID_EL_INPUT_INDEX",
+                            format!("`el_input_index` ({el_input_index}) is out of bounds for `inputs`."),
+                            None,
+                        );
+                    } else {
+                        let el_graph = &graphs[*el_input_index];
+                        if !matches!(el_graph.container, ContainerFormat::RawHevc)
+                            && !el_graph.tracks.iter().any(|t| t.kind == TrackKind::Video)
+                        {
+                            push_issue(
+                                issues,
+                                IssueSeverity::Warning,
+                                "UNEXPECTED_EL_CONTAINER",
+                                format!(
+                                    "Input #{el_input_index} specified as Enhancement Layer has format {:?} (expected HEVC).",
+                                    el_graph.container
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            match hdr10_plus {
+                Hdr10PlusProcessingMode::Keep => {}
+                Hdr10PlusProcessingMode::Strip => {
+                    if matches!(dolby_vision, DvProcessingMode::Keep) {
+                        required_tools.insert(ToolKind::Hdr10PlusTool);
+                        *video_stages_multiplier += 1;
+                    }
+                }
+                Hdr10PlusProcessingMode::InjectJson { json_input_index } => {
+                    let legacy = HdrProcessingOp::InjectHdr10Plus {
+                        json_input_index: *json_input_index,
+                    };
+                    validate_hdr_op(
+                        &legacy,
+                        graphs,
+                        track,
+                        hardware,
+                        required_tools,
+                        video_stages_multiplier,
+                        issues,
+                    );
+                }
+                Hdr10PlusProcessingMode::ConvertToDv81 { .. } => {
+                    let legacy = HdrProcessingOp::ConvertHdr10PlusToDv81;
+                    validate_hdr_op(
+                        &legacy,
+                        graphs,
+                        track,
+                        hardware,
+                        required_tools,
+                        video_stages_multiplier,
+                        issues,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1285,15 +1697,110 @@ fn validate_audio_transcode(
     }
 }
 
+/// Returns `true` only when an audio track carries an extractable core substream
+/// (extended DTS such as DTS-HD MA / HRA / DTS:X / DTS-ES for `dca_core`,
+/// or Dolby TrueHD with Atmos / extension substream for `truehd_core`).
+pub fn track_has_extractable_audio_core(track: &Track) -> bool {
+    if track.kind != TrackKind::Audio {
+        return false;
+    }
+    let TrackDetails::Audio(a) = &track.details else {
+        return false;
+    };
+    let codec_text = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
+    let mut mi_format_parts = Vec::new();
+    if let Some(mi_txt) = &track.mediainfo_text {
+        for raw_line in mi_txt.lines() {
+            let Some((key, value)) = raw_line.split_once(':') else {
+                continue;
+            };
+            let key_low = key.trim().to_ascii_lowercase();
+            if key_low.starts_with("format")
+                || key_low == "commercial name"
+                || key_low.starts_with("codec id")
+            {
+                mi_format_parts.push(value.trim());
+            }
+        }
+    }
+    let format_text = format!(
+        "{codec_text} {}",
+        mi_format_parts.join(" ").to_ascii_lowercase()
+    );
+
+    if codec_text.contains("dts") || codec_text.contains("dca") {
+        if contains_word(&format_text, "express") || contains_word(&format_text, "lbr") {
+            return false;
+        }
+        if a.is_lossless || a.has_dts_x {
+            return true;
+        }
+        return [
+            "dts-hd",
+            "dtshd",
+            "dts hd",
+            "dts:x",
+            "master audio",
+            "high resolution",
+            "hra",
+            "xll",
+            "xbr",
+            "x96",
+            "xch",
+            "xxch",
+            "96/24",
+            "dts-es",
+            "dts es",
+            "es discrete",
+            "es matrix",
+        ]
+        .iter()
+        .any(|needle| {
+            if needle.contains(' ') || needle.contains('-') || needle.contains(':') || needle.contains('/') {
+                format_text.contains(needle)
+            } else {
+                contains_word(&format_text, needle)
+            }
+        });
+    }
+
+    if codec_text.contains("truehd") || codec_text.contains("mlp") {
+        return a.has_atmos
+            || contains_word(&format_text, "atmos")
+            || format_text.contains("16-ch");
+    }
+
+    false
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let h = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || w.len() > h.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let idx = start + pos;
+        let end = idx + w.len();
+        let before_ok = idx == 0 || !h[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn validate_extract_audio_core(track: &Track, issues: &mut Vec<ValidationIssue>) {
-    let codec_low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
-    if !(codec_low.contains("dts") || codec_low.contains("truehd") || codec_low.contains("mlp")) {
+    if !track_has_extractable_audio_core(track) {
         push_issue(
             issues,
             IssueSeverity::Warning,
             "CORE_EXTRACT_UNUSUAL_CODEC",
             format!(
-                "ExtractAudioCore requested on track #{} ({}): primarily intended for DTS-HD MA or Dolby TrueHD.",
+                "ExtractAudioCore requested on track #{} ({}): this audio stream does not appear to contain an extractable core substream (expected extended DTS such as DTS-HD MA/HRA/DTS:X/DTS-ES or Dolby TrueHD Atmos).",
                 track.index, track.codec_name
             ),
             None,
@@ -1310,6 +1817,10 @@ fn estimate_output_bytes(spec: &JobSpec, total_input_bytes: u64, audio_transcode
         matches!(
             op.action,
             TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 { .. })
+                | TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                    dolby_vision: DvProcessingMode::BakeDv7FelTo81 { .. },
+                    ..
+                })
         )
     });
 
@@ -1642,6 +2153,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -1694,6 +2206,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -1959,5 +2472,90 @@ mod tests {
         tools.insert(ToolKind::Ffms2, PathBuf::from("ffms2.dll"));
         let rep_ok = JobValidator::validate(&bake_spec, &[graph], &tools, &hw, &std::env::temp_dir());
         assert!(rep_ok.is_valid, "Unexpected issues: {:?}", rep_ok.issues);
+    }
+
+    #[test]
+    fn audio_core_detection_matches_only_extended_dts_and_truehd_atmos() {
+        let make_audio = |codec_id: &str,
+                          codec_name: &str,
+                          is_lossless: bool,
+                          has_atmos: bool,
+                          has_dts_x: bool,
+                          mediainfo_text: Option<&str>| Track {
+            index: 1,
+            container_track_id: Some(2),
+            ffprobe_stream_index: Some(1),
+            kind: TrackKind::Audio,
+            codec_id: codec_id.into(),
+            codec_name: codec_name.into(),
+            language: Some("eng".into()),
+            title: None,
+            is_default: true,
+            is_forced: false,
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Audio(nexusmuxer_protocol::AudioTrackDetails {
+                channels: 6,
+                channel_layout: Some("5.1".into()),
+                sample_rate_hz: Some(48_000),
+                is_lossless,
+                has_atmos,
+                has_dts_x,
+                dialnorm_db: None,
+            }),
+            mediainfo_text: mediainfo_text.map(ToString::to_string),
+        };
+
+        // Positive cases
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS-HD Master Audio", true, false, false, None
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS:X", true, false, true, None
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS", false, false, false,
+            Some("Format : DTS XBR\nCommercial name : DTS-HD High Resolution Audio")
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS", false, false, false,
+            Some("Format : DTS\nFormat/Info : Digital Theater Systems\nFormat profile : ES Discrete")
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS-ES", false, false, false, None
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_TRUEHD", "TrueHD with Dolby Atmos", true, true, false, None
+        )));
+        assert!(track_has_extractable_audio_core(&make_audio(
+            "A_TRUEHD", "MLP FBA", true, false, false,
+            Some("Format : MLP FBA 16-ch\nCommercial name : Dolby TrueHD with Dolby Atmos")
+        )));
+
+        // Negative cases (including misleading Title text containing Atmos / Master Audio)
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS", false, false, false,
+            Some("Format : DTS\nTitle : Fake Master Audio Atmos Track")
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_DTS", "DTS Express", false, false, false,
+            Some("Format : DTS\nFormat profile : LBR\nCommercial name : DTS Express")
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_TRUEHD", "TrueHD", true, false, false,
+            Some("Format : MLP FBA\nCommercial name : Dolby TrueHD\nTitle : Stereo Atmos Mix")
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_EAC3", "Dolby Digital Plus with Dolby Atmos", false, true, false, None
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_AC3", "AC3", false, false, false, None
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_AAC", "AAC", false, false, false, None
+        )));
+        assert!(!track_has_extractable_audio_core(&make_audio(
+            "A_FLAC", "FLAC", true, false, false, None
+        )));
     }
 }

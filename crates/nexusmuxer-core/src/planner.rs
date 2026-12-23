@@ -1,12 +1,15 @@
 use crate::dag::{DagExecutionPlan, ExecutableNode, PipeProducerSpec};
-use crate::scratch::ScratchManager;
+use crate::scratch::{
+    normalize_path_key, resolve_unique_dir_path, resolve_unique_file_path, ScratchManager,
+};
 use nexusmuxer_protocol::{
-    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, FelBakeEncoderBackend,
-    HardwareCapabilities, HdrProcessingOp, JobOutputMode, JobSpec, MediaGraph, NodeResource,
-    Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
-    TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
-    TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode, VideoRateControl,
-    VideoTranscodeSpec,
+    AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, DemuxSidecarKind,
+    DemuxSidecarSpec, DvConvertTargetProfile, DvProcessingMode, FelBakeEncoderBackend,
+    HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp, JobOutputMode, JobSpec,
+    MediaGraph, NodeResource, Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec,
+    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction,
+    TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
+    VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,6 +134,23 @@ pub(crate) fn needs_mp4box_for_mp4(spec: &JobSpec, graphs: &[MediaGraph]) -> boo
             TrackAction::ProcessHdr(HdrProcessingOp::StripDolbyVisionToHdr10) => false,
             TrackAction::ProcessHdr(HdrProcessingOp::ExtractRpuOnly { .. }) => false,
             TrackAction::ProcessHdr(HdrProcessingOp::DemuxDvLayers { .. }) => false,
+            TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                dolby_vision,
+                hdr10_plus,
+            }) => {
+                if matches!(hdr10_plus, Hdr10PlusProcessingMode::ConvertToDv81 { .. }) {
+                    true
+                } else {
+                    match dolby_vision {
+                        DvProcessingMode::ConvertProfile { .. }
+                        | DvProcessingMode::BakeDv7FelTo81 { .. }
+                        | DvProcessingMode::InjectRpu { .. }
+                        | DvProcessingMode::MuxExternalEl { .. } => true,
+                        DvProcessingMode::Strip => false,
+                        DvProcessingMode::Keep => has_dv,
+                    }
+                }
+            }
             TrackAction::TranscodeVideo(v) => {
                 v.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr && has_dv
             }
@@ -179,6 +199,7 @@ impl JobPlanner {
             warnings: Vec::new(),
             extracted_raw_cache: HashMap::new(),
             mkv_track_demux_meta: HashMap::new(),
+            reserved_demux_outputs: HashSet::new(),
         };
 
         let is_demux_mode = matches!(spec.output, JobOutputMode::Demux { .. });
@@ -223,10 +244,18 @@ impl JobPlanner {
                 keep_attachments,
                 external_chapters_input,
             } => {
+                let effective_out = resolve_unique_file_path(output_path, &HashSet::new());
+                if effective_out != *output_path {
+                    builder.warnings.push(format!(
+                        "Output '{}' already exists; automatically renamed to '{}'.",
+                        output_path.display(),
+                        effective_out.display()
+                    ));
+                }
                 match target_container {
                     ContainerFormat::Matroska | ContainerFormat::WebM => {
                         builder.plan_mkvmerge_mux(
-                            output_path,
+                            &effective_out,
                             *target_container == ContainerFormat::WebM,
                             title.as_deref(),
                             *keep_chapters,
@@ -239,7 +268,7 @@ impl JobPlanner {
                     ContainerFormat::Mp4 | ContainerFormat::Mov => {
                         if use_mp4box {
                             builder.plan_mp4box_mux(
-                                output_path,
+                                &effective_out,
                                 *keep_chapters,
                                 *external_chapters_input,
                                 has_explicit_chapter_op,
@@ -247,7 +276,7 @@ impl JobPlanner {
                             )?;
                         } else {
                             builder.plan_ffmpeg_mp4_mux(
-                                output_path,
+                                &effective_out,
                                 *target_container == ContainerFormat::Mov,
                                 title.as_deref(),
                                 *keep_chapters,
@@ -259,7 +288,7 @@ impl JobPlanner {
                     }
                     ContainerFormat::MpegTs | ContainerFormat::M2ts => {
                         builder.plan_tsmuxer_mux(
-                            output_path,
+                            &effective_out,
                             *target_container == ContainerFormat::M2ts,
                             false,
                             false,
@@ -268,14 +297,26 @@ impl JobPlanner {
                     }
                     other => return Err(PlanError::UnsupportedContainer(*other)),
                 }
-                Some(output_path.clone())
+                Some(effective_out)
             }
             JobOutputMode::Bluray {
                 output_path,
                 as_iso,
             } => {
-                builder.plan_tsmuxer_mux(output_path, true, true, *as_iso, &prepared_tracks)?;
-                Some(output_path.clone())
+                let effective_out = if *as_iso {
+                    resolve_unique_file_path(output_path, &HashSet::new())
+                } else {
+                    resolve_unique_dir_path(output_path, &HashSet::new())
+                };
+                if effective_out != *output_path {
+                    builder.warnings.push(format!(
+                        "Output '{}' already exists; automatically renamed to '{}'.",
+                        output_path.display(),
+                        effective_out.display()
+                    ));
+                }
+                builder.plan_tsmuxer_mux(&effective_out, true, true, *as_iso, &prepared_tracks)?;
+                Some(effective_out)
             }
             JobOutputMode::Demux {
                 output_dir,
@@ -284,7 +325,9 @@ impl JobPlanner {
                 extract_attachments,
                 extract_rpu,
                 extract_hdr10_plus,
+                sidecars,
             } => {
+                builder.plan_demux_sidecars(output_dir, filename_prefix.as_deref(), sidecars)?;
                 builder.plan_demux_extras(
                     output_dir,
                     filename_prefix.as_deref(),
@@ -349,6 +392,8 @@ struct PlanBuilder<'a> {
     /// Metadata for `mkvextract tracks` nodes eligible for the `ffmpeg` fast-path
     /// when all tracks extracted from the same MKV are HEVC/H.264/AC3/EAC3.
     mkv_track_demux_meta: HashMap<String, MkvTrackDemuxMeta>,
+    /// Tracks already-claimed demux output paths within the same job to avoid collisions.
+    reserved_demux_outputs: HashSet<String>,
 }
 
 impl<'a> PlanBuilder<'a> {
@@ -393,34 +438,90 @@ impl<'a> PlanBuilder<'a> {
             .to_string()
     }
 
-    fn demux_target_path(&self, op: &TrackOperation, track: &Track, ext: &str) -> PathBuf {
+    fn claim_demux_file(&mut self, desired: PathBuf) -> PathBuf {
+        let is_vobsub = desired
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sub"));
+        let mut effective_reserved = self.reserved_demux_outputs.clone();
+        if is_vobsub {
+            // Keep VobSub .sub and sibling .idx paired when resolving collisions.
+            let sibling_idx = desired.with_extension("idx");
+            let idx_occupied = effective_reserved.contains(&normalize_path_key(&sibling_idx))
+                || std::fs::symlink_metadata(&sibling_idx).is_ok()
+                || std::fs::symlink_metadata(ScratchManager::part_path_preserving_ext(&sibling_idx))
+                    .is_ok();
+            if idx_occupied {
+                effective_reserved.insert(normalize_path_key(&desired));
+            }
+        }
+        let mut resolved = resolve_unique_file_path(&desired, &effective_reserved);
+        if is_vobsub {
+            loop {
+                let sibling_idx = resolved.with_extension("idx");
+                let idx_occupied = self
+                    .reserved_demux_outputs
+                    .contains(&normalize_path_key(&sibling_idx))
+                    || std::fs::symlink_metadata(&sibling_idx).is_ok()
+                    || std::fs::symlink_metadata(ScratchManager::part_path_preserving_ext(
+                        &sibling_idx,
+                    ))
+                    .is_ok();
+                if !idx_occupied {
+                    break;
+                }
+                effective_reserved.insert(normalize_path_key(&resolved));
+                let next = resolve_unique_file_path(&resolved, &effective_reserved);
+                if next == resolved {
+                    break;
+                }
+                resolved = next;
+            }
+            self.reserved_demux_outputs
+                .insert(normalize_path_key(&resolved.with_extension("idx")));
+        }
+        self.reserved_demux_outputs
+            .insert(normalize_path_key(&resolved));
+        resolved
+    }
+
+    fn claim_demux_dir(&mut self, desired: PathBuf) -> PathBuf {
+        let resolved = resolve_unique_dir_path(&desired, &self.reserved_demux_outputs);
+        self.reserved_demux_outputs
+            .insert(normalize_path_key(&resolved));
+        resolved
+    }
+
+    fn demux_target_path(&mut self, op: &TrackOperation, track: &Track, ext: &str) -> PathBuf {
         let out_dir = match &self.spec.output {
             JobOutputMode::Demux { output_dir, .. } => output_dir.clone(),
-            _ => self.workspace.clone(),
+            _ => return self.workspace.clone(),
         };
-        if let Some(custom) = &op.demux_filename_override {
-            return out_dir.join(custom);
-        }
-        let prefix = self.demux_prefix();
-        let kind_tag = match track.kind {
-            TrackKind::Video => "video",
-            TrackKind::Audio => "audio",
-            TrackKind::Subtitle => "sub",
-            TrackKind::Chapters => "chapters",
+        let desired = if let Some(custom) = &op.demux_filename_override {
+            out_dir.join(custom)
+        } else {
+            let prefix = self.demux_prefix();
+            let kind_tag = match track.kind {
+                TrackKind::Video => "video",
+                TrackKind::Audio => "audio",
+                TrackKind::Subtitle => "sub",
+                TrackKind::Chapters => "chapters",
+            };
+            let lang = op
+                .override_language
+                .as_deref()
+                .or(track.language.as_deref())
+                .unwrap_or("und");
+            let safe_lang: String = lang
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            out_dir.join(format!(
+                "{prefix}_t{:02}_{kind_tag}_{safe_lang}.{ext}",
+                track.index
+            ))
         };
-        let lang = op
-            .override_language
-            .as_deref()
-            .or(track.language.as_deref())
-            .unwrap_or("und");
-        let safe_lang: String = lang
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        out_dir.join(format!(
-            "{prefix}_t{:02}_{kind_tag}_{safe_lang}.{ext}",
-            track.index
-        ))
+        self.claim_demux_file(desired)
     }
 
     /// Builds an `ffmpeg` producer that extracts the Annex-B HEVC stream to `stdout` (`-`)
@@ -649,11 +750,12 @@ impl<'a> PlanBuilder<'a> {
                             ContainerFormat::Matroska | ContainerFormat::WebM
                         ) {
                             let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
-                            let dest = op
+                            let raw_dest = op
                                 .demux_filename_override
                                 .as_ref()
                                 .map(|n| out_dir.join(n))
                                 .unwrap_or_else(|| out_dir.join(format!("{prefix}_chapters.xml")));
+                            let dest = self.claim_demux_file(raw_dest);
                             let part = ScratchManager::part_path_preserving_ext(&dest);
                             self.nodes.push(ExecutableNode {
                                 id: format!("demux_chapters_op{op_idx}"),
@@ -677,11 +779,12 @@ impl<'a> PlanBuilder<'a> {
                             });
                         } else if graph.container.is_container() {
                             let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
-                            let dest = op
+                            let raw_dest = op
                                 .demux_filename_override
                                 .as_ref()
                                 .map(|n| out_dir.join(n))
                                 .unwrap_or_else(|| out_dir.join(format!("{prefix}_chapters.txt")));
+                            let dest = self.claim_demux_file(raw_dest);
                             let part = ScratchManager::part_path_preserving_ext(&dest);
                             self.nodes.push(ExecutableNode {
                                 id: format!("demux_chapters_op{op_idx}"),
@@ -813,6 +916,22 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: effective_fps,
                     is_copy_from_source: true,
                 }))
+            }
+
+            TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                dolby_vision: DvProcessingMode::Keep,
+                hdr10_plus: Hdr10PlusProcessingMode::Keep,
+            }) => {
+                let copy_op = TrackOperation {
+                    action: TrackAction::Copy,
+                    ..op.clone()
+                };
+                self.plan_track_operation(
+                    op_idx,
+                    &copy_op,
+                    is_demux_mode,
+                    requires_elementary_for_copy,
+                )
             }
 
             TrackAction::ProcessHdr(hdr_op) => {
@@ -971,6 +1090,21 @@ impl<'a> PlanBuilder<'a> {
 
         // In-RAM Streaming Pipe fast-path (no raw .hevc file written to scratch)
         match hdr_op {
+            HdrProcessingOp::Advanced {
+                dolby_vision,
+                hdr10_plus,
+            } => {
+                return self.plan_advanced_hdr_pipeline(
+                    op_idx,
+                    op,
+                    track,
+                    dolby_vision,
+                    hdr10_plus,
+                    is_demux_mode,
+                    duration_ms,
+                    demux_hevc_dest,
+                );
+            }
             HdrProcessingOp::BakeDv7FelTo81 {
                 backend,
                 gpu_device_id,
@@ -1977,11 +2111,21 @@ impl<'a> PlanBuilder<'a> {
                     _ => self.workspace.clone(),
                 };
                 let prefix = self.demux_prefix();
-                let bl_out = out_dir.join(format!("{prefix}_BL.hevc"));
+                let raw_bl = out_dir.join(format!("{prefix}_BL.hevc"));
+                let bl_out = if is_demux_mode {
+                    self.claim_demux_file(raw_bl)
+                } else {
+                    raw_bl
+                };
                 let bl_part = ScratchManager::part_path_preserving_ext(&bl_out);
 
                 if *include_el {
-                    let el_out = out_dir.join(format!("{prefix}_EL.hevc"));
+                    let raw_el = out_dir.join(format!("{prefix}_EL.hevc"));
+                    let el_out = if is_demux_mode {
+                        self.claim_demux_file(raw_el)
+                    } else {
+                        raw_el
+                    };
                     let el_part = ScratchManager::part_path_preserving_ext(&el_out);
                     let n_demux = format!("demux_dv_layers_op{op_idx}");
                     self.nodes.push(ExecutableNode {
@@ -2007,7 +2151,12 @@ impl<'a> PlanBuilder<'a> {
                     });
                     Ok((bl_out, vec![n_demux], !is_demux_mode))
                 } else {
-                    let rpu_out = out_dir.join(format!("{prefix}_RPU.bin"));
+                    let raw_rpu = out_dir.join(format!("{prefix}_RPU.bin"));
+                    let rpu_out = if is_demux_mode {
+                        self.claim_demux_file(raw_rpu)
+                    } else {
+                        raw_rpu
+                    };
                     let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_out);
                     let n_bl = format!("demux_dv_bl_op{op_idx}");
                     self.nodes.push(ExecutableNode {
@@ -2055,7 +2204,1011 @@ impl<'a> PlanBuilder<'a> {
             HdrProcessingOp::BakeDv7FelTo81 { .. } => {
                 unreachable!("BakeDv7FelTo81 is always planned before ensure_raw_extracted")
             }
+            HdrProcessingOp::Advanced { .. } => {
+                unreachable!("Advanced is always planned before ensure_raw_extracted")
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_advanced_hdr_pipeline(
+        &mut self,
+        op_idx: usize,
+        op: &TrackOperation,
+        track: &Track,
+        dolby_vision: &DvProcessingMode,
+        hdr10_plus: &Hdr10PlusProcessingMode,
+        is_demux_mode: bool,
+        duration_ms: Option<u64>,
+        demux_hevc_dest: Option<PathBuf>,
+    ) -> Result<(PathBuf, Vec<String>, bool), PlanError> {
+        let workspace_dir = self.workspace.clone();
+        let final_dest = |suffix: &str| -> PathBuf {
+            demux_hevc_dest
+                .clone()
+                .unwrap_or_else(|| workspace_dir.join(format!("video_op{op_idx}_{suffix}.hevc")))
+        };
+
+        // Case 1: HDR10+ -> DV 8.1 (standalone, DV must be Keep)
+        if let Hdr10PlusProcessingMode::ConvertToDv81 {
+            peak_source,
+            drop_hdr10_plus_after,
+        } = hdr10_plus
+        {
+            let (raw_dep, raw_hevc) =
+                self.ensure_raw_extracted(op.source_input_index, op.source_track_index, None)?;
+            let base_deps: Vec<String> = raw_dep.into_iter().collect();
+
+            let hdr_bin = self.tool(ToolKind::Hdr10PlusTool)?;
+            let dovi_bin = self.tool(ToolKind::DoviTool)?;
+
+            let json_out = self.workspace.join(format!("hdr10plus_op{op_idx}.json"));
+            let json_part = ScratchManager::part_path_preserving_ext(&json_out);
+            let n_ext = format!("extract_hdr10plus_op{op_idx}");
+            self.nodes.push(ExecutableNode {
+                id: n_ext.clone(),
+                label: "Extract HDR10+ dynamic metadata (hdr10plus_tool)".into(),
+                tool: ToolKind::Hdr10PlusTool,
+                resource: NodeResource::CpuIo,
+                program: hdr_bin,
+                args: vec![
+                    "extract".into(),
+                    raw_hevc.display().to_string(),
+                    "-o".into(),
+                    json_part.display().to_string(),
+                ],
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: base_deps.clone(),
+                expected_outputs: vec![json_out.clone()],
+                atomic_commits: vec![(json_part, json_out.clone())],
+                duration_hint_ms: duration_ms,
+            });
+
+            let (max_cll, max_fall) = match &track.details {
+                TrackDetails::Video(v) => (v.hdr.max_cll, v.hdr.max_fall),
+                _ => (None, None),
+            };
+            let gen_cfg_path = self.workspace.join(format!("dovi_gen_op{op_idx}.json"));
+            self.prep_files.push(PreparedFile {
+                path: gen_cfg_path.clone(),
+                content: build_dovi_generate_json(max_cll, max_fall),
+            });
+
+            let rpu_out = self.workspace.join(format!("generated_rpu_op{op_idx}.bin"));
+            let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_out);
+            let n_gen = format!("generate_rpu_op{op_idx}");
+            self.nodes.push(ExecutableNode {
+                id: n_gen.clone(),
+                label: format!(
+                    "Generate DV Profile 8.1 RPU from HDR10+ (peak: {})",
+                    peak_source.cli_arg()
+                ),
+                tool: ToolKind::DoviTool,
+                resource: NodeResource::CpuIo,
+                program: dovi_bin.clone(),
+                args: vec![
+                    "generate".into(),
+                    "-j".into(),
+                    gen_cfg_path.display().to_string(),
+                    "--hdr10plus-json".into(),
+                    json_out.display().to_string(),
+                    "--hdr10plus-peak-source".into(),
+                    peak_source.cli_arg().into(),
+                    "-o".into(),
+                    rpu_part.display().to_string(),
+                ],
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: vec![n_ext],
+                expected_outputs: vec![rpu_out.clone()],
+                atomic_commits: vec![(rpu_part, rpu_out.clone())],
+                duration_hint_ms: None,
+            });
+
+            let out_hevc = final_dest("hdr10plus_to_dv81");
+            let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+            let n_inj = format!("inject_gen_rpu_op{op_idx}");
+            let mut inj_deps = base_deps;
+            inj_deps.push(n_gen);
+
+            let mut inj_args = Vec::new();
+            if *drop_hdr10_plus_after {
+                inj_args.push("--drop-hdr10plus".into());
+            }
+            inj_args.extend([
+                "inject-rpu".into(),
+                "-i".into(),
+                raw_hevc.display().to_string(),
+                "--rpu-in".into(),
+                rpu_out.display().to_string(),
+                "-o".into(),
+                out_part.display().to_string(),
+            ]);
+
+            self.nodes.push(ExecutableNode {
+                id: n_inj.clone(),
+                label: if *drop_hdr10_plus_after {
+                    "Inject Profile 8.1 RPU and drop HDR10+ (dovi_tool)".into()
+                } else {
+                    "Inject Profile 8.1 RPU into HEVC stream (dovi_tool)".into()
+                },
+                tool: ToolKind::DoviTool,
+                resource: NodeResource::CpuIo,
+                program: dovi_bin,
+                args: inj_args,
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: inj_deps,
+                expected_outputs: vec![out_hevc.clone()],
+                atomic_commits: vec![(out_part, out_hevc.clone())],
+                duration_hint_ms: duration_ms,
+            });
+
+            return Ok((out_hevc, vec![n_inj], true));
+        }
+
+        // Case 2: DV = Keep, HDR10+ = Strip
+        if matches!(dolby_vision, DvProcessingMode::Keep)
+            && matches!(hdr10_plus, Hdr10PlusProcessingMode::Strip)
+        {
+            return self.plan_hdr_pipeline(
+                op_idx,
+                op,
+                track,
+                &HdrProcessingOp::StripHdr10Plus,
+                is_demux_mode,
+                duration_ms,
+            );
+        }
+
+        // Case 3: DV = Keep, HDR10+ = InjectJson
+        if let (DvProcessingMode::Keep, Hdr10PlusProcessingMode::InjectJson { json_input_index }) =
+            (dolby_vision, hdr10_plus)
+        {
+            return self.plan_hdr_pipeline(
+                op_idx,
+                op,
+                track,
+                &HdrProcessingOp::InjectHdr10Plus {
+                    json_input_index: *json_input_index,
+                },
+                is_demux_mode,
+                duration_ms,
+            );
+        }
+
+        // Case 4: Active DV op paired with HDR10+ Keep / Strip / InjectJson
+        let drop_h10p = matches!(hdr10_plus, Hdr10PlusProcessingMode::Strip);
+        let chain_inject_json = match hdr10_plus {
+            Hdr10PlusProcessingMode::InjectJson { json_input_index } => Some(*json_input_index),
+            _ => None,
+        };
+
+        let stage1_dest = |suffix: &str| -> PathBuf {
+            if chain_inject_json.is_some() {
+                workspace_dir.join(format!("video_op{op_idx}_dv_stage.hevc"))
+            } else {
+                final_dest(suffix)
+            }
+        };
+
+        let (stage1_hevc, stage1_deps) = match dolby_vision {
+            DvProcessingMode::Keep => unreachable!("Handled in Cases 1-3"),
+
+            DvProcessingMode::Strip => {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let out_hevc = stage1_dest(if drop_h10p {
+                    "hdr10_static"
+                } else {
+                    "hdr10_clean"
+                });
+                let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+                let mut args = Vec::new();
+                if drop_h10p {
+                    args.push("--drop-hdr10plus".into());
+                }
+                args.push("remove".into());
+
+                if let Some(producer) =
+                    self.try_hevc_pipe_producer(op.source_input_index, op.source_track_index)?
+                {
+                    args.extend(["-".into(), "-o".into(), out_part.display().to_string()]);
+                    let n_id = format!("strip_dv_pipe_op{op_idx}");
+                    self.nodes.push(ExecutableNode {
+                        id: n_id.clone(),
+                        label: if drop_h10p {
+                            "Streaming Pipe strip DV + HDR10+ -> static HDR10 (ffmpeg | dovi_tool)".into()
+                        } else {
+                            "Streaming Pipe strip DV -> pure HDR10 (ffmpeg | dovi_tool)".into()
+                        },
+                        tool: ToolKind::DoviTool,
+                        resource: NodeResource::CpuIo,
+                        program: dovi_bin,
+                        args,
+                        working_dir: None,
+                        pipe_producer: Some(producer),
+                        depends_on: Vec::new(),
+                        expected_outputs: vec![out_hevc.clone()],
+                        atomic_commits: vec![(out_part, out_hevc.clone())],
+                        duration_hint_ms: duration_ms,
+                    });
+                    (out_hevc, vec![n_id])
+                } else {
+                    let (raw_dep, raw_hevc) = self.ensure_raw_extracted(
+                        op.source_input_index,
+                        op.source_track_index,
+                        None,
+                    )?;
+                    args.extend([
+                        raw_hevc.display().to_string(),
+                        "-o".into(),
+                        out_part.display().to_string(),
+                    ]);
+                    let n_id = format!("strip_dv_op{op_idx}");
+                    self.nodes.push(ExecutableNode {
+                        id: n_id.clone(),
+                        label: if drop_h10p {
+                            "Strip Dolby Vision + HDR10+ -> static HDR10 (dovi_tool)".into()
+                        } else {
+                            "Strip Dolby Vision -> pure HDR10 (dovi_tool)".into()
+                        },
+                        tool: ToolKind::DoviTool,
+                        resource: NodeResource::CpuIo,
+                        program: dovi_bin,
+                        args,
+                        working_dir: None,
+                        pipe_producer: None,
+                        depends_on: raw_dep.into_iter().collect(),
+                        expected_outputs: vec![out_hevc.clone()],
+                        atomic_commits: vec![(out_part, out_hevc.clone())],
+                        duration_hint_ms: duration_ms,
+                    });
+                    (out_hevc, vec![n_id])
+                }
+            }
+
+            DvProcessingMode::ConvertProfile {
+                target_profile,
+                crop_rpu,
+                explicit_crop,
+            } => {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let resolved_crop = explicit_crop.or_else(|| {
+                    if *crop_rpu {
+                        self.options
+                            .detected_crops
+                            .get(&(op.source_input_index, op.source_track_index))
+                            .map(|r| r.crop)
+                    } else {
+                        None
+                    }
+                });
+                let suffix = match target_profile {
+                    DvConvertTargetProfile::Profile81Lossless => "dv81",
+                    DvConvertTargetProfile::Profile81PreserveMapping => "dv81_map",
+                    DvConvertTargetProfile::Profile7Mel => "dv7_mel",
+                    DvConvertTargetProfile::Profile84Hlg => "dv84",
+                };
+                let out_hevc = stage1_dest(suffix);
+                let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+                let mode_arg = target_profile.dovi_mode_arg();
+                let discard_el = target_profile.discard_el();
+
+                if let Some(crop_box) = resolved_crop.filter(|c| !c.is_zero()) {
+                    let (raw_dep, raw_hevc) = self.ensure_raw_extracted(
+                        op.source_input_index,
+                        op.source_track_index,
+                        None,
+                    )?;
+                    let base_deps: Vec<String> = raw_dep.into_iter().collect();
+                    let edit_cfg_path = self.workspace.join(format!("dovi_l5_op{op_idx}.json"));
+                    self.prep_files.push(PreparedFile {
+                        path: edit_cfg_path.clone(),
+                        content: build_dovi_l5_editor_json(crop_box),
+                    });
+
+                    if discard_el {
+                        let rpu_raw = self.workspace.join(format!("rpu_op{op_idx}_conv.bin"));
+                        let rpu_raw_part = ScratchManager::part_path_preserving_ext(&rpu_raw);
+                        let n_ext = format!("dv_extract_rpu_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_ext.clone(),
+                            label: format!(
+                                "Extract RPU converted with mode {mode_arg} (dovi_tool)"
+                            ),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin.clone(),
+                            args: vec![
+                                "-m".into(),
+                                mode_arg.into(),
+                                "extract-rpu".into(),
+                                raw_hevc.display().to_string(),
+                                "-o".into(),
+                                rpu_raw_part.display().to_string(),
+                            ],
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: base_deps.clone(),
+                            expected_outputs: vec![rpu_raw.clone()],
+                            atomic_commits: vec![(rpu_raw_part, rpu_raw.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+
+                        let rpu_edited = self.workspace.join(format!("rpu_op{op_idx}_l5.bin"));
+                        let rpu_edited_part = ScratchManager::part_path_preserving_ext(&rpu_edited);
+                        let n_edit = format!("dv_edit_l5_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_edit.clone(),
+                            label: format!(
+                                "Apply L5 active area borders (T:{} B:{} L:{} R:{}) to RPU",
+                                crop_box.top, crop_box.bottom, crop_box.left, crop_box.right
+                            ),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin.clone(),
+                            args: vec![
+                                "editor".into(),
+                                "-i".into(),
+                                rpu_raw.display().to_string(),
+                                "-j".into(),
+                                edit_cfg_path.display().to_string(),
+                                "-o".into(),
+                                rpu_edited_part.display().to_string(),
+                            ],
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: vec![n_ext],
+                            expected_outputs: vec![rpu_edited.clone()],
+                            atomic_commits: vec![(rpu_edited_part, rpu_edited.clone())],
+                            duration_hint_ms: None,
+                        });
+
+                        let bl_clean = self.workspace.join(format!("bl_op{op_idx}.hevc"));
+                        let bl_part = ScratchManager::part_path_preserving_ext(&bl_clean);
+                        let n_rm = format!("dv_strip_bl_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_rm.clone(),
+                            label: "Clean HEVC Base Layer (strip original EL/RPU)".into(),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin.clone(),
+                            args: vec![
+                                "remove".into(),
+                                raw_hevc.display().to_string(),
+                                "-o".into(),
+                                bl_part.display().to_string(),
+                            ],
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: base_deps,
+                            expected_outputs: vec![bl_clean.clone()],
+                            atomic_commits: vec![(bl_part, bl_clean.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+
+                        let mut inj_args = Vec::new();
+                        if drop_h10p {
+                            inj_args.push("--drop-hdr10plus".into());
+                        }
+                        inj_args.extend([
+                            "inject-rpu".into(),
+                            "-i".into(),
+                            bl_clean.display().to_string(),
+                            "--rpu-in".into(),
+                            rpu_edited.display().to_string(),
+                            "-o".into(),
+                            out_part.display().to_string(),
+                        ]);
+                        let n_inj = format!("dv_inject_conv_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_inj.clone(),
+                            label: if drop_h10p {
+                                "Inject converted RPU with L5 and drop HDR10+ (dovi_tool)".into()
+                            } else {
+                                "Inject converted RPU with L5 into Base Layer (dovi_tool)".into()
+                            },
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args: inj_args,
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: vec![n_edit, n_rm],
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        (out_hevc, vec![n_inj])
+                    } else {
+                        // Profile 7 MEL: convert in place preserving EL while applying L5 edit config
+                        let mut args = Vec::new();
+                        if drop_h10p {
+                            args.push("--drop-hdr10plus".into());
+                        }
+                        args.extend([
+                            "--edit-config".into(),
+                            edit_cfg_path.display().to_string(),
+                            "-m".into(),
+                            mode_arg.into(),
+                            "convert".into(),
+                            raw_hevc.display().to_string(),
+                            "-o".into(),
+                            out_part.display().to_string(),
+                        ]);
+                        let n_conv = format!("dv_convert_l5_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_conv.clone(),
+                            label: "Convert DV to Profile 7 MEL with L5 edit (dovi_tool)".into(),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args,
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: base_deps,
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        (out_hevc, vec![n_conv])
+                    }
+                } else {
+                    let mut args = Vec::new();
+                    if drop_h10p {
+                        args.push("--drop-hdr10plus".into());
+                    }
+                    if *crop_rpu {
+                        args.push("-c".into());
+                    }
+                    args.extend(["-m".into(), mode_arg.into(), "convert".into()]);
+                    if discard_el {
+                        args.push("--discard".into());
+                    }
+
+                    if let Some(producer) =
+                        self.try_hevc_pipe_producer(op.source_input_index, op.source_track_index)?
+                    {
+                        args.extend(["-".into(), "-o".into(), out_part.display().to_string()]);
+                        let n_conv = format!("dv_convert_pipe_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_conv.clone(),
+                            label: format!(
+                                "Streaming Pipe DV convert (mode {mode_arg}{}) (ffmpeg | dovi_tool)",
+                                if drop_h10p { " + drop HDR10+" } else { "" }
+                            ),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args,
+                            working_dir: None,
+                            pipe_producer: Some(producer),
+                            depends_on: Vec::new(),
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        (out_hevc, vec![n_conv])
+                    } else {
+                        let (raw_dep, raw_hevc) = self.ensure_raw_extracted(
+                            op.source_input_index,
+                            op.source_track_index,
+                            None,
+                        )?;
+                        args.extend([
+                            raw_hevc.display().to_string(),
+                            "-o".into(),
+                            out_part.display().to_string(),
+                        ]);
+                        let n_conv = format!("dv_convert_op{op_idx}");
+                        self.nodes.push(ExecutableNode {
+                            id: n_conv.clone(),
+                            label: format!(
+                                "Convert DV (mode {mode_arg}{}) (dovi_tool)",
+                                if drop_h10p { " + drop HDR10+" } else { "" }
+                            ),
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args,
+                            working_dir: None,
+                            pipe_producer: None,
+                            depends_on: raw_dep.into_iter().collect(),
+                            expected_outputs: vec![out_hevc.clone()],
+                            atomic_commits: vec![(out_part, out_hevc.clone())],
+                            duration_hint_ms: duration_ms,
+                        });
+                        (out_hevc, vec![n_conv])
+                    }
+                }
+            }
+
+            DvProcessingMode::BakeDv7FelTo81 {
+                backend,
+                gpu_device_id,
+                quality,
+                preset,
+                crop,
+                use_vs_resizer,
+            } => {
+                // Reuse the exact VapourSynth + felbaker pipeline; baking produces a clean re-encode
+                // without source HDR10+ SEI so strip HDR10+ requires no extra pass.
+                let legacy = HdrProcessingOp::BakeDv7FelTo81 {
+                    backend: *backend,
+                    gpu_device_id: *gpu_device_id,
+                    quality: *quality,
+                    preset: preset.clone(),
+                    crop: *crop,
+                    use_vs_resizer: *use_vs_resizer,
+                };
+                let (p, deps, _) = self.plan_hdr_pipeline(
+                    op_idx,
+                    op,
+                    track,
+                    &legacy,
+                    chain_inject_json.is_none() && is_demux_mode,
+                    duration_ms,
+                )?;
+                (p, deps)
+            }
+
+            DvProcessingMode::InjectRpu {
+                rpu_input_index,
+                crop_rpu,
+                explicit_crop,
+            } => {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let (raw_dep, raw_hevc) = self.ensure_raw_extracted(
+                    op.source_input_index,
+                    op.source_track_index,
+                    None,
+                )?;
+                let rpu_src = self
+                    .graphs
+                    .get(*rpu_input_index)
+                    .ok_or(PlanError::InvalidInputIndex(*rpu_input_index))?
+                    .path
+                    .clone();
+
+                let mut deps: Vec<String> = raw_dep.into_iter().collect();
+                let mut rpu_to_inject = rpu_src;
+                let mut pass_crop_flag = *crop_rpu;
+
+                let resolved_crop = explicit_crop.or_else(|| {
+                    if *crop_rpu {
+                        self.options
+                            .detected_crops
+                            .get(&(op.source_input_index, op.source_track_index))
+                            .map(|r| r.crop)
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(crop_box) = resolved_crop.filter(|c| !c.is_zero()) {
+                    let edit_cfg_path =
+                        self.workspace.join(format!("dovi_inj_l5_op{op_idx}.json"));
+                    self.prep_files.push(PreparedFile {
+                        path: edit_cfg_path.clone(),
+                        content: build_dovi_l5_editor_json(crop_box),
+                    });
+                    let rpu_edited = self.workspace.join(format!("rpu_inj_op{op_idx}_l5.bin"));
+                    let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_edited);
+                    let n_edit = format!("edit_rpu_inj_op{op_idx}");
+                    self.nodes.push(ExecutableNode {
+                        id: n_edit.clone(),
+                        label: "Update L5 active area on external RPU (dovi_tool)".into(),
+                        tool: ToolKind::DoviTool,
+                        resource: NodeResource::CpuIo,
+                        program: dovi_bin.clone(),
+                        args: vec![
+                            "editor".into(),
+                            "-i".into(),
+                            rpu_to_inject.display().to_string(),
+                            "-j".into(),
+                            edit_cfg_path.display().to_string(),
+                            "-o".into(),
+                            rpu_part.display().to_string(),
+                        ],
+                        working_dir: None,
+                        pipe_producer: None,
+                        depends_on: Vec::new(),
+                        expected_outputs: vec![rpu_edited.clone()],
+                        atomic_commits: vec![(rpu_part, rpu_edited.clone())],
+                        duration_hint_ms: None,
+                    });
+                    deps.push(n_edit);
+                    rpu_to_inject = rpu_edited;
+                    pass_crop_flag = false;
+                }
+
+                let out_hevc = stage1_dest("rpu_injected");
+                let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+                let mut args = Vec::new();
+                if drop_h10p {
+                    args.push("--drop-hdr10plus".into());
+                }
+                if pass_crop_flag {
+                    args.push("-c".into());
+                }
+                args.extend([
+                    "inject-rpu".into(),
+                    "-i".into(),
+                    raw_hevc.display().to_string(),
+                    "--rpu-in".into(),
+                    rpu_to_inject.display().to_string(),
+                    "-o".into(),
+                    out_part.display().to_string(),
+                ]);
+
+                let n_inj = format!("inject_rpu_op{op_idx}");
+                self.nodes.push(ExecutableNode {
+                    id: n_inj.clone(),
+                    label: if drop_h10p {
+                        "Inject external RPU and drop HDR10+ (dovi_tool)".into()
+                    } else {
+                        "Inject external RPU into HEVC stream (dovi_tool)".into()
+                    },
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin,
+                    args,
+                    working_dir: None,
+                    pipe_producer: None,
+                    depends_on: deps,
+                    expected_outputs: vec![out_hevc.clone()],
+                    atomic_commits: vec![(out_part, out_hevc.clone())],
+                    duration_hint_ms: duration_ms,
+                });
+                (out_hevc, vec![n_inj])
+            }
+
+            DvProcessingMode::MuxExternalEl {
+                el_input_index,
+                discard_el,
+            } => {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let (bl_dep, bl_hevc) = self.ensure_raw_extracted(
+                    op.source_input_index,
+                    op.source_track_index,
+                    None,
+                )?;
+                let mut deps: Vec<String> = bl_dep.into_iter().collect();
+
+                let el_graph = self
+                    .graphs
+                    .get(*el_input_index)
+                    .ok_or(PlanError::InvalidInputIndex(*el_input_index))?;
+                let el_hevc = if el_graph.container.is_container() {
+                    let el_vid = el_graph
+                        .tracks
+                        .iter()
+                        .find(|t| t.kind == TrackKind::Video)
+                        .ok_or(PlanError::InvalidTrackRef {
+                            input: *el_input_index,
+                            track: 0,
+                        })?;
+                    let (el_dep, el_path) =
+                        self.ensure_raw_extracted(*el_input_index, el_vid.index, None)?;
+                    if let Some(d) = el_dep {
+                        deps.push(d);
+                    }
+                    el_path
+                } else {
+                    el_graph.path.clone()
+                };
+
+                let out_hevc = stage1_dest(if *discard_el { "dv_el_rpu" } else { "dv_p7_muxed" });
+                let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+                let mut args = Vec::new();
+                if drop_h10p {
+                    args.push("--drop-hdr10plus".into());
+                }
+                args.extend([
+                    "mux".into(),
+                    "--bl".into(),
+                    bl_hevc.display().to_string(),
+                    "--el".into(),
+                    el_hevc.display().to_string(),
+                ]);
+                if *discard_el {
+                    args.push("--discard".into());
+                }
+                args.extend(["-o".into(), out_part.display().to_string()]);
+
+                let n_mux = format!("mux_dv_el_op{op_idx}");
+                self.nodes.push(ExecutableNode {
+                    id: n_mux.clone(),
+                    label: if *discard_el {
+                        "Mux external EL (RPU only) into BL (dovi_tool)".into()
+                    } else {
+                        "Mux external Enhancement Layer into BL -> DV Profile 7 (dovi_tool)".into()
+                    },
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin,
+                    args,
+                    working_dir: None,
+                    pipe_producer: None,
+                    depends_on: deps,
+                    expected_outputs: vec![out_hevc.clone()],
+                    atomic_commits: vec![(out_part, out_hevc.clone())],
+                    duration_hint_ms: duration_ms,
+                });
+                (out_hevc, vec![n_mux])
+            }
+        };
+
+        if let Some(json_input_index) = chain_inject_json {
+            let hdr_bin = self.tool(ToolKind::Hdr10PlusTool)?;
+            let json_src = self
+                .graphs
+                .get(json_input_index)
+                .ok_or(PlanError::InvalidInputIndex(json_input_index))?
+                .path
+                .clone();
+            let out_hevc = final_dest("dv_hdr10plus");
+            let out_part = ScratchManager::part_path_preserving_ext(&out_hevc);
+            let n_inj = format!("inject_hdr10plus_op{op_idx}");
+            self.nodes.push(ExecutableNode {
+                id: n_inj.clone(),
+                label: "Inject external HDR10+ JSON into processed DV stream (hdr10plus_tool)".into(),
+                tool: ToolKind::Hdr10PlusTool,
+                resource: NodeResource::CpuIo,
+                program: hdr_bin,
+                args: vec![
+                    "inject".into(),
+                    "-i".into(),
+                    stage1_hevc.display().to_string(),
+                    "-j".into(),
+                    json_src.display().to_string(),
+                    "-o".into(),
+                    out_part.display().to_string(),
+                ],
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: stage1_deps,
+                expected_outputs: vec![out_hevc.clone()],
+                atomic_commits: vec![(out_part, out_hevc.clone())],
+                duration_hint_ms: duration_ms,
+            });
+            return Ok((out_hevc, vec![n_inj], true));
+        }
+
+        Ok((stage1_hevc, stage1_deps, true))
+    }
+
+    fn plan_demux_sidecars(
+        &mut self,
+        output_dir: &Path,
+        filename_prefix: Option<&str>,
+        sidecars: &[DemuxSidecarSpec],
+    ) -> Result<(), PlanError> {
+        if sidecars.is_empty() {
+            return Ok(());
+        }
+        let prefix = filename_prefix
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.demux_prefix());
+        let total_video_tracks: usize = self
+            .graphs
+            .iter()
+            .map(|g| g.tracks.iter().filter(|t| t.kind == TrackKind::Video).count())
+            .sum();
+        let multi_video = self.graphs.len() > 1 || total_video_tracks > 1;
+
+        let mut grouped: BTreeMap<(usize, u32), Vec<&DemuxSidecarSpec>> = BTreeMap::new();
+        for sc in sidecars {
+            grouped
+                .entry((sc.source_input_index, sc.source_track_index))
+                .or_default()
+                .push(sc);
+        }
+
+        for ((in_idx, trk_idx), group) in grouped {
+            let (graph, _track) = self.get_graph_and_track(in_idx, trk_idx)?;
+            let duration_ms = graph.duration_ms;
+
+            let pipe_producer = self.try_hevc_pipe_producer(in_idx, trk_idx)?;
+            let (deps, raw_hevc_opt): (Vec<String>, Option<PathBuf>) = if pipe_producer.is_some() {
+                (Vec::new(), None)
+            } else {
+                let (raw_dep, raw_hevc) = self.ensure_raw_extracted(in_idx, trk_idx, None)?;
+                (raw_dep.into_iter().collect(), Some(raw_hevc))
+            };
+            let input_arg = match &raw_hevc_opt {
+                Some(p) => p.display().to_string(),
+                None => "-".into(),
+            };
+
+            let make_dest = |builder: &mut Self, override_name: &Option<String>, suffix: &str| {
+                let desired = match override_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(custom) => output_dir.join(custom),
+                    None if multi_video => {
+                        output_dir.join(format!("{prefix}_in{in_idx}_t{trk_idx:02}_{suffix}"))
+                    }
+                    None => output_dir.join(format!("{prefix}_{suffix}")),
+                };
+                builder.claim_demux_file(desired)
+            };
+
+            let bl_spec = group
+                .iter()
+                .copied()
+                .find(|s| matches!(s.kind, DemuxSidecarKind::DolbyVisionBaseLayer));
+            let el_spec = group
+                .iter()
+                .copied()
+                .find(|s| matches!(s.kind, DemuxSidecarKind::DolbyVisionEnhancementLayer));
+
+            // Coalesce BL + EL into a single `dovi_tool demux` pass when both are selected.
+            if let (Some(bl), Some(el)) = (bl_spec, el_spec) {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let bl_dest = make_dest(self, &bl.filename_override, "BL.hevc");
+                let bl_part = ScratchManager::part_path_preserving_ext(&bl_dest);
+                let el_dest = make_dest(self, &el.filename_override, "EL.hevc");
+                let el_part = ScratchManager::part_path_preserving_ext(&el_dest);
+                self.nodes.push(ExecutableNode {
+                    id: format!("demux_sidecar_dv_bl_el_in{in_idx}_t{trk_idx}"),
+                    label: if pipe_producer.is_some() {
+                        "Streaming Pipe DV Base + Enhancement Layer (ffmpeg | dovi_tool demux)".into()
+                    } else {
+                        "Demux DV Base + Enhancement Layer (dovi_tool demux)".into()
+                    },
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin,
+                    args: vec![
+                        "demux".into(),
+                        input_arg.clone(),
+                        "--bl-out".into(),
+                        bl_part.display().to_string(),
+                        "--el-out".into(),
+                        el_part.display().to_string(),
+                    ],
+                    working_dir: None,
+                    pipe_producer: pipe_producer.clone(),
+                    depends_on: deps.clone(),
+                    expected_outputs: vec![bl_dest.clone(), el_dest.clone()],
+                    atomic_commits: vec![(bl_part, bl_dest), (el_part, el_dest)],
+                    duration_hint_ms: duration_ms,
+                });
+            } else if let Some(bl) = bl_spec {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let bl_dest = make_dest(self, &bl.filename_override, "BL.hevc");
+                let bl_part = ScratchManager::part_path_preserving_ext(&bl_dest);
+                self.nodes.push(ExecutableNode {
+                    id: format!("demux_sidecar_dv_bl_in{in_idx}_t{trk_idx}"),
+                    label: if pipe_producer.is_some() {
+                        "Streaming Pipe DV Base Layer (ffmpeg | dovi_tool remove)".into()
+                    } else {
+                        "Extract DV Base Layer (BL.hevc) (dovi_tool remove)".into()
+                    },
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin,
+                    args: vec![
+                        "remove".into(),
+                        input_arg.clone(),
+                        "-o".into(),
+                        bl_part.display().to_string(),
+                    ],
+                    working_dir: None,
+                    pipe_producer: pipe_producer.clone(),
+                    depends_on: deps.clone(),
+                    expected_outputs: vec![bl_dest.clone()],
+                    atomic_commits: vec![(bl_part, bl_dest)],
+                    duration_hint_ms: duration_ms,
+                });
+            } else if let Some(el) = el_spec {
+                let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                let el_dest = make_dest(self, &el.filename_override, "EL.hevc");
+                let el_part = ScratchManager::part_path_preserving_ext(&el_dest);
+                self.nodes.push(ExecutableNode {
+                    id: format!("demux_sidecar_dv_el_in{in_idx}_t{trk_idx}"),
+                    label: if pipe_producer.is_some() {
+                        "Streaming Pipe DV Enhancement Layer (ffmpeg | dovi_tool demux --el-only)".into()
+                    } else {
+                        "Extract DV Enhancement Layer (EL.hevc) (dovi_tool demux --el-only)".into()
+                    },
+                    tool: ToolKind::DoviTool,
+                    resource: NodeResource::CpuIo,
+                    program: dovi_bin,
+                    args: vec![
+                        "demux".into(),
+                        "--el-only".into(),
+                        input_arg.clone(),
+                        "--el-out".into(),
+                        el_part.display().to_string(),
+                    ],
+                    working_dir: None,
+                    pipe_producer: pipe_producer.clone(),
+                    depends_on: deps.clone(),
+                    expected_outputs: vec![el_dest.clone()],
+                    atomic_commits: vec![(el_part, el_dest)],
+                    duration_hint_ms: duration_ms,
+                });
+            }
+
+            for sc in &group {
+                match &sc.kind {
+                    DemuxSidecarKind::DolbyVisionBaseLayer
+                    | DemuxSidecarKind::DolbyVisionEnhancementLayer => {}
+                    DemuxSidecarKind::DolbyVisionRpu {
+                        convert_to_81,
+                        crop_rpu,
+                    } => {
+                        let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                        let rpu_dest = make_dest(self, &sc.filename_override, "RPU.bin");
+                        let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_dest);
+                        let mut args = Vec::new();
+                        if *crop_rpu {
+                            args.push("-c".into());
+                        }
+                        if *convert_to_81 {
+                            args.extend(["-m".into(), "2".into()]);
+                        }
+                        args.extend([
+                            "extract-rpu".into(),
+                            input_arg.clone(),
+                            "-o".into(),
+                            rpu_part.display().to_string(),
+                        ]);
+                        self.nodes.push(ExecutableNode {
+                            id: format!("demux_sidecar_rpu_in{in_idx}_t{trk_idx}"),
+                            label: if pipe_producer.is_some() {
+                                "Streaming Pipe Dolby Vision RPU (.bin) (ffmpeg | dovi_tool)".into()
+                            } else {
+                                "Extract Dolby Vision RPU (.bin) (dovi_tool)".into()
+                            },
+                            tool: ToolKind::DoviTool,
+                            resource: NodeResource::CpuIo,
+                            program: dovi_bin,
+                            args,
+                            working_dir: None,
+                            pipe_producer: pipe_producer.clone(),
+                            depends_on: deps.clone(),
+                            expected_outputs: vec![rpu_dest.clone()],
+                            atomic_commits: vec![(rpu_part, rpu_dest)],
+                            duration_hint_ms: duration_ms,
+                        });
+                    }
+                    DemuxSidecarKind::Hdr10PlusJson => {
+                        let hdr_bin = self.tool(ToolKind::Hdr10PlusTool)?;
+                        let json_dest = make_dest(self, &sc.filename_override, "hdr10plus.json");
+                        let json_part = ScratchManager::part_path_preserving_ext(&json_dest);
+                        self.nodes.push(ExecutableNode {
+                            id: format!("demux_sidecar_hdr10plus_in{in_idx}_t{trk_idx}"),
+                            label: if pipe_producer.is_some() {
+                                "Streaming Pipe HDR10+ metadata (.json) (ffmpeg | hdr10plus_tool)".into()
+                            } else {
+                                "Extract HDR10+ metadata (.json) (hdr10plus_tool)".into()
+                            },
+                            tool: ToolKind::Hdr10PlusTool,
+                            resource: NodeResource::CpuIo,
+                            program: hdr_bin,
+                            args: vec![
+                                "extract".into(),
+                                input_arg.clone(),
+                                "-o".into(),
+                                json_part.display().to_string(),
+                            ],
+                            working_dir: None,
+                            pipe_producer: pipe_producer.clone(),
+                            depends_on: deps.clone(),
+                            expected_outputs: vec![json_dest.clone()],
+                            atomic_commits: vec![(json_part, json_dest)],
+                            duration_hint_ms: duration_ms,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4061,7 +5214,7 @@ impl<'a> PlanBuilder<'a> {
         if !has_explicit_chapter_op && extract_chapters && !g0.chapters.is_empty() {
             if matches!(g0.container, ContainerFormat::Matroska | ContainerFormat::WebM) {
                 let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
-                let dest = output_dir.join(format!("{prefix}_chapters.xml"));
+                let dest = self.claim_demux_file(output_dir.join(format!("{prefix}_chapters.xml")));
                 let part = ScratchManager::part_path_preserving_ext(&dest);
                 self.nodes.push(ExecutableNode {
                     id: "demux_chapters".into(),
@@ -4094,7 +5247,7 @@ impl<'a> PlanBuilder<'a> {
         if extract_attachments && g0.attachments_count > 0 {
             if matches!(g0.container, ContainerFormat::Matroska | ContainerFormat::WebM) {
                 let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
-                let att_dir = output_dir.join(format!("{prefix}_attachments"));
+                let att_dir = self.claim_demux_dir(output_dir.join(format!("{prefix}_attachments")));
                 let mut args = vec![
                     "--ui-language".into(),
                     "en".into(),
@@ -4207,7 +5360,7 @@ impl<'a> PlanBuilder<'a> {
 
                         if should_extract_rpu {
                             let dovi_bin = self.tool(ToolKind::DoviTool)?;
-                            let rpu_dest = output_dir.join(format!("{prefix}_RPU.bin"));
+                            let rpu_dest = self.claim_demux_file(output_dir.join(format!("{prefix}_RPU.bin")));
                             let rpu_part = ScratchManager::part_path_preserving_ext(&rpu_dest);
                             let input_arg = match &raw_hevc_opt {
                                 Some(p) => p.display().to_string(),
@@ -4240,7 +5393,7 @@ impl<'a> PlanBuilder<'a> {
 
                         if should_extract_hdr10_plus {
                             let hdr_bin = self.tool(ToolKind::Hdr10PlusTool)?;
-                            let json_dest = output_dir.join(format!("{prefix}_hdr10plus.json"));
+                            let json_dest = self.claim_demux_file(output_dir.join(format!("{prefix}_hdr10plus.json")));
                             let json_part = ScratchManager::part_path_preserving_ext(&json_dest);
                             let input_arg = match &raw_hevc_opt {
                                 Some(p) => p.display().to_string(),
@@ -5572,6 +6725,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -5629,6 +6783,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -5706,6 +6861,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: false,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![0, 1, 2]
@@ -5769,6 +6925,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: false,
                 extract_hdr10_plus: false,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![0, 1]
@@ -6016,6 +7173,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: false,
                 extract_hdr10_plus: false,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -6080,6 +7238,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: Vec::new(), // Explicit request for RPU/HDR10+ sidecars only without extracting video to disk
@@ -6140,6 +7299,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: true,
                 extract_hdr10_plus: true,
+                sidecars: Vec::new(),
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -6754,6 +7914,7 @@ mod tests {
                 extract_attachments: false,
                 extract_rpu: false,
                 extract_hdr10_plus: false,
+                sidecars: Vec::new(),
             },
             scratch_dir: None,
             track_ops: vec![TrackOperation {
@@ -7052,5 +8213,293 @@ mod tests {
         assert_eq!(bake_node.resource, NodeResource::Gpu);
         assert!(bake_node.pipe_producer.as_ref().is_some_and(|p| p.tool == ToolKind::VsPipe));
         assert!(bake_node.args.windows(2).any(|w| w == ["--dolby-vision-profile", "8.1"]));
+    }
+
+    #[test]
+    fn planner_appends_suffix_when_mux_or_demux_output_already_exists() {
+        let root = std::env::temp_dir().join(format!(
+            "nexmux_planner_col_{}",
+            ScratchManager::generate_job_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let existing_mux = root.join("movie_muxed.mkv");
+        std::fs::write(&existing_mux, b"existing").unwrap();
+
+        let tools = all_tools();
+        let graph = sample_graph();
+        let mux_spec = JobSpec {
+            job_id: "col_mux".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: existing_mux.clone(),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(root.clone()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned = JobPlanner::plan(&mux_spec, std::slice::from_ref(&graph), &tools, &PlannerOptions::default()).unwrap();
+        let expected_mux = root.join("movie_muxed_2.mkv");
+        assert_eq!(planned.dag.final_output_path.as_deref(), Some(expected_mux.as_path()));
+        let last_node = planned.dag.nodes.last().unwrap();
+        assert_eq!(last_node.expected_outputs, vec![expected_mux.clone()]);
+        assert_eq!(
+            last_node.atomic_commits,
+            vec![(root.join("movie_muxed_2.part.mkv"), expected_mux)]
+        );
+
+        // Demux collision: existing sample_t00_video_eng.hevc -> sample_t00_video_eng_2.hevc
+        let stem = graph.path.file_stem().unwrap().to_string_lossy().into_owned();
+        let existing_demux = root.join(format!("{stem}_t00_video_und.hevc"));
+        std::fs::write(&existing_demux, b"existing_hevc").unwrap();
+        let demux_spec = JobSpec {
+            job_id: "col_demux".into(),
+            inputs: vec![graph.path.clone()],
+            output: JobOutputMode::Demux {
+                output_dir: root.clone(),
+                filename_prefix: Some(stem.to_string()),
+                extract_chapters: false,
+                extract_attachments: false,
+                extract_rpu: false,
+                extract_hdr10_plus: false,
+                sidecars: Vec::new(),
+            },
+            scratch_dir: Some(root.clone()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let demux_planned = JobPlanner::plan(&demux_spec, &[graph], &tools, &PlannerOptions::default()).unwrap();
+        let expected_demux = root.join(format!("{stem}_t00_video_und_2.hevc"));
+        assert!(demux_planned
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.expected_outputs.contains(&expected_demux)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plans_advanced_hdr_combinations_and_independent_demux_sidecars() {
+        let mut g = sample_graph();
+        if let TrackDetails::Video(ref mut v) = g.tracks[0].details {
+            v.hdr.dolby_vision = Some(DolbyVisionInfo {
+                profile: DolbyVisionProfile::Profile7,
+                codec_string: Some("dvhe.07.06".into()),
+                enhancement_layer: Some(nexusmuxer_protocol::EnhancementLayerType::Fel),
+                has_rpu: true,
+                bl_signal_compatibility_id: Some(6),
+            });
+            v.hdr.has_hdr10_plus = true;
+        }
+
+        // 1. Combined DV P7 -> 8.1 + Strip HDR10+ runs in single pass with --drop-hdr10plus
+        let combined_spec = JobSpec {
+            job_id: "adv_dv_strip_h10p".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out_adv.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                    dolby_vision: DvProcessingMode::ConvertProfile {
+                        target_profile: DvConvertTargetProfile::Profile81PreserveMapping,
+                        crop_rpu: false,
+                        explicit_crop: None,
+                    },
+                    hdr10_plus: Hdr10PlusProcessingMode::Strip,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned = JobPlanner::plan(
+            &combined_spec,
+            std::slice::from_ref(&g),
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .expect("combined DV + strip HDR10+ should plan");
+        let conv_node = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.tool == ToolKind::DoviTool)
+            .expect("expected dovi_tool node");
+        assert!(conv_node.args.iter().any(|a| a == "--drop-hdr10plus"));
+        assert!(conv_node.args.windows(2).any(|w| w == ["-m", "5"]));
+        assert!(conv_node.pipe_producer.is_some());
+
+        // 2. HDR10+ -> DV 8.1 with peak source and drop_hdr10_plus_after
+        let gen_spec = JobSpec {
+            job_id: "adv_h10p_to_dv".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from("out_gen.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                    dolby_vision: DvProcessingMode::Keep,
+                    hdr10_plus: Hdr10PlusProcessingMode::ConvertToDv81 {
+                        peak_source: nexusmuxer_protocol::Hdr10PlusPeakSource::MaxSclLuminance,
+                        drop_hdr10_plus_after: true,
+                    },
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_gen = JobPlanner::plan(
+            &gen_spec,
+            std::slice::from_ref(&g),
+            &all_tools(),
+            &PlannerOptions::default(),
+        )
+        .expect("HDR10+ -> DV 8.1 should plan");
+        let gen_node = planned_gen
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "generate_rpu_op0")
+            .expect("expected generate node");
+        assert!(gen_node
+            .args
+            .windows(2)
+            .any(|w| w == ["--hdr10plus-peak-source", "max-scl-luminance"]));
+        let inj_node = planned_gen
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "inject_gen_rpu_op0")
+            .expect("expected inject node");
+        assert!(inj_node.args.iter().any(|a| a == "--drop-hdr10plus"));
+
+        // 3. Independent Demux sidecars (parent video Dropped!) coalesce BL+EL into one dovi_tool demux pass
+        let sidecar_spec = JobSpec {
+            job_id: "demux_sidecars_only".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Demux {
+                output_dir: PathBuf::from("demux_sc"),
+                filename_prefix: Some("sc".into()),
+                extract_chapters: false,
+                extract_attachments: false,
+                extract_rpu: false,
+                extract_hdr10_plus: false,
+                sidecars: vec![
+                    DemuxSidecarSpec {
+                        source_input_index: 0,
+                        source_track_index: 0,
+                        kind: DemuxSidecarKind::DolbyVisionBaseLayer,
+                        filename_override: None,
+                    },
+                    DemuxSidecarSpec {
+                        source_input_index: 0,
+                        source_track_index: 0,
+                        kind: DemuxSidecarKind::DolbyVisionEnhancementLayer,
+                        filename_override: None,
+                    },
+                    DemuxSidecarSpec {
+                        source_input_index: 0,
+                        source_track_index: 0,
+                        kind: DemuxSidecarKind::DolbyVisionRpu {
+                            convert_to_81: true,
+                            crop_rpu: true,
+                        },
+                        filename_override: None,
+                    },
+                ],
+            },
+            scratch_dir: Some(std::env::temp_dir()),
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Drop,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_sc =
+            JobPlanner::plan(&sidecar_spec, &[g], &all_tools(), &PlannerOptions::default())
+                .expect("independent demux sidecars should plan");
+        assert!(planned_sc.dag.validate().is_ok());
+        assert!(planned_sc
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.id == "demux_sidecar_dv_bl_el_in0_t0" && n.pipe_producer.is_some()));
+        let rpu_sc = planned_sc
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "demux_sidecar_rpu_in0_t0")
+            .expect("expected rpu sidecar node");
+        assert!(rpu_sc.pipe_producer.is_some());
+        assert!(rpu_sc.args.iter().any(|a| a == "-c"));
+        assert!(rpu_sc.args.windows(2).any(|w| w == ["-m", "2"]));
     }
 }

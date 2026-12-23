@@ -871,6 +871,7 @@ pub async fn run() -> Result<()> {
                     extract_attachments: false,
                     extract_rpu: rpu,
                     extract_hdr10_plus: hdr10plus,
+                    sidecars: Vec::new(),
                 },
                 scratch_dir: None,
                 track_ops,

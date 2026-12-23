@@ -2,20 +2,27 @@ import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Scan, ShieldAlert } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
-import type {
-  AutoCropResult,
-  DvFelAnalysis,
-  FelBakeEncoderBackend,
-  HardwareCapabilities,
-  NormalizedTrackAction,
-  NormalizedTrackOperation,
-  Rational,
-  SourceEntry,
-  TargetAudioCodec,
-  TargetSubtitleFormat,
-  TargetVideoCodec,
-  TrackRowState,
-  VideoEncoderBackend,
+import {
+  toAdvancedHdrPair,
+  type AutoCropResult,
+  type DemuxSidecarRowState,
+  type DvConvertTargetProfile,
+  type DvFelAnalysis,
+  type DvProcessingMode,
+  type FelBakeEncoderBackend,
+  type HardwareCapabilities,
+  type Hdr10PlusPeakSource,
+  type Hdr10PlusProcessingMode,
+  type NormalizedTrackAction,
+  type NormalizedTrackOperation,
+  type Rational,
+  type SourceEntry,
+  type TargetAudioCodec,
+  type TargetSubtitleFormat,
+  type TargetVideoCodec,
+  type Track,
+  type TrackRowState,
+  type VideoEncoderBackend,
 } from "../types/ipc";
 import {
   formatBitrate,
@@ -29,6 +36,7 @@ import {
   getPresetsForBackend,
   getVendorForBackend,
   gpuSupportsCodecEncode,
+  hasExtractableAudioCore,
 } from "../utils/format";
 import {
   getLocalizedOcrLanguages,
@@ -37,13 +45,20 @@ import {
 } from "../utils/ocrLanguages";
 
 interface TrackPropertiesPanelProps {
+  outputMode: "mux" | "demux" | "bluray";
   selectedRow: TrackRowState | null;
+  selectedSidecar: { parentRow: TrackRowState; sidecar: DemuxSidecarRowState } | null;
   sources: SourceEntry[];
   hardware: HardwareCapabilities | null;
   isBusy: boolean;
   onUpdateRow: (
     uid: string,
     updater: (row: TrackRowState) => TrackRowState
+  ) => void;
+  onUpdateSidecar: (
+    parentUid: string,
+    sidecarUid: string,
+    updater: (sc: DemuxSidecarRowState) => DemuxSidecarRowState
   ) => void;
   onDetectCrop: (sourceIndex: number) => Promise<AutoCropResult | null>;
 }
@@ -62,15 +77,7 @@ const FPS_PRESETS: Array<{ value: string; label?: string; rational: Rational | n
 type ActionSelectValue =
   | "copy"
   | "drop"
-  | "hdr:convert_dv7_to81"
-  | "hdr:bake_dv7_fel_to81"
-  | "hdr:strip_dolby_vision_to_hdr10"
-  | "hdr:strip_hdr10_plus"
-  | "hdr:convert_hdr10_plus_to_dv81"
-  | "hdr:inject_rpu"
-  | "hdr:inject_hdr10_plus"
-  | "hdr:extract_rpu_only"
-  | "hdr:demux_dv_layers"
+  | "advanced_hdr"
   | "transcode_video"
   | "transcode_audio"
   | "extract_audio_core"
@@ -78,14 +85,14 @@ type ActionSelectValue =
 
 function actionToSelectValue(action: NormalizedTrackAction): ActionSelectValue {
   if (action.op === "process_hdr") {
-    return `hdr:${action.mode}` as ActionSelectValue;
+    return "advanced_hdr";
   }
   return action.op;
 }
 
 function buildDefaultAction(
   val: ActionSelectValue,
-  trackLanguage?: string | null,
+  track: Track,
   hardware?: HardwareCapabilities | null,
   hasDynamicHdr?: boolean
 ): NormalizedTrackAction {
@@ -94,41 +101,42 @@ function buildDefaultAction(
       return { op: "copy" };
     case "drop":
       return { op: "drop" };
-    case "hdr:convert_dv7_to81":
-      return { op: "process_hdr", mode: "convert_dv7_to81", crop_rpu: true, explicit_crop: null };
-    case "hdr:bake_dv7_fel_to81": {
-      const { backend, gpuDeviceId } = getPreferredFelBakeBackend(hardware);
+    case "advanced_hdr": {
+      if (track.details.type === "video") {
+        const dv = track.details.hdr.dolby_vision;
+        if (dv && dv.profile === "profile7") {
+          return {
+            op: "process_hdr",
+            mode: "advanced",
+            dolby_vision: {
+              dv_op: "convert_profile",
+              target_profile: "profile81_lossless",
+              crop_rpu: true,
+              explicit_crop: null,
+            },
+            hdr10_plus: { hdr10p_op: "keep" },
+          };
+        }
+        if (!dv && track.details.hdr.has_hdr10_plus) {
+          return {
+            op: "process_hdr",
+            mode: "advanced",
+            dolby_vision: { dv_op: "keep" },
+            hdr10_plus: {
+              hdr10p_op: "convert_to_dv81",
+              peak_source: "histogram",
+              drop_hdr10_plus_after: false,
+            },
+          };
+        }
+      }
       return {
         op: "process_hdr",
-        mode: "bake_dv7_fel_to81",
-        backend,
-        gpu_device_id: gpuDeviceId,
-        quality: 18,
-        preset: getDefaultFelBakePreset(backend),
-        crop: { mode: "auto_hw" },
-        use_vs_resizer: true,
+        mode: "advanced",
+        dolby_vision: { dv_op: "keep" },
+        hdr10_plus: { hdr10p_op: "keep" },
       };
     }
-    case "hdr:strip_dolby_vision_to_hdr10":
-      return { op: "process_hdr", mode: "strip_dolby_vision_to_hdr10" };
-    case "hdr:strip_hdr10_plus":
-      return { op: "process_hdr", mode: "strip_hdr10_plus" };
-    case "hdr:convert_hdr10_plus_to_dv81":
-      return { op: "process_hdr", mode: "convert_hdr10_plus_to_dv81" };
-    case "hdr:inject_rpu":
-      return {
-        op: "process_hdr",
-        mode: "inject_rpu",
-        rpu_input_index: 1,
-        crop_rpu: true,
-        explicit_crop: null,
-      };
-    case "hdr:inject_hdr10_plus":
-      return { op: "process_hdr", mode: "inject_hdr10_plus", json_input_index: 1 };
-    case "hdr:extract_rpu_only":
-      return { op: "process_hdr", mode: "extract_rpu_only", convert_to_81: true, crop_rpu: true };
-    case "hdr:demux_dv_layers":
-      return { op: "process_hdr", mode: "demux_dv_layers", include_el: true };
     case "transcode_video": {
       const requireDynamicHdr = Boolean(hasDynamicHdr);
       const { backend, gpuDeviceId } = getPreferredEncoderForWorkload(
@@ -165,7 +173,7 @@ function buildDefaultAction(
       return {
         op: "ocr_subtitle",
         target_format: "srt",
-        language: normalizeOcrLanguageCode(trackLanguage) || null,
+        language: normalizeOcrLanguageCode(track.language) || null,
         fix_common_errors: true,
       };
   }
@@ -181,11 +189,14 @@ function formatChapterTimestamp(ms: number): string {
 }
 
 export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.memo(({
+  outputMode,
   selectedRow,
+  selectedSidecar,
   sources,
   hardware,
   isBusy,
   onUpdateRow,
+  onUpdateSidecar,
   onDetectCrop,
 }) => {
   const { t, localeMeta, formatTrackKind } = useI18n();
@@ -210,6 +221,86 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
 
   const toggle = (key: string) =>
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  if (outputMode === "demux" && selectedSidecar) {
+    const { parentRow, sidecar } = selectedSidecar;
+    const titleLabel =
+      sidecar.sidecarType === "dv_rpu"
+        ? t("demux.sidecar.rpuTitle")
+        : sidecar.sidecarType === "dv_bl"
+          ? t("demux.sidecar.blTitle")
+          : sidecar.sidecarType === "dv_el"
+            ? t("demux.sidecar.elTitle")
+            : t("demux.sidecar.hdr10pTitle");
+    const updateSc = (updater: (prev: DemuxSidecarRowState) => DemuxSidecarRowState) =>
+      onUpdateSidecar(parentRow.uid, sidecar.uid, updater);
+    return (
+      <div className="properties-col">
+        <div className="panel-header">
+          <span>
+            {titleLabel} (#{parentRow.track.index})
+          </span>
+        </div>
+        <div className="properties-scroll">
+          <div className="prop-section">
+            <div className="prop-section-toggle">{t("prop.section.general")}</div>
+            <div className="prop-section-body">
+              <label className="prop-inline">
+                <input
+                  type="checkbox"
+                  checked={sidecar.enabled}
+                  onChange={(e) => updateSc((sc) => ({ ...sc, enabled: e.target.checked }))}
+                />
+                <span>{t("demux.sidecar.includeToggle")}</span>
+              </label>
+
+              {sidecar.sidecarType === "dv_rpu" && (
+                <>
+                  <label className="prop-inline">
+                    <input
+                      type="checkbox"
+                      checked={sidecar.convertTo81}
+                      onChange={(e) =>
+                        updateSc((sc) => ({ ...sc, convertTo81: e.target.checked }))
+                      }
+                    />
+                    <span>{t("prop.convertRpuTo81")}</span>
+                  </label>
+                  <label className="prop-inline">
+                    <input
+                      type="checkbox"
+                      checked={sidecar.cropRpu}
+                      onChange={(e) => updateSc((sc) => ({ ...sc, cropRpu: e.target.checked }))}
+                    />
+                    <span>{t("prop.zeroCropL5")}</span>
+                  </label>
+                </>
+              )}
+
+              <div className="prop-row">
+                <label className="prop-label">{t("prop.demuxFileName")}</label>
+                <input
+                  type="text"
+                  value={sidecar.filenameOverride ?? ""}
+                  placeholder={t("prop.automaticPlaceholder")}
+                  onChange={(e) =>
+                    updateSc((sc) => ({
+                      ...sc,
+                      filenameOverride: e.target.value ? e.target.value : null,
+                    }))
+                  }
+                />
+              </div>
+
+              <div style={{ color: "var(--text-secondary)", fontSize: 11.5, marginTop: 4 }}>
+                {t("demux.sidecar.independentPipeNote")}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!selectedRow) {
     return (
@@ -262,17 +353,30 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
   const handleAutoCrop = async () => {
     const res = await onDetectCrop(selectedRow.sourceInputIndex);
     if (!res) return;
-    if (action.op === "process_hdr" && (action.mode === "convert_dv7_to81" || action.mode === "inject_rpu")) {
-      updateAction({
-        ...action,
-        crop_rpu: true,
-        explicit_crop: res.crop,
-      });
-    } else if (action.op === "process_hdr" && action.mode === "bake_dv7_fel_to81") {
-      updateAction({
-        ...action,
-        crop: { mode: "manual", ...res.crop },
-      });
+    if (action.op === "process_hdr") {
+      const pair = toAdvancedHdrPair(action);
+      if (pair.dolby_vision.dv_op === "convert_profile" || pair.dolby_vision.dv_op === "inject_rpu") {
+        updateAction({
+          op: "process_hdr",
+          mode: "advanced",
+          dolby_vision: {
+            ...pair.dolby_vision,
+            crop_rpu: true,
+            explicit_crop: res.crop,
+          },
+          hdr10_plus: pair.hdr10_plus,
+        });
+      } else if (pair.dolby_vision.dv_op === "bake_dv7_fel_to81") {
+        updateAction({
+          op: "process_hdr",
+          mode: "advanced",
+          dolby_vision: {
+            ...pair.dolby_vision,
+            crop: { mode: "manual", ...res.crop },
+          },
+          hdr10_plus: pair.hdr10_plus,
+        });
+      }
     } else if (action.op === "transcode_video") {
       updateAction({
         ...action,
@@ -314,7 +418,7 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     updateAction(
                       buildDefaultAction(
                         e.target.value as ActionSelectValue,
-                        track.language,
+                        track,
                         hardware,
                         hasDynHdr
                       )
@@ -325,34 +429,18 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   <option value="drop">{t("prop.action.drop")}</option>
                   {track.kind === "video" && (
                     <>
-                      <option value="hdr:convert_dv7_to81">{t("prop.action.dv7To81")}</option>
-                      <option value="hdr:bake_dv7_fel_to81">{t("prop.action.bakeDv7Fel")}</option>
-                      <option value="hdr:strip_dolby_vision_to_hdr10">
-                        {t("prop.action.stripDv")}
-                      </option>
-                      <option value="hdr:strip_hdr10_plus">
-                        {t("prop.action.stripHdr10Plus")}
-                      </option>
-                      <option value="hdr:convert_hdr10_plus_to_dv81">
-                        {t("prop.action.hdr10PlusToDv81")}
-                      </option>
-                      <option value="hdr:inject_rpu">{t("prop.action.injectRpu")}</option>
-                      <option value="hdr:inject_hdr10_plus">
-                        {t("prop.action.injectHdr10Plus")}
-                      </option>
-                      <option value="hdr:extract_rpu_only">
-                        {t("prop.action.extractRpuOnly")}
-                      </option>
-                      <option value="hdr:demux_dv_layers">{t("prop.action.demuxDvLayers")}</option>
+                      <option value="advanced_hdr">{t("prop.action.advancedHdr")}</option>
                       <option value="transcode_video">{t("prop.action.transcodeVideo")}</option>
                     </>
                   )}
                   {track.kind === "audio" && (
                     <>
                       <option value="transcode_audio">{t("prop.action.transcodeAudio")}</option>
-                      <option value="extract_audio_core">
-                        {t("prop.action.extractAudioCore")}
-                      </option>
+                      {(hasExtractableAudioCore(track) || action.op === "extract_audio_core") && (
+                        <option value="extract_audio_core">
+                          {t("prop.action.extractAudioCore")}
+                        </option>
+                      )}
                     </>
                   )}
                   {track.kind === "subtitle" && (
@@ -550,26 +638,626 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
           )}
         </div>
 
-        {/* Section 3: HDR / Dolby Vision */}
-        {action.op === "process_hdr" && (
-          <div className="prop-section">
-            <button className="prop-section-toggle" onClick={() => toggle("hdr")}>
-              {openSections.hdr ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              <span>{t("prop.section.hdr")}</span>
-            </button>
-            {openSections.hdr && (
-              <div className="prop-section-body">
-                {(action.mode === "convert_dv7_to81" || action.mode === "inject_rpu") && (
-                  <>
-                    {action.mode === "inject_rpu" && (
+        {/* Section 3: Advanced DV & HDR options (composable Dolby Vision + HDR10+) */}
+        {action.op === "process_hdr" && (() => {
+          const { dolby_vision: dv, hdr10_plus: h10p } = toAdvancedHdrPair(action);
+          const updateAdvanced = (
+            nextDv: DvProcessingMode,
+            nextH10p: Hdr10PlusProcessingMode
+          ) => {
+            updateAction({
+              op: "process_hdr",
+              mode: "advanced",
+              dolby_vision: nextDv,
+              hdr10_plus: nextH10p,
+            });
+          };
+          const dvSelectVal =
+            dv.dv_op === "bake_dv7_fel_to81" ? "convert_profile" : dv.dv_op;
+          const convertProfileVal =
+            dv.dv_op === "bake_dv7_fel_to81"
+              ? "bake_dv7_fel_to81"
+              : dv.dv_op === "convert_profile"
+                ? dv.target_profile ?? "profile81_lossless"
+                : "profile81_lossless";
+          const h10pIsConvertingToDv = h10p.hdr10p_op === "convert_to_dv81";
+          const defaultRpuIdx = Math.max(
+            0,
+            sources.findIndex((s) => s.graph.container === "dolby_vision_rpu")
+          );
+          const defaultJsonIdx = Math.max(
+            0,
+            sources.findIndex((s) => s.graph.container === "hdr10_plus_json")
+          );
+          const defaultElIdx = Math.max(
+            0,
+            sources.findIndex(
+              (s, idx) =>
+                idx !== selectedRow.sourceInputIndex &&
+                (s.graph.container === "raw_hevc" ||
+                  s.graph.tracks.some((tr) => tr.kind === "video"))
+            )
+          );
+          const renderCropControls = (
+            cropRpu: boolean,
+            explicitCrop: { top: number; bottom: number; left: number; right: number } | null | undefined,
+            onPatch: (patch: {
+              crop_rpu?: boolean;
+              explicit_crop?: { top: number; bottom: number; left: number; right: number } | null;
+            }) => void
+          ) => (
+            <>
+              <label className="prop-inline">
+                <input
+                  type="checkbox"
+                  checked={cropRpu}
+                  onChange={(e) => onPatch({ crop_rpu: e.target.checked })}
+                />
+                <span>{t("prop.cropRpuL5")}</span>
+              </label>
+
+              <div className="prop-inline" style={{ justifyContent: "space-between" }}>
+                <label className="prop-inline">
+                  <input
+                    type="checkbox"
+                    checked={explicitCrop != null}
+                    onChange={(e) =>
+                      onPatch({
+                        explicit_crop: e.target.checked
+                          ? { top: 0, bottom: 0, left: 0, right: 0 }
+                          : null,
+                      })
+                    }
+                  />
+                  <span>{t("prop.explicitCropL5")}</span>
+                </label>
+                <button
+                  className="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={handleAutoCrop}
+                  title={t("prop.detectBlackBarsTooltip")}
+                >
+                  <Scan size={13} />
+                  <span>{t("prop.detectBlackBarsCuda")}</span>
+                </button>
+              </div>
+
+              {explicitCrop && (
+                <div className="prop-grid-4">
+                  {(["top", "bottom", "left", "right"] as const).map((side) => (
+                    <div key={side}>
+                      <div className="prop-label" style={{ marginBottom: 2 }}>
+                        {side.toUpperCase()}
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        style={{ width: "100%" }}
+                        value={explicitCrop[side] ?? 0}
+                        onChange={(e) =>
+                          onPatch({
+                            explicit_crop: {
+                              ...explicitCrop,
+                              [side]: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          );
+
+          return (
+            <div className="prop-section">
+              <button className="prop-section-toggle" onClick={() => toggle("hdr")}>
+                {openSections.hdr ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span>{t("prop.section.hdr")}</span>
+              </button>
+              {openSections.hdr && (
+                <div className="prop-section-body">
+                  {/* Sub-group A: Dolby Vision */}
+                  <div className={`hdr-subgroup ${h10pIsConvertingToDv ? "is-disabled" : ""}`}>
+                    <div className="hdr-subgroup-title">{t("prop.hdr.dvGroupTitle")}</div>
+                    <div className="prop-row">
+                      <label className="prop-label">{t("prop.hdr.dvAction")}</label>
+                      <select
+                        value={dvSelectVal}
+                        disabled={h10pIsConvertingToDv}
+                        onChange={(e) => {
+                          const mode = e.target.value;
+                          let nextDv: DvProcessingMode;
+                          switch (mode) {
+                            case "strip":
+                              nextDv = { dv_op: "strip" };
+                              break;
+                            case "convert_profile":
+                              nextDv = {
+                                dv_op: "convert_profile",
+                                target_profile: "profile81_lossless",
+                                crop_rpu: true,
+                                explicit_crop: null,
+                              };
+                              break;
+                            case "inject_rpu":
+                              nextDv = {
+                                dv_op: "inject_rpu",
+                                rpu_input_index: sources.length > 1 ? defaultRpuIdx || 1 : 0,
+                                crop_rpu: true,
+                                explicit_crop: null,
+                              };
+                              break;
+                            case "mux_external_el":
+                              nextDv = {
+                                dv_op: "mux_external_el",
+                                el_input_index: sources.length > 1 ? defaultElIdx || 1 : 0,
+                                discard_el: false,
+                              };
+                              break;
+                            default:
+                              nextDv = { dv_op: "keep" };
+                              break;
+                          }
+                          updateAdvanced(nextDv, h10p);
+                        }}
+                      >
+                        <option value="keep">{t("prop.hdr.keepOriginal")}</option>
+                        <option value="strip">{t("prop.hdr.dvStrip")}</option>
+                        <option value="convert_profile">{t("prop.hdr.dvConvert")}</option>
+                        <option value="inject_rpu">{t("prop.action.injectRpu")}</option>
+                        <option value="mux_external_el">{t("prop.hdr.dvMuxEl")}</option>
+                      </select>
+                    </div>
+
+                    {h10pIsConvertingToDv && (
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("prop.hdr.dvLockedByHdr10p")}
+                      </div>
+                    )}
+
+                    {(dv.dv_op === "convert_profile" || dv.dv_op === "bake_dv7_fel_to81") && (
+                      <>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.hdr.targetProfile")}</label>
+                          <select
+                            value={convertProfileVal}
+                            onChange={(e) => {
+                              const target = e.target.value;
+                              if (target === "bake_dv7_fel_to81") {
+                                const { backend, gpuDeviceId } =
+                                  getPreferredFelBakeBackend(hardware);
+                                updateAdvanced(
+                                  {
+                                    dv_op: "bake_dv7_fel_to81",
+                                    backend,
+                                    gpu_device_id: gpuDeviceId,
+                                    quality: 18,
+                                    preset: getDefaultFelBakePreset(backend),
+                                    crop: { mode: "auto_hw" },
+                                    use_vs_resizer: true,
+                                  },
+                                  h10p
+                                );
+                              } else {
+                                updateAdvanced(
+                                  {
+                                    dv_op: "convert_profile",
+                                    target_profile: target as DvConvertTargetProfile,
+                                    crop_rpu:
+                                      dv.dv_op === "convert_profile" ? Boolean(dv.crop_rpu) : true,
+                                    explicit_crop:
+                                      dv.dv_op === "convert_profile"
+                                        ? dv.explicit_crop ?? null
+                                        : null,
+                                  },
+                                  h10p
+                                );
+                              }
+                            }}
+                          >
+                            <option value="profile81_lossless">
+                              {t("prop.hdr.profile81Lossless")}
+                            </option>
+                            <option value="bake_dv7_fel_to81">
+                              {t("prop.hdr.profile81BakeFel")}
+                            </option>
+                            <option value="profile81_preserve_mapping">
+                              {t("prop.hdr.profile81PreserveMap")}
+                            </option>
+                            <option value="profile7_mel">{t("prop.hdr.profile7Mel")}</option>
+                            <option value="profile84_hlg">{t("prop.hdr.profile84Hlg")}</option>
+                          </select>
+                        </div>
+
+                        {dv.dv_op === "convert_profile" && (
+                          <>
+                            {renderCropControls(
+                              Boolean(dv.crop_rpu),
+                              dv.explicit_crop,
+                              (patch) => updateAdvanced({ ...dv, ...patch }, h10p)
+                            )}
+
+                            {convertProfileVal === "profile81_lossless" &&
+                              track.details.type === "video" &&
+                              track.details.hdr.dolby_vision?.profile === "profile7" && (
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 6,
+                                    marginTop: 4,
+                                  }}
+                                >
+                                  <button
+                                    className="btn btn-sm"
+                                    disabled={isBusy || felCheckBusy}
+                                    onClick={async () => {
+                                      const srcPath = sources[selectedRow.sourceInputIndex]?.path;
+                                      if (!srcPath) return;
+                                      setFelCheckBusy(true);
+                                      setFelCheckError(null);
+                                      try {
+                                        const res = await ipcApi.inspectDvFel(
+                                          srcPath,
+                                          false,
+                                          false
+                                        );
+                                        setFelCheckResult(res);
+                                      } catch (err) {
+                                        setFelCheckError(
+                                          err instanceof Error ? err.message : String(err)
+                                        );
+                                      } finally {
+                                        setFelCheckBusy(false);
+                                      }
+                                    }}
+                                  >
+                                    <ShieldAlert size={13} />
+                                    <span>
+                                      {felCheckBusy
+                                        ? t("info.felChecking")
+                                        : t("info.checkComplexFel")}
+                                    </span>
+                                  </button>
+                                  {felCheckError && (
+                                    <div className="alert-box warn">{felCheckError}</div>
+                                  )}
+                                  {felCheckResult &&
+                                    felCheckResult.classification === "complex_fel" && (
+                                      <div className="alert-box warn">
+                                        <div style={{ fontSize: 12 }}>
+                                          {felCheckResult.summary}
+                                        </div>
+                                        <button
+                                          className="btn btn-sm btn-primary"
+                                          style={{ marginTop: 6 }}
+                                          onClick={() => {
+                                            const { backend, gpuDeviceId } =
+                                              getPreferredFelBakeBackend(hardware);
+                                            updateAdvanced(
+                                              {
+                                                dv_op: "bake_dv7_fel_to81",
+                                                backend,
+                                                gpu_device_id: gpuDeviceId,
+                                                quality: 18,
+                                                preset: getDefaultFelBakePreset(backend),
+                                                crop: { mode: "auto_hw" },
+                                                use_vs_resizer: true,
+                                              },
+                                              h10p
+                                            );
+                                          }}
+                                        >
+                                          <span>{t("prop.fel.switchToBake")}</span>
+                                        </button>
+                                      </div>
+                                    )}
+                                  {felCheckResult &&
+                                    felCheckResult.classification !== "complex_fel" && (
+                                      <div className="alert-box ok" style={{ fontSize: 12 }}>
+                                        {felCheckResult.summary}
+                                      </div>
+                                    )}
+                                </div>
+                              )}
+                          </>
+                        )}
+
+                        {dv.dv_op === "bake_dv7_fel_to81" && (
+                          <>
+                            <div className="prop-row">
+                              <label className="prop-label">{t("prop.fel.backend")}</label>
+                              <select
+                                value={dv.backend}
+                                onChange={(e) => {
+                                  const nextBe = e.target.value as FelBakeEncoderBackend;
+                                  const matchingGpu =
+                                    nextBe === "x265"
+                                      ? null
+                                      : hardware?.gpus?.find(
+                                          (g) =>
+                                            g.vendor ===
+                                            (nextBe === "nv_enc_c"
+                                              ? "nvidia"
+                                              : nextBe === "qsv_enc_c"
+                                                ? "intel"
+                                                : "amd")
+                                        )?.device_id ?? null;
+                                  updateAdvanced(
+                                    {
+                                      ...dv,
+                                      backend: nextBe,
+                                      gpu_device_id: matchingGpu,
+                                      preset: getDefaultFelBakePreset(nextBe),
+                                    },
+                                    h10p
+                                  );
+                                }}
+                              >
+                                <option value="nv_enc_c">
+                                  NVEncC64 (NVIDIA){hardware?.nvencc_available ? " ✓" : ""}
+                                </option>
+                                <option value="qsv_enc_c">
+                                  QSVEncC64 (Intel){hardware?.qsvencc_available ? " ✓" : ""}
+                                </option>
+                                <option value="vce_enc_c">
+                                  VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
+                                </option>
+                                <option value="x265">libx265 (CPU)</option>
+                              </select>
+                            </div>
+
+                            <div className="prop-grid-2">
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.fel.quality")}</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={51}
+                                  step={0.5}
+                                  value={dv.quality}
+                                  onChange={(e) =>
+                                    updateAdvanced(
+                                      {
+                                        ...dv,
+                                        quality: Math.max(
+                                          0,
+                                          Math.min(51, Number.parseFloat(e.target.value) || 18)
+                                        ),
+                                      },
+                                      h10p
+                                    )
+                                  }
+                                />
+                              </div>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.fel.preset")}</label>
+                                <select
+                                  value={dv.preset ?? getDefaultFelBakePreset(dv.backend)}
+                                  onChange={(e) =>
+                                    updateAdvanced({ ...dv, preset: e.target.value }, h10p)
+                                  }
+                                >
+                                  {getFelBakePresets(dv.backend).map((p) => (
+                                    <option key={p} value={p}>
+                                      {p}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="prop-row">
+                              <label className="prop-label">{t("prop.blackBarCrop")}</label>
+                              <div className="prop-inline">
+                                <select
+                                  style={{ flex: 1 }}
+                                  value={dv.crop.mode === "auto_cuda" ? "auto_hw" : dv.crop.mode}
+                                  onChange={(e) => {
+                                    const m = e.target.value;
+                                    updateAdvanced(
+                                      {
+                                        ...dv,
+                                        crop:
+                                          m === "manual"
+                                            ? {
+                                                mode: "manual",
+                                                top: 0,
+                                                bottom: 0,
+                                                left: 0,
+                                                right: 0,
+                                              }
+                                            : m === "auto_hw"
+                                              ? { mode: "auto_hw" }
+                                              : { mode: "none" },
+                                      },
+                                      h10p
+                                    );
+                                  }}
+                                >
+                                  <option value="none">{t("prop.crop.none")}</option>
+                                  <option value="auto_hw">{t("prop.crop.autoHw")}</option>
+                                  <option value="manual">{t("prop.crop.manual")}</option>
+                                </select>
+                                <button
+                                  className="btn btn-sm"
+                                  disabled={isBusy}
+                                  onClick={handleAutoCrop}
+                                  title={t("prop.detectBlackBarsTooltip")}
+                                >
+                                  <Scan size={13} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {dv.crop.mode === "manual" && (
+                              <div className="prop-grid-4">
+                                {(["top", "bottom", "left", "right"] as const).map((side) => (
+                                  <div key={side}>
+                                    <div className="prop-label" style={{ marginBottom: 2 }}>
+                                      {side.toUpperCase()}
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      style={{ width: "100%" }}
+                                      value={dv.crop.mode === "manual" ? dv.crop[side] : 0}
+                                      onChange={(e) => {
+                                        if (dv.crop.mode !== "manual") return;
+                                        updateAdvanced(
+                                          {
+                                            ...dv,
+                                            crop: {
+                                              ...dv.crop,
+                                              [side]: Math.max(
+                                                0,
+                                                Number.parseInt(e.target.value, 10) || 0
+                                              ),
+                                            },
+                                          },
+                                          h10p
+                                        );
+                                      }}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            <label className="prop-inline">
+                              <input
+                                type="checkbox"
+                                checked={dv.use_vs_resizer ?? true}
+                                onChange={(e) =>
+                                  updateAdvanced(
+                                    { ...dv, use_vs_resizer: e.target.checked },
+                                    h10p
+                                  )
+                                }
+                              />
+                              <span>{t("prop.fel.useVsResizer")}</span>
+                            </label>
+                          </>
+                        )}
+                      </>
+                    )}
+
+                    {dv.dv_op === "inject_rpu" && (
+                      <>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.rpuSource")}</label>
+                          <select
+                            value={dv.rpu_input_index}
+                            onChange={(e) =>
+                              updateAdvanced(
+                                {
+                                  ...dv,
+                                  rpu_input_index: Number.parseInt(e.target.value, 10) || 0,
+                                },
+                                h10p
+                              )
+                            }
+                          >
+                            {sources.map((s, idx) => (
+                              <option key={s.uid} value={idx}>
+                                #{idx} — {s.path.split(/[\\/]/).pop()}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {renderCropControls(
+                          Boolean(dv.crop_rpu),
+                          dv.explicit_crop,
+                          (patch) => updateAdvanced({ ...dv, ...patch }, h10p)
+                        )}
+                      </>
+                    )}
+
+                    {dv.dv_op === "mux_external_el" && (
+                      <>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.hdr.elSource")}</label>
+                          <select
+                            value={dv.el_input_index}
+                            onChange={(e) =>
+                              updateAdvanced(
+                                {
+                                  ...dv,
+                                  el_input_index: Number.parseInt(e.target.value, 10) || 0,
+                                },
+                                h10p
+                              )
+                            }
+                          >
+                            {sources.map((s, idx) => (
+                              <option key={s.uid} value={idx}>
+                                #{idx} — {s.path.split(/[\\/]/).pop()}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <label className="prop-inline">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(dv.discard_el)}
+                            onChange={(e) =>
+                              updateAdvanced({ ...dv, discard_el: e.target.checked }, h10p)
+                            }
+                          />
+                          <span>{t("prop.hdr.discardElRpuOnly")}</span>
+                        </label>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Sub-group B: HDR10+ */}
+                  <div className="hdr-subgroup">
+                    <div className="hdr-subgroup-title">{t("prop.hdr.hdr10pGroupTitle")}</div>
+                    <div className="prop-row">
+                      <label className="prop-label">{t("prop.hdr.hdr10pAction")}</label>
+                      <select
+                        value={h10p.hdr10p_op}
+                        onChange={(e) => {
+                          const mode = e.target.value;
+                          if (mode === "convert_to_dv81") {
+                            updateAdvanced(
+                              { dv_op: "keep" },
+                              {
+                                hdr10p_op: "convert_to_dv81",
+                                peak_source: "histogram",
+                                drop_hdr10_plus_after: false,
+                              }
+                            );
+                          } else if (mode === "strip") {
+                            updateAdvanced(dv, { hdr10p_op: "strip" });
+                          } else if (mode === "inject_json") {
+                            updateAdvanced(dv, {
+                              hdr10p_op: "inject_json",
+                              json_input_index: sources.length > 1 ? defaultJsonIdx || 1 : 0,
+                            });
+                          } else {
+                            updateAdvanced(dv, { hdr10p_op: "keep" });
+                          }
+                        }}
+                      >
+                        <option value="keep">{t("prop.hdr.keepOriginal")}</option>
+                        <option value="strip">{t("prop.hdr.hdr10pStrip")}</option>
+                        <option value="inject_json">{t("prop.action.injectHdr10Plus")}</option>
+                        <option value="convert_to_dv81">{t("prop.action.hdr10PlusToDv81")}</option>
+                      </select>
+                    </div>
+
+                    {h10p.hdr10p_op === "inject_json" && (
                       <div className="prop-row">
-                        <label className="prop-label">{t("prop.rpuSource")}</label>
+                        <label className="prop-label">{t("prop.hdr10PlusJsonSource")}</label>
                         <select
-                          value={action.rpu_input_index}
+                          value={h10p.json_input_index}
                           onChange={(e) =>
-                            updateAction({
-                              ...action,
-                              rpu_input_index: Number.parseInt(e.target.value, 10) || 0,
+                            updateAdvanced(dv, {
+                              ...h10p,
+                              json_input_index: Number.parseInt(e.target.value, 10) || 0,
                             })
                           }
                         >
@@ -582,357 +1270,67 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                       </div>
                     )}
 
-                    <label className="prop-inline">
-                      <input
-                        type="checkbox"
-                        checked={action.crop_rpu}
-                        onChange={(e) =>
-                          updateAction({ ...action, crop_rpu: e.target.checked })
-                        }
-                      />
-                      <span>{t("prop.cropRpuL5")}</span>
-                    </label>
-
-                    <div className="prop-inline" style={{ justifyContent: "space-between" }}>
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={action.explicit_crop != null}
-                          onChange={(e) =>
-                            updateAction({
-                              ...action,
-                              explicit_crop: e.target.checked
-                                ? { top: 0, bottom: 0, left: 0, right: 0 }
-                                : null,
-                            })
-                          }
-                        />
-                        <span>{t("prop.explicitCropL5")}</span>
-                      </label>
-                      <button
-                        className="btn btn-sm"
-                        disabled={isBusy}
-                        onClick={handleAutoCrop}
-                        title={t("prop.detectBlackBarsTooltip")}
-                      >
-                        <Scan size={13} />
-                        <span>{t("prop.detectBlackBarsCuda")}</span>
-                      </button>
-                    </div>
-
-                    {action.explicit_crop && (
-                      <div className="prop-grid-4">
-                        {(["top", "bottom", "left", "right"] as const).map((side) => (
-                          <div key={side}>
-                            <div className="prop-label" style={{ marginBottom: 2 }}>
-                              {side.toUpperCase()}
-                            </div>
-                            <input
-                              type="number"
-                              min={0}
-                              style={{ width: "100%" }}
-                              value={action.explicit_crop?.[side] ?? 0}
-                              onChange={(e) =>
-                                updateAction({
-                                  ...action,
-                                  explicit_crop: {
-                                    top: action.explicit_crop?.top ?? 0,
-                                    bottom: action.explicit_crop?.bottom ?? 0,
-                                    left: action.explicit_crop?.left ?? 0,
-                                    right: action.explicit_crop?.right ?? 0,
-                                    [side]: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
-                                  },
-                                })
-                              }
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {action.mode === "convert_dv7_to81" &&
-                      track.details.type === "video" &&
-                      track.details.hdr.dolby_vision?.profile === "profile7" && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                          <button
-                            className="btn btn-sm"
-                            disabled={isBusy || felCheckBusy}
-                            onClick={async () => {
-                              const srcPath = sources[selectedRow.sourceInputIndex]?.path;
-                              if (!srcPath) return;
-                              setFelCheckBusy(true);
-                              setFelCheckError(null);
-                              try {
-                                const res = await ipcApi.inspectDvFel(srcPath, false, false);
-                                setFelCheckResult(res);
-                              } catch (err) {
-                                setFelCheckError(err instanceof Error ? err.message : String(err));
-                              } finally {
-                                setFelCheckBusy(false);
-                              }
-                            }}
+                    {h10p.hdr10p_op === "convert_to_dv81" && (
+                      <>
+                        <div className="prop-row">
+                          <label className="prop-label">{t("prop.hdr.peakSource")}</label>
+                          <select
+                            value={h10p.peak_source ?? "histogram"}
+                            onChange={(e) =>
+                              updateAdvanced(dv, {
+                                ...h10p,
+                                peak_source: e.target.value as Hdr10PlusPeakSource,
+                              })
+                            }
                           >
-                            <ShieldAlert size={13} />
-                            <span>
-                              {felCheckBusy ? t("info.felChecking") : t("info.checkComplexFel")}
-                            </span>
-                          </button>
-                          {felCheckError && <div className="alert-box warn">{felCheckError}</div>}
-                          {felCheckResult &&
-                            felCheckResult.classification === "complex_fel" && (
-                              <div className="alert-box warn">
-                                <div style={{ fontSize: 12 }}>{felCheckResult.summary}</div>
-                                <button
-                                  className="btn btn-sm btn-primary"
-                                  style={{ marginTop: 6 }}
-                                  onClick={() => {
-                                    const { backend, gpuDeviceId } =
-                                      getPreferredFelBakeBackend(hardware);
-                                    updateAction({
-                                      op: "process_hdr",
-                                      mode: "bake_dv7_fel_to81",
-                                      backend,
-                                      gpu_device_id: gpuDeviceId,
-                                      quality: 18,
-                                      preset: getDefaultFelBakePreset(backend),
-                                      crop: { mode: "auto_hw" },
-                                      use_vs_resizer: true,
-                                    });
-                                  }}
-                                >
-                                  <span>{t("prop.fel.switchToBake")}</span>
-                                </button>
-                              </div>
-                            )}
-                          {felCheckResult &&
-                            felCheckResult.classification !== "complex_fel" && (
-                              <div className="alert-box ok" style={{ fontSize: 12 }}>
-                                {felCheckResult.summary}
-                              </div>
-                            )}
-                        </div>
-                      )}
-                  </>
-                )}
-
-                {action.mode === "bake_dv7_fel_to81" && (
-                  <>
-                    <div className="prop-row">
-                      <label className="prop-label">{t("prop.fel.backend")}</label>
-                      <select
-                        value={action.backend}
-                        onChange={(e) => {
-                          const nextBe = e.target.value as FelBakeEncoderBackend;
-                          const matchingGpu =
-                            nextBe === "x265"
-                              ? null
-                              : hardware?.gpus?.find(
-                                  (g) =>
-                                    g.vendor ===
-                                    (nextBe === "nv_enc_c"
-                                      ? "nvidia"
-                                      : nextBe === "qsv_enc_c"
-                                        ? "intel"
-                                        : "amd")
-                                )?.device_id ?? null;
-                          updateAction({
-                            ...action,
-                            backend: nextBe,
-                            gpu_device_id: matchingGpu,
-                            preset: getDefaultFelBakePreset(nextBe),
-                          });
-                        }}
-                      >
-                        <option value="nv_enc_c">
-                          NVEncC64 (NVIDIA){hardware?.nvencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="qsv_enc_c">
-                          QSVEncC64 (Intel){hardware?.qsvencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="vce_enc_c">
-                          VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="x265">libx265 (CPU)</option>
-                      </select>
-                    </div>
-
-                    <div className="prop-grid-2">
-                      <div className="prop-row">
-                        <label className="prop-label">{t("prop.fel.quality")}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={51}
-                          step={0.5}
-                          value={action.quality}
-                          onChange={(e) =>
-                            updateAction({
-                              ...action,
-                              quality: Math.max(0, Math.min(51, Number.parseFloat(e.target.value) || 18)),
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="prop-row">
-                        <label className="prop-label">{t("prop.fel.preset")}</label>
-                        <select
-                          value={action.preset ?? getDefaultFelBakePreset(action.backend)}
-                          onChange={(e) => updateAction({ ...action, preset: e.target.value })}
-                        >
-                          {getFelBakePresets(action.backend).map((p) => (
-                            <option key={p} value={p}>
-                              {p}
+                            <option value="histogram">{t("prop.hdr.peakHistogram")}</option>
+                            <option value="histogram99">{t("prop.hdr.peakHistogram99")}</option>
+                            <option value="max_scl">{t("prop.hdr.peakMaxScl")}</option>
+                            <option value="max_scl_luminance">
+                              {t("prop.hdr.peakMaxSclLum")}
                             </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="prop-row">
-                      <label className="prop-label">{t("prop.blackBarCrop")}</label>
-                      <div className="prop-inline">
-                        <select
-                          style={{ flex: 1 }}
-                          value={action.crop.mode === "auto_cuda" ? "auto_hw" : action.crop.mode}
-                          onChange={(e) => {
-                            const m = e.target.value;
-                            updateAction({
-                              ...action,
-                              crop:
-                                m === "manual"
-                                  ? { mode: "manual", top: 0, bottom: 0, left: 0, right: 0 }
-                                  : m === "auto_hw"
-                                    ? { mode: "auto_hw" }
-                                    : { mode: "none" },
-                            });
-                          }}
-                        >
-                          <option value="none">{t("prop.crop.none")}</option>
-                          <option value="auto_hw">{t("prop.crop.autoHw")}</option>
-                          <option value="manual">{t("prop.crop.manual")}</option>
-                        </select>
-                        <button
-                          className="btn btn-sm"
-                          disabled={isBusy}
-                          onClick={handleAutoCrop}
-                          title={t("prop.detectBlackBarsTooltip")}
-                        >
-                          <Scan size={13} />
-                        </button>
-                      </div>
-                    </div>
-
-                    {action.crop.mode === "manual" && (
-                      <div className="prop-grid-4">
-                        {(["top", "bottom", "left", "right"] as const).map((side) => (
-                          <div key={side}>
-                            <div className="prop-label" style={{ marginBottom: 2 }}>
-                              {side.toUpperCase()}
-                            </div>
-                            <input
-                              type="number"
-                              min={0}
-                              style={{ width: "100%" }}
-                              value={action.crop.mode === "manual" ? action.crop[side] : 0}
-                              onChange={(e) => {
-                                if (action.crop.mode !== "manual") return;
-                                updateAction({
-                                  ...action,
-                                  crop: {
-                                    ...action.crop,
-                                    [side]: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
-                                  },
-                                });
-                              }}
-                            />
-                          </div>
-                        ))}
-                      </div>
+                          </select>
+                        </div>
+                        <label className="prop-inline">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(h10p.drop_hdr10_plus_after)}
+                            onChange={(e) =>
+                              updateAdvanced(dv, {
+                                ...h10p,
+                                drop_hdr10_plus_after: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>{t("prop.hdr.dropHdr10pAfter")}</span>
+                        </label>
+                      </>
                     )}
-
-                    <label className="prop-inline">
-                      <input
-                        type="checkbox"
-                        checked={action.use_vs_resizer}
-                        onChange={(e) =>
-                          updateAction({ ...action, use_vs_resizer: e.target.checked })
-                        }
-                      />
-                      <span>{t("prop.fel.useVsResizer")}</span>
-                    </label>
-                  </>
-                )}
-
-                {action.mode === "inject_hdr10_plus" && (
-                  <div className="prop-row">
-                    <label className="prop-label">{t("prop.hdr10PlusJsonSource")}</label>
-                    <select
-                      value={action.json_input_index}
-                      onChange={(e) =>
-                        updateAction({
-                          ...action,
-                          json_input_index: Number.parseInt(e.target.value, 10) || 0,
-                        })
-                      }
-                    >
-                      {sources.map((s, idx) => (
-                        <option key={s.uid} value={idx}>
-                          #{idx} — {s.path.split(/[\\/]/).pop()}
-                        </option>
-                      ))}
-                    </select>
                   </div>
-                )}
 
-                {action.mode === "extract_rpu_only" && (
-                  <>
-                    <label className="prop-inline">
-                      <input
-                        type="checkbox"
-                        checked={action.convert_to_81}
-                        onChange={(e) =>
-                          updateAction({ ...action, convert_to_81: e.target.checked })
-                        }
-                      />
-                      <span>{t("prop.convertRpuTo81")}</span>
-                    </label>
-                    <label className="prop-inline">
-                      <input
-                        type="checkbox"
-                        checked={action.crop_rpu}
-                        onChange={(e) =>
-                          updateAction({ ...action, crop_rpu: e.target.checked })
-                        }
-                      />
-                      <span>{t("prop.zeroCropL5")}</span>
-                    </label>
-                  </>
-                )}
-
-                {action.mode === "demux_dv_layers" && (
-                  <label className="prop-inline">
-                    <input
-                      type="checkbox"
-                      checked={action.include_el}
-                      onChange={(e) =>
-                        updateAction({ ...action, include_el: e.target.checked })
-                      }
-                    />
-                    <span>{t("prop.includeEl")}</span>
-                  </label>
-                )}
-
-                {(action.mode === "strip_dolby_vision_to_hdr10" ||
-                  action.mode === "strip_hdr10_plus" ||
-                  action.mode === "convert_hdr10_plus_to_dv81") && (
-                  <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
-                    {t("prop.losslessRamPipeNote")}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+                  {/* Contextual notes */}
+                  {dv.dv_op === "keep" && h10p.hdr10p_op === "keep" && (
+                    <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+                      {t("prop.hdr.noopHint")}
+                    </div>
+                  )}
+                  {dv.dv_op !== "keep" && h10p.hdr10p_op === "strip" && (
+                    <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                      {t("prop.hdr.combinedSinglePassNote")}
+                    </div>
+                  )}
+                  {(dv.dv_op === "strip" ||
+                    (dv.dv_op === "convert_profile" && !dv.explicit_crop) ||
+                    (dv.dv_op === "keep" && h10p.hdr10p_op === "strip")) && (
+                    <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                      {t("prop.losslessRamPipeNote")}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Section 4: GPU Video Transcoding */}
         {action.op === "transcode_video" && (

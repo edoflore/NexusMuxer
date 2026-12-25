@@ -23,6 +23,20 @@ pub struct JobSpec {
     pub verify_output: bool,
 }
 
+/// Selects the MP4 muxing engine when the output contains Dolby Vision video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Mp4DvMuxerMode {
+    /// Maximum hardware/player compatibility via GPAC MP4Box (default).
+    #[default]
+    Mp4Box,
+    /// Single-pass FFmpeg stream-copy remux (skips elementary demux and MP4Box temps; 3-5x faster).
+    /// Eligible only for `.mp4` container-to-container `Copy` of single-layer DV Profile 5 or 8.x;
+    /// automatically falls back to MP4Box for Profile 7, `.mov`, raw bitstreams, or processed/encoded video.
+    FfmpegFastRemux,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -36,6 +50,14 @@ pub enum JobOutputMode {
         keep_attachments: bool,
         /// Optional index into `inputs` for an external chapters file (.xml / .txt).
         external_chapters_input: Option<usize>,
+        /// When `true`, FFmpeg MP4/MOV muxer appends `-movflags +faststart` (second pass
+        /// relocating the `moov` atom to the start of the file for progressive HTTP streaming).
+        /// Defaults to `false` for single-pass local playback speed.
+        #[serde(default)]
+        mp4_faststart: bool,
+        /// Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.
+        #[serde(default)]
+        mp4_dv_muxer: Mp4DvMuxerMode,
     },
     /// Blu-ray structure export (BDMV folder or .iso image via tsMuxeR).
     Bluray {

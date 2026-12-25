@@ -28,6 +28,10 @@ import type {
   RpuStudioEditSpec,
   ThemePreference,
   ToolchainStatus,
+  UpdateCheckResult,
+  UpdateInstallResult,
+  UpdateProgressEvent,
+  UpdateReleaseInfo,
   ValidationReport,
 } from "../types/ipc";
 
@@ -49,10 +53,25 @@ async function ipcCall<TType extends keyof IpcDataByType>(
 export const ipcApi = {
   getAppMeta: () => invoke<AppMeta>("get_app_meta"),
   getAppSettings: () => invoke<AppSettings>("get_app_settings"),
-  saveAppSettings: (settings: { language?: string; theme?: ThemePreference } | string) =>
+  saveAppSettings: (
+    settings:
+      | {
+          language?: string;
+          theme?: ThemePreference;
+          auto_check_updates?: boolean;
+          skipped_update_version?: string;
+        }
+      | string
+  ) =>
     invoke<AppSettings>("save_app_settings", {
       settings: typeof settings === "string" ? { language: settings } : settings,
     }),
+  checkForUpdates: (manual = false) =>
+    invoke<UpdateCheckResult>("check_for_updates", { manual }),
+  downloadAndInstallUpdate: (release: UpdateReleaseInfo) =>
+    invoke<UpdateInstallResult>("download_and_install_update", { release }),
+  cancelUpdateDownload: () => invoke<void>("cancel_update_download"),
+  openReleaseUrl: (url: string) => invoke<void>("open_release_url", { url }),
   setTaskbarProgress: (
     status: "none" | "normal" | "indeterminate" | "paused" | "error",
     progress?: number
@@ -253,6 +272,8 @@ export const ipcApi = {
     listen<AnalysisProgressEvent>("nexusmuxer://analysis-progress", (event) => cb(event.payload)),
   onDaemonStatus: (cb: (status: DaemonStatusEvent) => void): Promise<UnlistenFn> =>
     listen<DaemonStatusEvent>("nexusmuxer://daemon-status", (event) => cb(event.payload)),
+  onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>("nexusmuxer://update-progress", (event) => cb(event.payload)),
 };
 
 export type { ToolchainStatus, HardwareCapabilities };

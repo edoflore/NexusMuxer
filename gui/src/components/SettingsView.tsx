@@ -1,15 +1,49 @@
 import React, { useState } from "react";
-import { Check, Globe, Monitor, Moon, Palette, Sun } from "lucide-react";
+import {
+  Check,
+  Download,
+  Globe,
+  Loader2,
+  Monitor,
+  Moon,
+  Palette,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  WifiOff,
+} from "lucide-react";
 import { LOCALE_METAS, useI18n, type Locale } from "../i18n";
 import { useTheme } from "../theme";
-import type { ThemePreference } from "../types/ipc";
+import type { ThemePreference, UpdateReleaseInfo } from "../types/ipc";
 import { extractErrorMessage } from "../utils/format";
 
 interface SettingsViewProps {
+  currentVersion: string;
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
+  checkingUpdates: boolean;
+  availableUpdate: UpdateReleaseInfo | null;
+  lastUpdateStatus: string | null;
+  onToggleAutoCheckUpdates: (enabled: boolean) => Promise<void>;
+  onClearSkippedVersion: () => Promise<void>;
+  onManualCheckUpdates: () => Promise<void>;
+  onOpenUpdateModal: () => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  currentVersion,
+  autoCheckUpdates,
+  skippedUpdateVersion,
+  checkingUpdates,
+  availableUpdate,
+  lastUpdateStatus,
+  onToggleAutoCheckUpdates,
+  onClearSkippedVersion,
+  onManualCheckUpdates,
+  onOpenUpdateModal,
+  onNotify,
+}) => {
   const { locale, settingsPath, setLocale, t, tFor } = useI18n();
   const { preference: themePref, systemTheme, setTheme } = useTheme();
   const [saving, setSaving] = useState(false);
@@ -170,6 +204,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify }) => {
               </span>
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="panel-box">
+        <div className="panel-header">
+          <div className="prop-inline" style={{ gap: 6 }}>
+            {autoCheckUpdates ? <ShieldCheck size={14} /> : <WifiOff size={14} />}
+            <span>{t("settings.updatesSection")}</span>
+          </div>
+          <span className={`badge ${autoCheckUpdates ? "badge-hdr" : "badge-info"}`}>
+            {autoCheckUpdates
+              ? t("settings.updates.badgeEnabled")
+              : t("settings.updates.badgeOffline")}
+          </span>
+        </div>
+        <div className="prop-section-body" style={{ gap: 10 }}>
+          <label className="update-toggle-card">
+            <input
+              type="checkbox"
+              checked={autoCheckUpdates}
+              onChange={(e) => void onToggleAutoCheckUpdates(e.target.checked)}
+            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <strong style={{ fontSize: 12.5 }}>
+                {t("settings.updates.autoCheckLabel")}
+              </strong>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                {t("settings.updates.autoCheckDesc")}
+              </span>
+            </div>
+          </label>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <div style={{ fontSize: 12 }}>
+                {t("settings.updates.currentVersion")}{" "}
+                <strong className="mono">v{currentVersion}</strong>
+                {lastUpdateStatus && (
+                  <span style={{ color: "var(--text-secondary)", marginLeft: 8 }}>
+                    • {lastUpdateStatus}
+                  </span>
+                )}
+              </div>
+              {skippedUpdateVersion && (
+                <div className="prop-inline" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  <span>
+                    {t("settings.updates.skippedLabel", { version: skippedUpdateVersion })}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void onClearSkippedVersion()}
+                  >
+                    {t("settings.updates.clearSkipped")}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="prop-inline" style={{ gap: 6 }}>
+              {availableUpdate && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={onOpenUpdateModal}
+                >
+                  <Download size={14} />
+                  <span>
+                    {t("menu.updateAvailablePill", { version: availableUpdate.version })}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={checkingUpdates}
+                onClick={() => void onManualCheckUpdates()}
+              >
+                {checkingUpdates ? (
+                  <Loader2 size={14} className="icon-spin" />
+                ) : (
+                  <RefreshCw size={14} />
+                )}
+                <span>
+                  {checkingUpdates
+                    ? t("settings.updates.checking")
+                    : t("settings.updates.checkNow")}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

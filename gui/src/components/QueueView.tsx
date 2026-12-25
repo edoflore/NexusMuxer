@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -52,6 +52,22 @@ interface QueueViewProps {
 
 const SHOW_LOGS_STORAGE_KEY = "nexusmuxer.queue.showLogs";
 
+let measureCanvasCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureUiTextPx(text: string, bold = false): number {
+  if (measureCanvasCtx === undefined) {
+    measureCanvasCtx =
+      typeof document !== "undefined"
+        ? document.createElement("canvas").getContext("2d")
+        : null;
+  }
+  if (!measureCanvasCtx) {
+    return Math.ceil(text.length * (bold ? 7.2 : 6.6));
+  }
+  measureCanvasCtx.font = `${bold ? 600 : 400} ${bold ? 12 : 11.5}px 'Segoe UI', system-ui, sans-serif`;
+  return Math.ceil(measureCanvasCtx.measureText(text).width);
+}
+
 function readShowLogsPref(): boolean {
   try {
     const raw = localStorage.getItem(SHOW_LOGS_STORAGE_KEY);
@@ -79,6 +95,41 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const hasRunningJobs = jobs.some((j) => j.status === "running");
+  const cancelLabel = t("common.cancel");
+  const actionsHeaderLabel = t("queue.col.actions");
+  const actionsColWidth = useMemo(() => {
+    const iconBtnW = 30;
+    const cancelBtnW = 37 + measureUiTextPx(cancelLabel, false);
+    const gapW = 5;
+    const cellPadX = 16;
+    let maxRowButtonsW = 0;
+
+    for (const job of jobs) {
+      let rowW = 0;
+      let count = 0;
+      if (job.status === "queued") {
+        rowW += iconBtnW;
+        count += 1;
+      }
+      if (job.status === "queued" || job.status === "running") {
+        rowW += cancelBtnW;
+        count += 1;
+      }
+      if (job.output_path) {
+        rowW += iconBtnW;
+        count += 1;
+      }
+      if (count > 1) {
+        rowW += gapW * (count - 1);
+      }
+      if (rowW > maxRowButtonsW) {
+        maxRowButtonsW = rowW;
+      }
+    }
+
+    const headerMinW = measureUiTextPx(actionsHeaderLabel, true) + cellPadX + 4;
+    return Math.max(headerMinW, maxRowButtonsW + cellPadX, 54);
+  }, [jobs, cancelLabel, actionsHeaderLabel]);
 
   useEffect(() => {
     if (!hasRunningJobs) return;
@@ -412,7 +463,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
       </div>
 
       <div className="panel-box" style={{ flex: showLogs ? "1 1 55%" : "1 1 100%" }}>
-        <div className="table-scroll">
+        <div className="table-scroll queue-table-scroll">
           {jobs.length === 0 ? (
             <div className="empty-drop-hint">{t("queue.emptyHint")}</div>
           ) : (
@@ -422,9 +473,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
                 <col style={{ width: 98 }} />
                 <col style={{ width: 156 }} />
                 <col style={{ width: 80 }} />
-                <col style={{ width: 58 }} />
                 <col />
-                <col style={{ width: 112 }} />
+                <col style={{ width: actionsColWidth }} />
               </colgroup>
               <thead>
                 <tr>
@@ -432,9 +482,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
                   <th>{t("queue.col.status")}</th>
                   <th>{t("queue.col.progress")}</th>
                   <th>{t("queue.col.duration")}</th>
-                  <th>{t("queue.col.nodes")}</th>
                   <th>{t("queue.col.activeNode")}</th>
-                  <th>{t("queue.col.actions")}</th>
+                  <th className="queue-col-actions">{t("queue.col.actions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -513,9 +562,6 @@ export const QueueView: React.FC<QueueViewProps> = ({
                       <td className="mono" style={{ whiteSpace: "nowrap" }}>
                         {formatJobDuration(job)}
                       </td>
-                      <td className="mono">
-                        {job.completed_nodes}/{job.total_nodes}
-                      </td>
                       <td className="queue-col-telemetry">
                         {!isExpanded ? (
                           <div className="queue-telemetry-collapsed">
@@ -565,7 +611,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                           </div>
                         )}
                       </td>
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td className="queue-col-actions" onClick={(e) => e.stopPropagation()}>
                         <div className="prop-inline">
                           {job.status === "queued" && (
                             <button

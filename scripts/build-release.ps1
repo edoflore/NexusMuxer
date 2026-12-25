@@ -16,7 +16,7 @@ param(
     [switch]$PackageOnly,
     [switch]$KeepStaging,
     [switch]$KeepOldReleases,
-    [switch]$CleanTargets,
+    [switch]$KeepTargets,
     [string]$SignCertPfx = "",
     [string]$SignCertPassword = "",
     [string]$SignCertThumbprint = "",
@@ -547,7 +547,7 @@ Directories:
         }
     }
 
-    # 10. Clean temporary staging directory, superseded releases, and (optionally) Cargo targets
+    # 10. Clean temporary staging directory, superseded releases, and Cargo targets
     if (-not $KeepOldReleases -and $Artifacts.Count -gt 0 -and (Test-Path -LiteralPath $DistDir)) {
         $KeepNames = @(
             "NexusMuxer-v$AppVersion.exe",
@@ -572,14 +572,20 @@ Directories:
         Remove-Item -LiteralPath $StagingDir -Recurse -Force
     }
 
-    if ($CleanTargets) {
-        Write-Step "Cleaning Cargo target directories (-CleanTargets)"
-        & cargo clean
-        if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (root) exited with $LASTEXITCODE" }
+    if (-not $KeepTargets -and -not $PackageOnly) {
+        $RootTargetDir = Join-Path $RootDir "target"
         $GuiManifest = Join-Path $GuiDir "src-tauri\Cargo.toml"
-        if (Test-Path -LiteralPath $GuiManifest) {
-            & cargo clean --manifest-path $GuiManifest
-            if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (gui) exited with $LASTEXITCODE" }
+        $GuiTargetDir = Join-Path $GuiDir "src-tauri\target"
+        if ((Test-Path -LiteralPath $RootTargetDir) -or (Test-Path -LiteralPath $GuiTargetDir)) {
+            Write-Step "Cleaning Cargo target directories (pass -KeepTargets to retain build caches)"
+            if (Test-Path -LiteralPath $RootTargetDir) {
+                & cargo clean
+                if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (root) exited with $LASTEXITCODE" }
+            }
+            if ((Test-Path -LiteralPath $GuiManifest) -and (Test-Path -LiteralPath $GuiTargetDir)) {
+                & cargo clean --manifest-path $GuiManifest
+                if ($LASTEXITCODE -ne 0) { Write-Warning "cargo clean (gui) exited with $LASTEXITCODE" }
+            }
         }
     }
 

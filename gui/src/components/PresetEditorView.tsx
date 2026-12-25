@@ -15,6 +15,7 @@ import type {
   FelBakeEncoderBackend,
   HardwareCapabilities,
   Hdr10PlusPeakSource,
+  Mp4DvMuxerMode,
   PresetInfo,
   TargetAudioCodec,
   TargetSubtitleFormat,
@@ -124,6 +125,8 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
     demux_extract_bl: false,
     demux_extract_el: false,
     demux_extract_hdr10_plus: false,
+    mp4_faststart: false,
+    mp4_dv_muxer: "mp4_box",
   });
 
   const [draft, setDraft] = useState<CustomPresetSpec>(() => createEmptyCustomPreset());
@@ -349,6 +352,41 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                 </div>
               )}
             </div>
+
+            {!draft.is_demux &&
+              (draft.target_container === "mp4" || draft.target_container === "mov") && (
+                <div className="prop-grid-2" style={{ marginTop: 6 }}>
+                  {draft.target_container === "mp4" && (
+                    <div className="prop-row" title={t("mux.mp4DvMuxerTooltip")}>
+                      <label className="prop-label">{t("mux.mp4DvMuxer")}</label>
+                      <select
+                        value={draft.mp4_dv_muxer ?? "mp4_box"}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            mp4_dv_muxer: e.target.value as Mp4DvMuxerMode,
+                          })
+                        }
+                      >
+                        <option value="mp4_box">{t("mux.mp4DvMuxer.mp4Box")}</option>
+                        <option value="ffmpeg_fast_remux">
+                          {t("mux.mp4DvMuxer.ffmpegFastRemux")}
+                        </option>
+                      </select>
+                    </div>
+                  )}
+                  <label className="prop-inline" title={t("mux.mp4FaststartTooltip")}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.mp4_faststart)}
+                      onChange={(e) =>
+                        setDraft({ ...draft, mp4_faststart: e.target.checked })
+                      }
+                    />
+                    <span>{t("mux.mp4Faststart")}</span>
+                  </label>
+                </div>
+              )}
 
             {/* Video Rule */}
             <div className="prop-section">

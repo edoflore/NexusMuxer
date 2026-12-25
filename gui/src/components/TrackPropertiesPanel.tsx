@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Scan, ShieldAlert } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
+import { ThemedCombobox, type ComboboxOption } from "./ThemedCombobox";
 import {
   toAdvancedHdrPair,
   type AutoCropResult,
@@ -47,6 +48,19 @@ import {
   isKnownOcrLanguageCode,
   normalizeOcrLanguageCode,
 } from "../utils/ocrLanguages";
+
+const ISO_LANGUAGE_OPTIONS: readonly ComboboxOption[] = [
+  { value: "ita", label: "Italian" },
+  { value: "eng", label: "English" },
+  { value: "spa", label: "Spanish" },
+  { value: "fra", label: "French" },
+  { value: "por", label: "Portuguese" },
+  { value: "zho", label: "Chinese" },
+  { value: "deu", label: "German" },
+  { value: "rus", label: "Russian" },
+  { value: "jpn", label: "Japanese" },
+  { value: "und", label: "Undetermined" },
+];
 
 interface TrackPropertiesPanelProps {
   outputMode: "mux" | "demux" | "bluray";
@@ -477,29 +491,17 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
 
               <div className="prop-row">
                 <label className="prop-label">{t("prop.languageIso")}</label>
-                <input
-                  type="text"
-                  list="nexmux-lang-codes"
+                <ThemedCombobox
                   value={operation.override_language ?? ""}
                   placeholder={track.language ?? t("prop.noChangePlaceholder")}
-                  onChange={(e) =>
+                  clearLabel={track.language ?? t("prop.noChangePlaceholder")}
+                  options={ISO_LANGUAGE_OPTIONS}
+                  onChange={(next) =>
                     updateOperation({
-                      override_language: e.target.value ? e.target.value : null,
+                      override_language: next.trim() ? next : null,
                     })
                   }
                 />
-                <datalist id="nexmux-lang-codes">
-                  <option value="ita">ita</option>
-                  <option value="eng">eng</option>
-                  <option value="spa">spa</option>
-                  <option value="fra">fra</option>
-                  <option value="por">por</option>
-                  <option value="zho">zho</option>
-                  <option value="deu">deu</option>
-                  <option value="rus">rus</option>
-                  <option value="jpn">jpn</option>
-                  <option value="und">und</option>
-                </datalist>
               </div>
 
               {track.kind !== "chapters" && (

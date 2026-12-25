@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.3.0
+# NexusMuxer (NexMux) v1.4.0
 
 **NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
 
@@ -10,8 +10,8 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 
 Pre-built Windows x64 binaries are available on the [Releases page](https://github.com/edoflore/nexusmuxer/releases/latest):
 
-- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.3.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
-- **Portable (`.zip`):** `NexusMuxer-v1.3.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.3.0.exe` directly (no installation required).
+- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.4.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
+- **Portable (`.zip`):** `NexusMuxer-v1.4.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.4.0.exe` directly (no installation required).
 - **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
 
 ---
@@ -23,6 +23,7 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 - **Dynamic HDR & DV Workflows:** Profile 7 to 8.1 conversion, RPU/HDR10+ sidecar extraction and injection, streaming in-RAM pipe nodes (`ffmpeg | dovi_tool/hdr10plus_tool`), and hardware auto-crop.
 - **Smart MP4/MOV Remux:** Direct single-pass FFmpeg remux for standard (non-DV) MP4/MOV outputs (preserving MPEG-TS PTS/DTS/sync tables on Open-GOP 8K/4K HEVC streams) with automatic `MP4Box` routing for DV streams (`dvcC`/`dvvC`).
 - **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
+- **Fast Single-Pass MP4/DV Remux, Info Tool Tabs, Auto-Updater & UI Polish (v1.4.0):** Optional **FFmpeg Single-Pass (Fast Remux)** mode for dynamic HDR (DV) Profile 5/8.x container-to-container MP4 copy (dynamic `dvh1`/`hvc1` FourCC tagging, automatic fallback to `MP4Box` for Profile 7, `.mov`, or processed/encoded video, and mandatory post-mux `ffprobe` `dvcC`/`dvvC` + `MediaInfo` HDR verification); `-movflags +faststart` disabled by default and exposed as an optional checkbox for true single-pass local MP4/MOV remux speed; multi-tab **Info Tool** workspace matching the Multiplexer tab bar (independent MediaGraph, Auto-Crop, FEL, and HDR state per tab plus multi-file drag-and-drop) with an always-clickable single-tab `X` close button resetting to the default empty state in both Multiplexer and Info Tool; streamlined Job Queue layout (removed `Nodes` column, dynamic `Folder` column width with reserved scrollbar gutter so only `Telemetry` resizes); theme-aware ISO 639-2 language combobox; transparent installer header logo; and a **secure opt-out auto-updater** (native Windows WinHTTP TLS 1.2/1.3, strict GitHub host allowlist, manual redirect validation, mandatory `SHA256SUMS.txt` constant-time SHA-256 + `WinVerifyTrust` Authenticode verification, strict WebView CSP, and zero network activity when disabled in Settings).
 - **GPU Video FPS Conversion, FFmpeg NVENC Pre-Flight & UI Ergonomics (v1.3.0):** Target frame-rate conversion inside GPU video transcoding (common presets + custom FPS) with selectable **Keep duration** (frame resampling) or **Change duration** (1:1 frame pacing with automatic same-input audio tempo/pitch, subtitle, and chapter recalibration); live FFmpeg NVENC runtime driver/API capability probing with one-click `NVEncC64` fallback and clean raw-stream metadata; instant cancellation of in-progress Dynamic HDR / RPU analyses (`cancel_analysis` with orphan-free Win32 process cleanup); compact collapsible Job Queue rows with expandable error logs; and per-track detail/JSON copy actions in Info Tool.
 - **Streamlined DV/HDR & Demux Workflows (v1.2.0):** Composable Advanced DV & HDR track options, independent subordinate DV/HDR10+ demux tracks (RPU, BL.hevc, EL.hevc, HDR10+ JSON), smart conditional audio core extraction, automatic output collision suffixing (`_2`, `_3`, …), persistent error toasts, cached fast PNG plot export, and timeout-free long dynamic HDR analyses.
 - **Complex FEL Detection & Baking (v1.1.0):** Inspects Dolby Vision Profile 7 streams for complex Enhancement Layer brightness/reshaping data (with optional VapourSynth pixel verification) and supports automated Profile 7 → 8.1 FEL baking via `VapourSynth` + `felbaker` piped to `NVEncC64`, `QSVEncC64`, `VCEEncC64`, or `libx265`.
@@ -41,14 +42,14 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 
 | Path | Description |
 | :--- | :--- |
-| `crates/nexusmuxer-protocol` | Shared IPC protocol v1.9.0 structs & JSON Schema export |
+| `crates/nexusmuxer-protocol` | Shared IPC protocol v1.10.0 structs & JSON Schema export |
 | `crates/nexusmuxer-win32` | Native Windows primitives (Job Objects, Mutex, Named Pipe ACL, disk space) |
 | `crates/nexusmuxer-adapters` | Adapters for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
 | `packaging/` | Inno Setup 6 script, local signing certificates, and third-party license notices |
-| `schemas/` | 21 generated JSON Schemas for IPC protocol v1.9.0 |
+| `schemas/` | 21 generated JSON Schemas for IPC protocol v1.10.0 |
 | `scripts/` | Toolchain fetch, release build, brand asset, and certificate scripts |
 
 ---

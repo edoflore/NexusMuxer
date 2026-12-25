@@ -4,12 +4,13 @@ use crate::scratch::{
 };
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, DemuxSidecarKind,
-    DemuxSidecarSpec, DvConvertTargetProfile, DvProcessingMode, FelBakeEncoderBackend,
-    HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp, JobOutputMode, JobSpec,
-    MediaGraph, NodeResource, Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec,
-    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction,
-    TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
-    VideoFpsChangeMode, VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
+    DemuxSidecarSpec, DolbyVisionProfile, DvConvertTargetProfile, DvProcessingMode,
+    FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp,
+    JobOutputMode, JobSpec, MediaGraph, Mp4DvMuxerMode, NodeResource, Rational,
+    SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
+    TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
+    TrackOperation, VideoCropMode, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
+    VideoRateControl, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -248,27 +249,64 @@ fn auto_recal_audio_spec(
     }
 }
 
-/// Returns `true` when an MP4/MOV mux job outputs a Dolby Vision video stream and therefore
-/// requires GPAC `MP4Box` (`dvcC`/`dvvC` signaling). All non-DV MP4/MOV remuxes use single-pass
-/// direct `FFmpeg` stream-copy so MPEG-TS/MKV PTS, DTS, CTTS, and Open-GOP CRA sync entries are preserved.
-pub(crate) fn needs_mp4box_for_mp4(spec: &JobSpec, graphs: &[MediaGraph]) -> bool {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Mp4MuxerDecision {
+    pub use_mp4box: bool,
+    #[allow(dead_code)]
+    pub outputs_dolby_vision: bool,
+    pub ffmpeg_dv_fast_remux_active: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// Resolves whether an MP4/MOV mux job uses GPAC `MP4Box` or single-pass `FFmpeg`.
+///
+/// Non-DV MP4/MOV remuxes always use single-pass `FFmpeg` stream-copy so MPEG-TS/MKV PTS, DTS,
+/// CTTS, and Open-GOP CRA sync entries are preserved.
+///
+/// When the output contains Dolby Vision video:
+/// - `Mp4DvMuxerMode::Mp4Box` (default) always routes through `MP4Box`.
+/// - `Mp4DvMuxerMode::FfmpegFastRemux` routes through single-pass `FFmpeg` only when ALL gates
+///   pass: target container is `.mp4` (not `.mov`), action is `Copy`, source is a multi-track
+///   container (not a raw elementary bitstream), and the DV profile is single-layer Profile 5 or
+///   8.x. Otherwise it falls back automatically to `MP4Box` with a descriptive reason.
+pub(crate) fn resolve_mp4_muxer_decision(
+    spec: &JobSpec,
+    graphs: &[MediaGraph],
+) -> Mp4MuxerDecision {
+    let (target_container, mp4_dv_muxer) = match &spec.output {
+        JobOutputMode::Mux {
+            target_container: c @ (ContainerFormat::Mp4 | ContainerFormat::Mov),
+            mp4_dv_muxer,
+            ..
+        } => (*c, *mp4_dv_muxer),
+        _ => return Mp4MuxerDecision::default(),
+    };
+
+    let mut any_outputs_dv = false;
+    let mut fallback_reason: Option<String> = None;
+
     for op in &spec.track_ops {
         if matches!(op.action, TrackAction::Drop) {
             continue;
         }
-        let Some(track) = graphs
-            .get(op.source_input_index)
-            .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+        let Some(graph) = graphs.get(op.source_input_index) else {
+            continue;
+        };
+        let Some(track) = graph
+            .tracks
+            .iter()
+            .find(|t| t.index == op.source_track_index)
         else {
             continue;
         };
         if track.kind != TrackKind::Video {
             continue;
         }
-        let has_dv = matches!(
-            &track.details,
-            TrackDetails::Video(v) if v.hdr.dolby_vision.is_some()
-        );
+        let dv_profile = match &track.details {
+            TrackDetails::Video(v) => v.hdr.dolby_vision.as_ref().map(|dv| dv.profile),
+            _ => None,
+        };
+        let has_dv = dv_profile.is_some();
         let outputs_dv = match &op.action {
             TrackAction::ProcessHdr(
                 HdrProcessingOp::ConvertDv7To81 { .. }
@@ -302,11 +340,79 @@ pub(crate) fn needs_mp4box_for_mp4(spec: &JobSpec, graphs: &[MediaGraph]) -> boo
             TrackAction::Copy | TrackAction::ProcessHdr(HdrProcessingOp::StripHdr10Plus) => has_dv,
             _ => false,
         };
-        if outputs_dv {
-            return true;
+        if !outputs_dv {
+            continue;
+        }
+
+        any_outputs_dv = true;
+        if mp4_dv_muxer == Mp4DvMuxerMode::FfmpegFastRemux && fallback_reason.is_none() {
+            if target_container != ContainerFormat::Mp4 {
+                fallback_reason = Some(
+                    "FFmpeg MOV muxer does not write dvcC/dvvC boxes; falling back to MP4Box."
+                        .into(),
+                );
+            } else if !matches!(op.action, TrackAction::Copy) {
+                fallback_reason = Some(format!(
+                    "Video track #{} is processed or re-encoded to a raw elementary stream without container-level DV configuration; falling back to MP4Box to write dvcC/dvvC boxes.",
+                    track.index
+                ));
+            } else if !graph.container.is_container() {
+                fallback_reason = Some(format!(
+                    "Input #{} is a raw elementary stream without container-level DV configuration; falling back to MP4Box to write dvcC/dvvC boxes.",
+                    op.source_input_index
+                ));
+            } else if !matches!(
+                dv_profile,
+                Some(
+                    DolbyVisionProfile::Profile5
+                        | DolbyVisionProfile::Profile8_1
+                        | DolbyVisionProfile::Profile8_2
+                        | DolbyVisionProfile::Profile8_4
+                )
+            ) {
+                fallback_reason = Some(format!(
+                    "Dolby Vision {:?} on track #{} is not eligible for FFmpeg single-pass Fast Remux (supported: Profile 5 and 8.x); falling back to MP4Box.",
+                    dv_profile, track.index
+                ));
+            }
         }
     }
-    false
+
+    if !any_outputs_dv {
+        return Mp4MuxerDecision::default();
+    }
+
+    match mp4_dv_muxer {
+        Mp4DvMuxerMode::Mp4Box => Mp4MuxerDecision {
+            use_mp4box: true,
+            outputs_dolby_vision: true,
+            ffmpeg_dv_fast_remux_active: false,
+            fallback_reason: None,
+        },
+        Mp4DvMuxerMode::FfmpegFastRemux => {
+            if fallback_reason.is_none() {
+                Mp4MuxerDecision {
+                    use_mp4box: false,
+                    outputs_dolby_vision: true,
+                    ffmpeg_dv_fast_remux_active: true,
+                    fallback_reason: None,
+                }
+            } else {
+                Mp4MuxerDecision {
+                    use_mp4box: true,
+                    outputs_dolby_vision: true,
+                    ffmpeg_dv_fast_remux_active: false,
+                    fallback_reason,
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when an MP4/MOV mux job requires GPAC `MP4Box`.
+#[allow(dead_code)]
+pub(crate) fn needs_mp4box_for_mp4(spec: &JobSpec, graphs: &[MediaGraph]) -> bool {
+    resolve_mp4_muxer_decision(spec, graphs).use_mp4box
 }
 
 pub struct JobPlanner;
@@ -384,13 +490,11 @@ impl JobPlanner {
         }
 
         let is_demux_mode = matches!(spec.output, JobOutputMode::Demux { .. });
-        let use_mp4box = matches!(
-            spec.output,
-            JobOutputMode::Mux {
-                target_container: ContainerFormat::Mp4 | ContainerFormat::Mov,
-                ..
-            }
-        ) && needs_mp4box_for_mp4(spec, graphs);
+        let mp4_decision = resolve_mp4_muxer_decision(spec, graphs);
+        let use_mp4box = mp4_decision.use_mp4box;
+        if let Some(reason) = &mp4_decision.fallback_reason {
+            builder.warnings.push(reason.clone());
+        }
         let requires_elementary_for_copy = use_mp4box;
         let has_explicit_chapter_op = spec.track_ops.iter().any(|op| {
             graphs
@@ -424,6 +528,8 @@ impl JobPlanner {
                 keep_chapters,
                 keep_attachments,
                 external_chapters_input,
+                mp4_faststart,
+                mp4_dv_muxer: _,
             } => {
                 let effective_out = resolve_unique_file_path(output_path, &HashSet::new());
                 if effective_out != *output_path {
@@ -463,6 +569,8 @@ impl JobPlanner {
                                 *keep_chapters,
                                 *external_chapters_input,
                                 has_explicit_chapter_op,
+                                *mp4_faststart,
+                                mp4_decision.ffmpeg_dv_fast_remux_active,
                                 &prepared_tracks,
                             )?;
                         }
@@ -5162,9 +5270,10 @@ impl<'a> PlanBuilder<'a> {
         Ok(())
     }
 
-    /// Single-pass direct container remux for non-Dolby-Vision MP4/MOV outputs via FFmpeg.
+    /// Single-pass direct container remux for MP4/MOV outputs via FFmpeg.
     /// Avoids stripping MPEG-TS/MKV sources to raw Annex-B elementary streams, preserving
-    /// PTS/DTS/CTTS timestamps, Open-GOP CRA sync entries, and A/V sync (fixes 8K TS->MP4 playback in VLC).
+    /// PTS/DTS/CTTS timestamps, Open-GOP CRA sync entries, and A/V sync (and `dvcC`/`dvvC`
+    /// configuration boxes for eligible Dolby Vision Profile 5/8.x container-to-container copy).
     #[allow(clippy::too_many_arguments)]
     fn plan_ffmpeg_mp4_mux(
         &mut self,
@@ -5174,6 +5283,8 @@ impl<'a> PlanBuilder<'a> {
         keep_chapters: bool,
         external_chapters_input: Option<usize>,
         has_explicit_chapter_op: bool,
+        mp4_faststart: bool,
+        is_dv_fast_remux: bool,
         tracks: &[PreparedTrack],
     ) -> Result<(), PlanError> {
         let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
@@ -5365,8 +5476,27 @@ impl<'a> PlanBuilder<'a> {
                         || codec_low.contains("h.265")
                         || codec_low.contains("hev1")
                         || codec_low.contains("hvc1")
+                        || codec_low.contains("dvhe")
+                        || codec_low.contains("dvh1")
                     {
-                        codec_args.extend([format!("-tag:v:{idx}"), "hvc1".into()]);
+                        let dv_profile = src_graph
+                            .tracks
+                            .iter()
+                            .find(|t| t.index == pt.source_track_index)
+                            .and_then(|t| match &t.details {
+                                TrackDetails::Video(v) => {
+                                    v.hdr.dolby_vision.as_ref().map(|dv| dv.profile)
+                                }
+                                _ => None,
+                            });
+                        let video_tag = if pt.is_copy_from_source
+                            && dv_profile == Some(DolbyVisionProfile::Profile5)
+                        {
+                            "dvh1"
+                        } else {
+                            "hvc1"
+                        };
+                        codec_args.extend([format!("-tag:v:{idx}"), video_tag.into()]);
                     }
                     format!("v:{idx}")
                 }
@@ -5477,8 +5607,11 @@ impl<'a> PlanBuilder<'a> {
             "4096".into(),
             "-strict".into(),
             "-2".into(),
-            "-movflags".into(),
-            "+faststart".into(),
+        ]);
+        if mp4_faststart {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.extend([
             "-f".into(),
             if is_mov { "mov" } else { "mp4" }.into(),
             out_part.display().to_string(),
@@ -5487,7 +5620,11 @@ impl<'a> PlanBuilder<'a> {
         let duration_hint = self.graphs.first().and_then(|g| g.duration_ms);
         self.nodes.push(ExecutableNode {
             id: "mux_mp4_final".into(),
-            label: "Final MP4/MOV remux (FFmpeg)".into(),
+            label: if is_dv_fast_remux {
+                "Final MP4 Fast Remux — Dolby Vision (FFmpeg single-pass)".into()
+            } else {
+                "Final MP4/MOV remux (FFmpeg)".into()
+            },
             tool: ToolKind::Ffmpeg,
             resource: NodeResource::CpuIo,
             program: ffmpeg_bin,
@@ -7211,6 +7348,8 @@ mod tests {
                 keep_chapters: true,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -7310,6 +7449,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -7620,6 +7761,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -7683,6 +7826,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -7751,6 +7896,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -8022,6 +8169,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -8105,6 +8254,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -8176,6 +8327,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -8347,6 +8500,8 @@ mod tests {
                 keep_chapters: true,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: None,
             track_ops: vec![
@@ -8396,7 +8551,375 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(
+            !node.args.windows(2).any(|w| w == ["-movflags", "+faststart"]),
+            "FFmpeg MP4 mux must not pass +faststart by default"
+        );
+    }
+
+    #[test]
+    fn mp4_faststart_flag_adds_movflags_when_enabled() {
+        let g = MediaGraph {
+            path: PathBuf::from(r"D:\Video\sample.mkv"),
+            container: ContainerFormat::Matroska,
+            file_size_bytes: 1_000_000_000,
+            duration_ms: Some(60_000),
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: vec![Track {
+                index: 0,
+                container_track_id: Some(0),
+                ffprobe_stream_index: Some(0),
+                kind: TrackKind::Video,
+                codec_id: "V_MPEGH/ISO/HEVC".into(),
+                codec_name: "HEVC".into(),
+                language: None,
+                title: None,
+                is_default: true,
+                is_forced: false,
+                delay_ms: 0,
+                bitrate_bps: None,
+                details: TrackDetails::Video(VideoTrackDetails {
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Some(Rational { num: 24000, den: 1001 }),
+                    bit_depth: Some(10),
+                    color_primaries: None,
+                    transfer_characteristics: None,
+                    matrix_coefficients: None,
+                    hdr: HdrInfo::default(),
+                }),
+                mediainfo_text: None,
+            }],
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        };
+        let spec = JobSpec {
+            job_id: "j_faststart_on".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\sample.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: true,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        let node = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mp4_final")
+            .unwrap();
+        assert_eq!(node.tool, ToolKind::Ffmpeg);
         assert!(node.args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    }
+
+    fn make_dv_test_graph(
+        path: &str,
+        container: ContainerFormat,
+        profile: DolbyVisionProfile,
+        codec_string: &str,
+    ) -> MediaGraph {
+        MediaGraph {
+            path: PathBuf::from(path),
+            container,
+            file_size_bytes: 5_000_000_000,
+            duration_ms: Some(120_000),
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: vec![Track {
+                index: 0,
+                container_track_id: Some(0),
+                ffprobe_stream_index: Some(0),
+                kind: TrackKind::Video,
+                codec_id: "V_MPEGH/ISO/HEVC".into(),
+                codec_name: "HEVC".into(),
+                language: None,
+                title: None,
+                is_default: true,
+                is_forced: false,
+                delay_ms: 0,
+                bitrate_bps: None,
+                details: TrackDetails::Video(VideoTrackDetails {
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Some(Rational { num: 24000, den: 1001 }),
+                    bit_depth: Some(10),
+                    color_primaries: Some("bt2020".into()),
+                    transfer_characteristics: Some("smpte2084".into()),
+                    matrix_coefficients: Some("bt2020nc".into()),
+                    hdr: HdrInfo {
+                        dolby_vision: Some(DolbyVisionInfo {
+                            profile,
+                            codec_string: Some(codec_string.into()),
+                            enhancement_layer: None,
+                            has_rpu: true,
+                            bl_signal_compatibility_id: Some(
+                                if profile == DolbyVisionProfile::Profile5 { 0 } else { 1 }
+                            ),
+                        }),
+                        ..HdrInfo::default()
+                    },
+                }),
+                mediainfo_text: None,
+            }],
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        }
+    }
+
+    #[test]
+    fn mp4_dv81_fast_remux_uses_single_pass_ffmpeg_with_hvc1_and_no_demux() {
+        let g = make_dv_test_graph(
+            r"D:\Video\dv81_movie.mkv",
+            ContainerFormat::Matroska,
+            DolbyVisionProfile::Profile8_1,
+            "dvhe.08.06",
+        );
+        let spec = JobSpec {
+            job_id: "j_dv81_fast".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv81_movie.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        assert_eq!(planned.dag.nodes.len(), 1);
+        let node = &planned.dag.nodes[0];
+        assert_eq!(node.id, "mux_mp4_final");
+        assert_eq!(node.tool, ToolKind::Ffmpeg);
+        assert!(node.label.contains("Fast Remux"));
+        assert!(node.args.windows(2).any(|w| w == ["-tag:v:0", "hvc1"]));
+        assert!(node.args.windows(2).any(|w| w == ["-strict", "-2"]));
+        assert!(!node.args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert!(planned.warnings.is_empty());
+    }
+
+    #[test]
+    fn mp4_dv5_fast_remux_uses_dvh1_tag() {
+        let g = make_dv_test_graph(
+            r"D:\Video\dv5_movie.mkv",
+            ContainerFormat::Matroska,
+            DolbyVisionProfile::Profile5,
+            "dvhe.05.06",
+        );
+        let spec = JobSpec {
+            job_id: "j_dv5_fast".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv5_movie.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        assert_eq!(planned.dag.nodes.len(), 1);
+        let node = &planned.dag.nodes[0];
+        assert_eq!(node.tool, ToolKind::Ffmpeg);
+        assert!(node.args.windows(2).any(|w| w == ["-tag:v:0", "dvh1"]));
+        assert!(node.args.windows(2).any(|w| w == ["-strict", "-2"]));
+    }
+
+    #[test]
+    fn mp4_dv_fast_remux_falls_back_to_mp4box_for_profile7_mov_and_processed_video() {
+        let base_op = |action: TrackAction| TrackOperation {
+            source_input_index: 0,
+            source_track_index: 0,
+            action,
+            override_language: None,
+            override_title: None,
+            set_default: None,
+            set_forced: None,
+            delay_ms_override: None,
+            frame_rate_override: None,
+            demux_filename_override: None,
+        };
+
+        // (a) DV Profile 7 Copy -> MP4Box fallback
+        let g_p7 = make_dv_test_graph(
+            r"D:\Video\dv7.mkv",
+            ContainerFormat::Matroska,
+            DolbyVisionProfile::Profile7,
+            "dvhe.07.06",
+        );
+        let spec_p7 = JobSpec {
+            job_id: "j_fb_p7".into(),
+            inputs: vec![g_p7.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv7.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![base_op(TrackAction::Copy)],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_p7 =
+            JobPlanner::plan(&spec_p7, &[g_p7], &all_tools(), &PlannerOptions::default()).unwrap();
+        let node_p7 = planned_p7
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mp4_final")
+            .unwrap();
+        assert_eq!(node_p7.tool, ToolKind::Mp4Box);
+        assert!(!planned_p7.warnings.is_empty());
+
+        // (b) .mov container with DV 8.1 Copy -> MP4Box fallback
+        let g_mov = make_dv_test_graph(
+            r"D:\Video\dv81.mkv",
+            ContainerFormat::Matroska,
+            DolbyVisionProfile::Profile8_1,
+            "dvhe.08.06",
+        );
+        let spec_mov = JobSpec {
+            job_id: "j_fb_mov".into(),
+            inputs: vec![g_mov.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv81.mov"),
+                target_container: ContainerFormat::Mov,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![base_op(TrackAction::Copy)],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_mov =
+            JobPlanner::plan(&spec_mov, &[g_mov], &all_tools(), &PlannerOptions::default()).unwrap();
+        let node_mov = planned_mov
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mp4_final")
+            .unwrap();
+        assert_eq!(node_mov.tool, ToolKind::Mp4Box);
+        assert!(!planned_mov.warnings.is_empty());
+
+        // (c) DV 7 -> 8.1 ProcessHdr to .mp4 -> MP4Box fallback
+        let g_proc = make_dv_test_graph(
+            r"D:\Video\dv7_proc.mkv",
+            ContainerFormat::Matroska,
+            DolbyVisionProfile::Profile7,
+            "dvhe.07.06",
+        );
+        let spec_proc = JobSpec {
+            job_id: "j_fb_proc".into(),
+            inputs: vec![g_proc.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv7_proc.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![base_op(TrackAction::ProcessHdr(
+                HdrProcessingOp::ConvertDv7To81 {
+                    crop_rpu: false,
+                    explicit_crop: None,
+                },
+            ))],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+        let planned_proc =
+            JobPlanner::plan(&spec_proc, &[g_proc], &all_tools(), &PlannerOptions::default())
+                .unwrap();
+        let node_proc = planned_proc
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mp4_final")
+            .unwrap();
+        assert_eq!(node_proc.tool, ToolKind::Mp4Box);
+        assert!(!planned_proc.warnings.is_empty());
     }
 
     #[test]
@@ -8460,6 +8983,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: None,
             track_ops: vec![TrackOperation {
@@ -8620,6 +9145,8 @@ mod tests {
                 keep_chapters: true,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: None,
             track_ops: vec![
@@ -8743,6 +9270,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: None,
             track_ops: vec![TrackOperation {
@@ -8846,6 +9375,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: None,
             track_ops: vec![TrackOperation {
@@ -8908,6 +9439,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(root.clone()),
             track_ops: vec![TrackOperation {
@@ -9003,6 +9536,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -9055,6 +9590,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![TrackOperation {
@@ -9191,6 +9728,8 @@ mod tests {
                 keep_chapters: false,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -9327,6 +9866,8 @@ mod tests {
                 keep_chapters: true,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![
@@ -9529,6 +10070,8 @@ mod tests {
                 keep_chapters: true,
                 keep_attachments: false,
                 external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
             scratch_dir: Some(std::env::temp_dir()),
             track_ops: vec![

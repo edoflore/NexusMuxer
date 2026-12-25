@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -9,9 +9,12 @@ import {
   FileSearch,
   FolderOpen,
   Loader2,
+  Plus,
   Scan,
   ShieldAlert,
   Square,
+  Upload,
+  X,
 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
@@ -25,6 +28,7 @@ import type {
 } from "../types/ipc";
 import { DynamicHdrDiagnosticsPanel } from "./DynamicHdrDiagnosticsPanel";
 import {
+  basename,
   extractErrorMessage,
   formatBitrate,
   formatBytes,
@@ -35,6 +39,7 @@ import {
   formatEta,
   formatRational,
   getTrackBadges,
+  makeUid,
 } from "../utils/format";
 
 interface InfoToolViewProps {
@@ -42,6 +47,49 @@ interface InfoToolViewProps {
   initialPath?: string | null;
   onInitialPathConsumed?: () => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
+}
+
+interface PendingInspectRequest {
+  path: string;
+  nonce: string;
+}
+
+interface InfoTabMeta {
+  id: string;
+  targetPath: string;
+  graphPath: string | null;
+  hasGraph: boolean;
+  busy: boolean;
+  activeOp: string | null;
+  pendingInspect: PendingInspectRequest | null;
+}
+
+interface InfoTabPaneProps {
+  tabId: string;
+  isVisible: boolean;
+  pendingInspect: PendingInspectRequest | null;
+  onPendingInspectConsumed: (tabId: string, nonce: string) => void;
+  onMetaChange: (
+    tabId: string,
+    meta: Pick<InfoTabMeta, "targetPath" | "graphPath" | "hasGraph" | "busy" | "activeOp">
+  ) => void;
+  claimRequestId: (tabId: string, requestId: string) => boolean;
+  releaseRequestId: (tabId: string, requestId: string) => void;
+  hasOtherRunningHdrStats: (tabId: string) => boolean;
+  onNotify: (kind: "info" | "success" | "error", text: string) => void;
+}
+
+function createEmptyInfoTab(initialFilePath?: string | null): InfoTabMeta {
+  const trimmed = initialFilePath?.trim() ? initialFilePath : "";
+  return {
+    id: makeUid("info_tab"),
+    targetPath: trimmed,
+    graphPath: null,
+    hasGraph: false,
+    busy: false,
+    activeOp: null,
+    pendingInspect: trimmed ? { path: trimmed, nonce: makeUid("insp") } : null,
+  };
 }
 
 function padMiKey(key: string): string {
@@ -169,15 +217,18 @@ function renderMediaInfoBlock(text: string): React.ReactNode {
   );
 }
 
-export const InfoToolView: React.FC<InfoToolViewProps> = ({
-  isActive = true,
-  initialPath,
-  onInitialPathConsumed,
+const InfoTabPane = React.memo<InfoTabPaneProps>(({
+  tabId,
+  isVisible,
+  pendingInspect,
+  onPendingInspectConsumed,
+  onMetaChange,
+  claimRequestId,
+  releaseRequestId,
+  hasOtherRunningHdrStats,
   onNotify,
 }) => {
   const { t, formatTrackKind } = useI18n();
-  const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
   const [targetPath, setTargetPath] = useState("");
   const [graph, setGraph] = useState<MediaGraph | null>(null);
   const [cropResult, setCropResult] = useState<AutoCropResult | null>(null);
@@ -194,10 +245,48 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   const [expandedTracks, setExpandedTracks] = useState<Set<number>>(() => new Set());
   const [showGeneralDetails, setShowGeneralDetails] = useState(false);
   const [cancellingOp, setCancellingOp] = useState(false);
+
+  const mountedRef = useRef(true);
+  const activeOpRef = useRef<string | null>(null);
+  const requestIdRef = useRef<string | null>(null);
   const cancelRequestedRef = useRef(false);
+  const lastHandledNonceRef = useRef<string | null>(null);
+  const hasOtherRunningHdrStatsRef = useRef(hasOtherRunningHdrStats);
+  hasOtherRunningHdrStatsRef.current = hasOtherRunningHdrStats;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const reqId = requestIdRef.current;
+      if (activeOpRef.current === "inspect_dynamic_hdr_stats") {
+        if (reqId) {
+          void ipcApi.cancelAnalysis(reqId).catch(() => {});
+        } else if (!hasOtherRunningHdrStatsRef.current(tabId)) {
+          void ipcApi.cancelAnalysis(null).catch(() => {});
+        }
+      }
+      if (reqId) {
+        releaseRequestId(tabId, reqId);
+        requestIdRef.current = null;
+      }
+    };
+  }, [tabId, releaseRequestId]);
+
+  useEffect(() => {
+    onMetaChange(tabId, {
+      targetPath,
+      graphPath: graph?.path ?? null,
+      hasGraph: graph !== null,
+      busy,
+      activeOp,
+    });
+  }, [tabId, targetPath, graph, busy, activeOp, onMetaChange]);
 
   const beginOp = (opKey: string) => {
     cancelRequestedRef.current = false;
+    requestIdRef.current = null;
+    activeOpRef.current = opKey;
     setCancellingOp(false);
     setBusy(true);
     setActiveOp(opKey);
@@ -207,7 +296,13 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   const endOp = () => {
+    if (requestIdRef.current) {
+      releaseRequestId(tabId, requestIdRef.current);
+      requestIdRef.current = null;
+    }
+    activeOpRef.current = null;
     cancelRequestedRef.current = false;
+    if (!mountedRef.current) return;
     setCancellingOp(false);
     setBusy(false);
     setActiveOp(null);
@@ -217,16 +312,21 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   useEffect(() => {
+    if (!busy || !activeOp) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     ipcApi
       .onAnalysisProgress((ev) => {
+        if (cancelled || !mountedRef.current) return;
         if (
           ev.operation === "export_dynamic_hdr_plot" ||
           ev.operation === "edit_rpu_metadata"
         ) {
           return;
         }
+        if (ev.operation !== activeOpRef.current) return;
+        if (!claimRequestId(tabId, ev.request_id)) return;
+        requestIdRef.current = ev.request_id;
         setLiveProgress(ev);
       })
       .then((fn) => {
@@ -241,7 +341,7 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
       cancelled = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [busy, activeOp, tabId, claimRequestId]);
 
   useEffect(() => {
     if (!busy || opStartedAt == null) return;
@@ -263,8 +363,10 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     beginOp("probe");
     try {
       const res = await ipcApi.probe(path);
+      if (!mountedRef.current) return;
       setGraph(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
       endOp();
@@ -275,42 +377,19 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   inspectFileRef.current = inspectFile;
 
   useEffect(() => {
-    if (initialPath) {
-      void inspectFileRef.current(initialPath);
-      onInitialPathConsumed?.();
-    }
-  }, [initialPath, onInitialPathConsumed]);
-
-  useEffect(() => {
-    if (!isActive) return;
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (!isActiveRef.current) return;
-        if (event.payload.type === "drop" && event.payload.paths?.[0]) {
-          void inspectFileRef.current(event.payload.paths[0]);
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      if (unlisten) unlisten();
-    };
-  }, [isActive]);
+    if (!pendingInspect) return;
+    if (lastHandledNonceRef.current === pendingInspect.nonce) return;
+    lastHandledNonceRef.current = pendingInspect.nonce;
+    onPendingInspectConsumed(tabId, pendingInspect.nonce);
+    void inspectFileRef.current(pendingInspect.path);
+  }, [pendingInspect, tabId, onPendingInspectConsumed]);
 
   const browseFile = async () => {
     const picked = await open({
       multiple: false,
       title: t("info.selectFileTitle"),
     });
+    if (!mountedRef.current) return;
     if (typeof picked === "string" && picked) {
       await inspectFile(picked);
     }
@@ -321,8 +400,10 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     beginOp("crop_detect");
     try {
       const res = await ipcApi.cropDetect(targetPath);
+      if (!mountedRef.current) return;
       setCropResult(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
       endOp();
@@ -334,8 +415,10 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     beginOp("inspect_dynamic_hdr_stats");
     try {
       const res = await ipcApi.inspectDynamicHdrStats(targetPath);
+      if (!mountedRef.current) return;
       setHdrStats(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = extractErrorMessage(err, t("common.unexpectedError"));
       if (cancelRequestedRef.current || msg.toLowerCase().includes("cancelled by user")) {
         onNotify("info", t("info.analysisAborted"));
@@ -348,11 +431,16 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   const abortDynamicHdrStats = async () => {
+    const reqId = requestIdRef.current ?? liveProgress?.request_id ?? null;
+    if (!reqId && hasOtherRunningHdrStatsRef.current(tabId)) {
+      return;
+    }
     cancelRequestedRef.current = true;
     setCancellingOp(true);
     try {
-      await ipcApi.cancelAnalysis(liveProgress?.request_id ?? null);
+      await ipcApi.cancelAnalysis(reqId);
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     }
   };
@@ -362,8 +450,10 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
     beginOp("inspect_dv_fel");
     try {
       const res = await ipcApi.inspectDvFel(targetPath, felDeepScan, felPixelVerify);
+      if (!mountedRef.current) return;
       setFelResult(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     } finally {
       endOp();
@@ -392,7 +482,11 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
   };
 
   return (
-    <div className="view-page info-tool-page">
+    <div
+      className="view-page info-tool-page"
+      style={{ display: isVisible ? "flex" : "none" }}
+      aria-hidden={!isVisible}
+    >
       <div className="view-toolbar">
         <div className="prop-inline" style={{ flex: 1 }}>
           <FileSearch size={16} />
@@ -403,6 +497,12 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
             value={targetPath}
             placeholder={t("info.inputPlaceholder")}
             onChange={(e) => setTargetPath(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !busy && targetPath.trim()) {
+                e.preventDefault();
+                void inspectFile(targetPath);
+              }
+            }}
           />
         </div>
         <div className="prop-inline">
@@ -667,6 +767,7 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
 
       {hdrStats && (
         <DynamicHdrDiagnosticsPanel
+          key={targetPath}
           filePath={targetPath}
           stats={hdrStats}
           onNotify={onNotify}
@@ -948,6 +1049,359 @@ export const InfoToolView: React.FC<InfoToolViewProps> = ({
               </table>
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+export const InfoToolView: React.FC<InfoToolViewProps> = ({
+  isActive = true,
+  initialPath,
+  onInitialPathConsumed,
+  onNotify,
+}) => {
+  const { t } = useI18n();
+  const [tabs, setTabs] = useState<InfoTabMeta[]>(() => [createEmptyInfoTab()]);
+  const [activeTabId, setActiveTabId] = useState<string>("");
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  const tabsRef = useRef<InfoTabMeta[]>(tabs);
+  tabsRef.current = tabs;
+  const effectiveActiveTab = tabs.find((item) => item.id === activeTabId) ?? tabs[0];
+  const activeTabIdRef = useRef<string>(effectiveActiveTab.id);
+  activeTabIdRef.current = effectiveActiveTab.id;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const claimedRequestsRef = useRef<Map<string, string>>(new Map());
+
+  const claimRequestId = useCallback((tabId: string, requestId: string): boolean => {
+    const map = claimedRequestsRef.current;
+    const existingOwner = map.get(requestId);
+    if (existingOwner) {
+      return existingOwner === tabId;
+    }
+    for (const owner of map.values()) {
+      if (owner === tabId) {
+        return false;
+      }
+    }
+    map.set(requestId, tabId);
+    return true;
+  }, []);
+
+  const releaseRequestId = useCallback((tabId: string, requestId: string) => {
+    const map = claimedRequestsRef.current;
+    if (map.get(requestId) === tabId) {
+      map.delete(requestId);
+    }
+  }, []);
+
+  const hasOtherRunningHdrStats = useCallback((tabId: string): boolean => {
+    return tabsRef.current.some(
+      (item) =>
+        item.id !== tabId &&
+        item.busy &&
+        item.activeOp === "inspect_dynamic_hdr_stats"
+    );
+  }, []);
+
+  const handleTabMetaChange = useCallback(
+    (
+      tabId: string,
+      meta: Pick<InfoTabMeta, "targetPath" | "graphPath" | "hasGraph" | "busy" | "activeOp">
+    ) => {
+      setTabs((prev) => {
+        const idx = prev.findIndex((item) => item.id === tabId);
+        if (idx < 0) return prev;
+        const cur = prev[idx];
+        if (
+          cur.targetPath === meta.targetPath &&
+          cur.graphPath === meta.graphPath &&
+          cur.hasGraph === meta.hasGraph &&
+          cur.busy === meta.busy &&
+          cur.activeOp === meta.activeOp
+        ) {
+          return prev;
+        }
+        const next = prev.slice();
+        next[idx] = { ...cur, ...meta };
+        tabsRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const handlePendingInspectConsumed = useCallback((tabId: string, nonce: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((item) => item.id === tabId);
+      if (idx < 0) return prev;
+      const cur = prev[idx];
+      if (!cur.pendingInspect || cur.pendingInspect.nonce !== nonce) return prev;
+      const next = prev.slice();
+      next[idx] = { ...cur, pendingInspect: null };
+      tabsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleNewTab = useCallback(() => {
+    const fresh = createEmptyInfoTab();
+    const next = [...tabsRef.current, fresh];
+    tabsRef.current = next;
+    setTabs(next);
+    setActiveTabId(fresh.id);
+  }, []);
+
+  const handleCloseTab = useCallback((id: string) => {
+    const current = tabsRef.current;
+    const idx = current.findIndex((item) => item.id === id);
+    if (idx < 0) return;
+
+    if (current.length <= 1) {
+      const fresh = createEmptyInfoTab();
+      tabsRef.current = [fresh];
+      setTabs([fresh]);
+      setActiveTabId(fresh.id);
+      return;
+    }
+
+    const next = current.filter((item) => item.id !== id);
+    tabsRef.current = next;
+    setTabs(next);
+    if (activeTabIdRef.current === id) {
+      const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+      setActiveTabId(fallback.id);
+    }
+  }, []);
+
+  const infoTabTitle = (item: InfoTabMeta): string => {
+    const displayPath = (item.graphPath ?? item.targetPath).trim();
+    return displayPath ? basename(displayPath) : t("info.noFileTab");
+  };
+
+  useEffect(() => {
+    if (!initialPath || !initialPath.trim()) return;
+    const normalized = initialPath.trim().toLowerCase();
+    const current = tabsRef.current;
+
+    const existing = current.find(
+      (item) => (item.graphPath ?? item.targetPath).trim().toLowerCase() === normalized
+    );
+    if (existing) {
+      setActiveTabId(existing.id);
+      if (!existing.hasGraph && !existing.busy) {
+        const next = current.map((item) =>
+          item.id === existing.id
+            ? {
+                ...item,
+                targetPath: initialPath,
+                pendingInspect: { path: initialPath, nonce: makeUid("insp") },
+              }
+            : item
+        );
+        tabsRef.current = next;
+        setTabs(next);
+      }
+      onInitialPathConsumed?.();
+      return;
+    }
+
+    const active = current.find((item) => item.id === activeTabIdRef.current) ?? current[0];
+    if (active && !active.targetPath.trim() && !active.hasGraph && !active.busy) {
+      const next = current.map((item) =>
+        item.id === active.id
+          ? {
+              ...item,
+              targetPath: initialPath,
+              pendingInspect: { path: initialPath, nonce: makeUid("insp") },
+            }
+          : item
+      );
+      tabsRef.current = next;
+      setTabs(next);
+      setActiveTabId(active.id);
+    } else {
+      const fresh = createEmptyInfoTab(initialPath);
+      const next = [...current, fresh];
+      tabsRef.current = next;
+      setTabs(next);
+      setActiveTabId(fresh.id);
+    }
+
+    onInitialPathConsumed?.();
+  }, [initialPath, onInitialPathConsumed]);
+
+  useEffect(() => {
+    if (!isActive) {
+      setIsDraggingOver(false);
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (!isActiveRef.current) return;
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDraggingOver(true);
+        } else if (event.payload.type === "leave") {
+          setIsDraggingOver(false);
+        } else if (event.payload.type === "drop") {
+          setIsDraggingOver(false);
+          const rawPaths = event.payload.paths ?? [];
+          const seen = new Set<string>();
+          const uniquePaths: string[] = [];
+          for (const p of rawPaths) {
+            const trimmed = p.trim();
+            if (!trimmed) continue;
+            const key = trimmed.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            uniquePaths.push(trimmed);
+          }
+          if (uniquePaths.length === 0) return;
+
+          const current = tabsRef.current;
+          const active =
+            current.find((item) => item.id === activeTabIdRef.current) ?? current[0];
+          const isActiveEmpty =
+            Boolean(active) &&
+            !active.targetPath.trim() &&
+            !active.hasGraph &&
+            !active.busy;
+
+          if (uniquePaths.length === 1) {
+            const filePath = uniquePaths[0];
+            if (active && !active.busy) {
+              const next = current.map((item) =>
+                item.id === active.id
+                  ? {
+                      ...item,
+                      targetPath: filePath,
+                      pendingInspect: { path: filePath, nonce: makeUid("insp") },
+                    }
+                  : item
+              );
+              tabsRef.current = next;
+              setTabs(next);
+              setActiveTabId(active.id);
+            } else {
+              const fresh = createEmptyInfoTab(filePath);
+              const next = [...current, fresh];
+              tabsRef.current = next;
+              setTabs(next);
+              setActiveTabId(fresh.id);
+            }
+          } else if (isActiveEmpty && active) {
+            const newTabs = uniquePaths.slice(1).map((p) => createEmptyInfoTab(p));
+            const next = [
+              ...current.map((item) =>
+                item.id === active.id
+                  ? {
+                      ...item,
+                      targetPath: uniquePaths[0],
+                      pendingInspect: { path: uniquePaths[0], nonce: makeUid("insp") },
+                    }
+                  : item
+              ),
+              ...newTabs,
+            ];
+            tabsRef.current = next;
+            setTabs(next);
+            setActiveTabId(active.id);
+          } else {
+            const newTabs = uniquePaths.map((p) => createEmptyInfoTab(p));
+            const next = [...current, ...newTabs];
+            tabsRef.current = next;
+            setTabs(next);
+            setActiveTabId(newTabs[0].id);
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [isActive]);
+
+  return (
+    <div className="info-outer">
+      <div className="job-tabs-bar">
+        {tabs.map((item) => {
+          const title = infoTabTitle(item);
+          const fullTooltip = (item.graphPath ?? item.targetPath).trim() || title;
+          return (
+            <div
+              key={item.id}
+              className={`job-tab ${item.id === effectiveActiveTab.id ? "active" : ""}`}
+              onClick={() => setActiveTabId(item.id)}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  handleCloseTab(item.id);
+                }
+              }}
+              title={fullTooltip}
+            >
+              {item.busy ? (
+                <Loader2 size={13} className="icon-spin" />
+              ) : (
+                <FileSearch size={13} />
+              )}
+              <span className="job-tab-title">{title}</span>
+              <button
+                type="button"
+                className="job-tab-close"
+                title={t("info.closeTab")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCloseTab(item.id);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          );
+        })}
+        <button
+          type="button"
+          className="job-tab-add"
+          onClick={handleNewTab}
+          title={t("info.newTab")}
+        >
+          <Plus size={15} />
+        </button>
+      </div>
+
+      {tabs.map((item) => (
+        <InfoTabPane
+          key={item.id}
+          tabId={item.id}
+          isVisible={item.id === effectiveActiveTab.id}
+          pendingInspect={item.pendingInspect}
+          onPendingInspectConsumed={handlePendingInspectConsumed}
+          onMetaChange={handleTabMetaChange}
+          claimRequestId={claimRequestId}
+          releaseRequestId={releaseRequestId}
+          hasOtherRunningHdrStats={hasOtherRunningHdrStats}
+          onNotify={onNotify}
+        />
+      ))}
+
+      {isDraggingOver && (
+        <div className="drop-overlay">
+          <Upload size={38} color="#4c9be8" />
+          <div className="drop-overlay-title">{t("info.dropOverlayTitle")}</div>
+          <div style={{ color: "var(--text-secondary)" }}>{t("info.dropOverlaySub")}</div>
         </div>
       )}
     </div>

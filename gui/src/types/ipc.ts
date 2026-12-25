@@ -12,6 +12,7 @@ import type {
   JobOutputMode,
   JobSpec,
   MediaGraph,
+  Mp4DvMuxerMode,
   Rational,
   TargetAudioCodec,
   TargetSubtitleFormat,
@@ -292,7 +293,51 @@ export type ThemePreference = "system" | "dark" | "light";
 export interface AppSettings {
   language: string | null;
   theme: ThemePreference;
+  auto_check_updates: boolean;
+  skipped_update_version?: string | null;
   settings_path: string;
+}
+
+export type UpdateInstallKind = "installed" | "portable";
+
+export type AuthenticodeStatus = "trusted" | "self_signed" | "unsigned" | "not_applicable";
+
+export interface UpdateReleaseInfo {
+  version: string;
+  tag_name: string;
+  release_name: string;
+  body: string;
+  published_at?: string | null;
+  html_url: string;
+  install_kind: UpdateInstallKind;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  asset_size?: number | null;
+  checksums_url?: string | null;
+  can_auto_install: boolean;
+}
+
+export interface UpdateCheckResult {
+  status: "disabled" | "up_to_date" | "update_available";
+  current_version: string;
+  install_kind: UpdateInstallKind;
+  release?: UpdateReleaseInfo | null;
+  skipped: boolean;
+}
+
+export interface UpdateProgressEvent {
+  stage: "fetching_checksums" | "downloading" | "verifying" | "launching" | "completed" | "cancelled";
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  percent?: number | null;
+  speed_mb_s?: number | null;
+}
+
+export interface UpdateInstallResult {
+  launched_installer: boolean;
+  file_path: string;
+  sha256: string;
+  authenticode_status: AuthenticodeStatus;
 }
 
 export interface DaemonConnectionInfo {
@@ -347,6 +392,8 @@ export interface MuxTabState {
   demuxCreateFolder: boolean;
   demuxPrefix: string;
   targetContainer: ContainerFormat;
+  mp4Faststart: boolean;
+  mp4DvMuxer: Mp4DvMuxerMode;
   muxTitle: string;
   keepChapters: boolean;
   keepAttachments: boolean;
@@ -466,6 +513,8 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
       keep_chapters: effectiveKeepChapters,
       keep_attachments: tab.keepAttachments,
       external_chapters_input: tab.externalChaptersInput,
+      mp4_faststart: tab.mp4Faststart,
+      mp4_dv_muxer: tab.mp4DvMuxer,
     };
   }
 

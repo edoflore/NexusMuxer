@@ -1274,6 +1274,20 @@
           "default": true,
           "type": "boolean"
         },
+        "mp4_dv_muxer": {
+          "description": "Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.",
+          "default": "mp4_box",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Mp4DvMuxerMode"
+            }
+          ]
+        },
+        "mp4_faststart": {
+          "description": "When `true` and targeting MP4/MOV, FFmpeg appends `-movflags +faststart` (2nd pass).",
+          "default": false,
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
@@ -2120,6 +2134,20 @@
                 "mux"
               ]
             },
+            "mp4_dv_muxer": {
+              "description": "Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.",
+              "default": "mp4_box",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Mp4DvMuxerMode"
+                }
+              ]
+            },
+            "mp4_faststart": {
+              "description": "When `true`, FFmpeg MP4/MOV muxer appends `-movflags +faststart` (second pass relocating the `moov` atom to the start of the file for progressive HTTP streaming). Defaults to `false` for single-pass local playback speed.",
+              "default": false,
+              "type": "boolean"
+            },
             "output_path": {
               "type": "string"
             },
@@ -2289,6 +2317,25 @@
           "minimum": 0.0
         }
       }
+    },
+    "Mp4DvMuxerMode": {
+      "description": "Selects the MP4 muxing engine when the output contains Dolby Vision video.",
+      "oneOf": [
+        {
+          "description": "Maximum hardware/player compatibility via GPAC MP4Box (default).",
+          "type": "string",
+          "enum": [
+            "mp4_box"
+          ]
+        },
+        {
+          "description": "Single-pass FFmpeg stream-copy remux (skips elementary demux and MP4Box temps; 3-5x faster). Eligible only for `.mp4` container-to-container `Copy` of single-layer DV Profile 5 or 8.x; automatically falls back to MP4Box for Profile 7, `.mov`, raw bitstreams, or processed/encoded video.",
+          "type": "string",
+          "enum": [
+            "ffmpeg_fast_remux"
+          ]
+        }
+      ]
     },
     "Rational": {
       "description": "Exact rational fraction to avoid rounding errors (e.g. 24000/1001).",

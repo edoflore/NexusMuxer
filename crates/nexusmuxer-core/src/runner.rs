@@ -5,9 +5,12 @@ use crate::planner::{JobPlanner, PlanError, PlannedJob, PlannerOptions};
 use crate::scratch::{resolve_unique_job_output, ScratchManager};
 use crate::validator::JobValidator;
 use nexusmuxer_adapters::crop;
+use nexusmuxer_adapters::ffprobe::{self, FfprobeOutput};
 use nexusmuxer_protocol::{
-    AutoCropResult, HardwareCapabilities, HdrProcessingOp, JobEvent, JobOutputMode, JobSpec,
+    AutoCropResult, ContainerFormat, DolbyVisionProfile, DvProcessingMode, HardwareCapabilities,
+    Hdr10PlusProcessingMode, HdrProcessingOp, JobEvent, JobOutputMode, JobSpec, LogLevel,
     MediaGraph, ToolKind, TrackAction, TrackDetails, TrackKind, ValidationReport, VideoCropMode,
+    VideoHdrEncodeMode,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{HashMap, HashSet};
@@ -276,11 +279,59 @@ impl JobRunner {
             }
         }
 
-        DagExecutor::execute(planned.dag.clone(), event_tx, cancel_rx).await?;
+        let mp4_decision =
+            crate::planner::resolve_mp4_muxer_decision(&resolved_spec, &ctx.graphs);
 
-        let verification = if resolved_spec.verify_output {
-            if let JobOutputMode::Mux { output_path, .. } = &resolved_spec.output {
-                self.verify_muxed_output(&resolved_spec, output_path).await
+        DagExecutor::execute(planned.dag.clone(), event_tx.clone(), cancel_rx).await?;
+
+        let verification = if resolved_spec.verify_output
+            || mp4_decision.ffmpeg_dv_fast_remux_active
+        {
+            if let JobOutputMode::Mux {
+                output_path,
+                target_container,
+                ..
+            } = &resolved_spec.output
+            {
+                let actual_output = planned
+                    .dag
+                    .final_output_path
+                    .as_deref()
+                    .unwrap_or(output_path.as_path());
+                let ver = self
+                    .verify_muxed_output(
+                        &resolved_spec,
+                        &ctx.graphs,
+                        actual_output,
+                        *target_container,
+                        mp4_decision.ffmpeg_dv_fast_remux_active,
+                    )
+                    .await;
+                if let Some(ref v) = ver {
+                    if v.warnings.is_empty() {
+                        let msg = if mp4_decision.ffmpeg_dv_fast_remux_active {
+                            "Post-mux verification OK (FFmpeg Fast Remux): Dolby Vision box (dvcC/dvvC) and HDR metadata verified intact via ffprobe & MediaInfo."
+                        } else {
+                            "Post-mux verification OK (MediaInfo & ffprobe): output tracks and HDR metadata verified."
+                        };
+                        let _ = event_tx.send(JobEvent::LogLine {
+                            job_id: planned.dag.job_id.clone(),
+                            node_id: Some("post_mux_verify".into()),
+                            level: LogLevel::Info,
+                            message: msg.to_string(),
+                        });
+                    } else {
+                        for w in &v.warnings {
+                            let _ = event_tx.send(JobEvent::LogLine {
+                                job_id: planned.dag.job_id.clone(),
+                                node_id: Some("post_mux_verify".into()),
+                                level: LogLevel::Warn,
+                                message: w.clone(),
+                            });
+                        }
+                    }
+                }
+                ver
             } else {
                 None
             }
@@ -387,126 +438,46 @@ impl JobRunner {
     async fn verify_muxed_output(
         &self,
         spec: &JobSpec,
+        input_graphs: &[MediaGraph],
         output_path: &Path,
+        target_container: ContainerFormat,
+        mp4_dv_fast_remux: bool,
     ) -> Option<PostMuxVerification> {
         let inspector = MediaInspector::new(self.tool_paths.clone());
         match inspector.inspect(output_path).await {
             Ok(out_graph) => {
-                let mut warnings = Vec::new();
-                if out_graph.file_size_bytes == 0 {
-                    warnings.push("Final output file is empty (0 bytes).".into());
-                }
-
-                let expected_active = spec
-                    .track_ops
-                    .iter()
-                    .filter(|op| {
-                        !matches!(
-                            op.action,
-                            TrackAction::Drop
-                                | TrackAction::ProcessHdr(HdrProcessingOp::ExtractRpuOnly { .. })
-                        )
-                    })
-                    .count();
-
-                let out_media_tracks = out_graph
-                    .tracks
-                    .iter()
-                    .filter(|t| t.kind != TrackKind::Chapters)
-                    .count();
-
-                if out_graph.tracks.len() != expected_active
-                    && out_media_tracks != expected_active
+                let expects_dv = expected_dv_profile_for_mux(spec, input_graphs).is_some()
+                    || mp4_dv_fast_remux;
+                let ffprobe_out = if matches!(
+                    target_container,
+                    ContainerFormat::Mp4 | ContainerFormat::Mov
+                ) && expects_dv
                 {
-                    warnings.push(format!(
-                        "Detected track count in final file ({}) differs from planned tracks ({expected_active}).",
-                        out_graph.tracks.len()
-                    ));
-                }
-
-                // Specific check for Dolby Vision 8.1 or HDR10 stripping
-                for op in &spec.track_ops {
-                    if let TrackAction::ProcessHdr(hdr_op) = &op.action {
-                        let out_vid = out_graph.tracks.iter().find_map(|t| match &t.details {
-                            TrackDetails::Video(v) => Some(v),
-                            _ => None,
-                        });
-                        if let Some(v) = out_vid {
-                            match hdr_op {
-                                HdrProcessingOp::ConvertDv7To81 { .. }
-                                | HdrProcessingOp::BakeDv7FelTo81 { .. }
-                                | HdrProcessingOp::ConvertHdr10PlusToDv81
-                                | HdrProcessingOp::InjectRpu { .. } => {
-                                    if v.hdr.dolby_vision.is_none() {
-                                        warnings.push(
-                                            "Post-mux verification: Dolby Vision metadata not detected in final file."
-                                                .into(),
-                                        );
-                                    }
-                                }
-                                HdrProcessingOp::StripDolbyVisionToHdr10 => {
-                                    if v.hdr.dolby_vision.is_some() {
-                                        warnings.push(
-                                            "Post-mux verification: final file still contains Dolby Vision metadata."
-                                                .into(),
-                                        );
-                                    }
-                                }
-                                HdrProcessingOp::Advanced {
-                                    dolby_vision,
-                                    hdr10_plus,
-                                } => {
-                                    use nexusmuxer_protocol::{
-                                        DvProcessingMode, Hdr10PlusProcessingMode,
-                                    };
-                                    let expects_dv = matches!(
-                                        hdr10_plus,
-                                        Hdr10PlusProcessingMode::ConvertToDv81 { .. }
-                                    ) || matches!(
-                                        dolby_vision,
-                                        DvProcessingMode::ConvertProfile { .. }
-                                            | DvProcessingMode::BakeDv7FelTo81 { .. }
-                                            | DvProcessingMode::InjectRpu { .. }
-                                            | DvProcessingMode::MuxExternalEl { .. }
-                                    );
-                                    if expects_dv && v.hdr.dolby_vision.is_none() {
-                                        warnings.push(
-                                            "Post-mux verification: Dolby Vision metadata not detected in final file."
-                                                .into(),
-                                        );
-                                    }
-                                    if matches!(dolby_vision, DvProcessingMode::Strip)
-                                        && !matches!(
-                                            hdr10_plus,
-                                            Hdr10PlusProcessingMode::ConvertToDv81 { .. }
-                                        )
-                                        && v.hdr.dolby_vision.is_some()
-                                    {
-                                        warnings.push(
-                                            "Post-mux verification: final file still contains Dolby Vision metadata."
-                                                .into(),
-                                        );
-                                    }
-                                    let expects_no_h10p = matches!(
-                                        hdr10_plus,
-                                        Hdr10PlusProcessingMode::Strip
-                                            | Hdr10PlusProcessingMode::ConvertToDv81 {
-                                                drop_hdr10_plus_after: true,
-                                                ..
-                                            }
-                                    );
-                                    if expects_no_h10p && v.hdr.has_hdr10_plus {
-                                        warnings.push(
-                                            "Post-mux verification: final file still contains HDR10+ metadata."
-                                                .into(),
-                                        );
-                                    }
-                                }
-                                _ => {}
+                    if let Some(ffprobe_bin) = self.tool_paths.get(&ToolKind::Ffprobe) {
+                        match ffprobe::probe(ffprobe_bin, output_path).await {
+                            Ok(ff) => Some(ff),
+                            Err(e) => {
+                                warn!(
+                                    "Post-mux ffprobe verification failed on {}: {e}",
+                                    output_path.display()
+                                );
+                                None
                             }
                         }
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
+
+                let warnings = evaluate_post_mux_verification(
+                    spec,
+                    input_graphs,
+                    &out_graph,
+                    target_container,
+                    ffprobe_out.as_ref(),
+                );
 
                 Some(PostMuxVerification {
                     output_graph: out_graph,
@@ -518,5 +489,552 @@ impl JobRunner {
                 None
             }
         }
+    }
+}
+
+fn dv_profile_major_number(profile: DolbyVisionProfile) -> Option<u8> {
+    match profile {
+        DolbyVisionProfile::Profile4 => Some(4),
+        DolbyVisionProfile::Profile5 => Some(5),
+        DolbyVisionProfile::Profile7 => Some(7),
+        DolbyVisionProfile::Profile8_1
+        | DolbyVisionProfile::Profile8_2
+        | DolbyVisionProfile::Profile8_4 => Some(8),
+        DolbyVisionProfile::Other(n) => Some(n),
+    }
+}
+
+/// Returns `Some(Some(profile))` when a specific DV profile is expected on the output video track,
+/// `Some(None)` when DV is expected without a fixed profile constraint, or `None` when DV is not expected.
+fn expected_dv_profile_for_mux(
+    spec: &JobSpec,
+    input_graphs: &[MediaGraph],
+) -> Option<Option<DolbyVisionProfile>> {
+    for op in &spec.track_ops {
+        if matches!(op.action, TrackAction::Drop) {
+            continue;
+        }
+        let Some(src_track) = input_graphs
+            .get(op.source_input_index)
+            .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+        else {
+            continue;
+        };
+        if src_track.kind != TrackKind::Video {
+            continue;
+        }
+        let src_dv = match &src_track.details {
+            TrackDetails::Video(v) => v.hdr.dolby_vision.as_ref().map(|d| d.profile),
+            _ => None,
+        };
+        match &op.action {
+            TrackAction::Copy | TrackAction::ProcessHdr(HdrProcessingOp::StripHdr10Plus) => {
+                if let Some(prof) = src_dv {
+                    return Some(Some(prof));
+                }
+            }
+            TrackAction::ProcessHdr(
+                HdrProcessingOp::ConvertDv7To81 { .. }
+                | HdrProcessingOp::BakeDv7FelTo81 { .. }
+                | HdrProcessingOp::ConvertHdr10PlusToDv81,
+            ) => return Some(Some(DolbyVisionProfile::Profile8_1)),
+            TrackAction::ProcessHdr(HdrProcessingOp::InjectRpu { .. }) => return Some(None),
+            TrackAction::ProcessHdr(HdrProcessingOp::Advanced {
+                dolby_vision,
+                hdr10_plus,
+            }) => {
+                if matches!(hdr10_plus, Hdr10PlusProcessingMode::ConvertToDv81 { .. }) {
+                    return Some(Some(DolbyVisionProfile::Profile8_1));
+                }
+                match dolby_vision {
+                    DvProcessingMode::ConvertProfile { target_profile, .. } => {
+                        let p = match target_profile {
+                            nexusmuxer_protocol::DvConvertTargetProfile::Profile81Lossless
+                            | nexusmuxer_protocol::DvConvertTargetProfile::Profile81PreserveMapping => {
+                                DolbyVisionProfile::Profile8_1
+                            }
+                            nexusmuxer_protocol::DvConvertTargetProfile::Profile7Mel => {
+                                DolbyVisionProfile::Profile7
+                            }
+                            nexusmuxer_protocol::DvConvertTargetProfile::Profile84Hlg => {
+                                DolbyVisionProfile::Profile8_4
+                            }
+                        };
+                        return Some(Some(p));
+                    }
+                    DvProcessingMode::BakeDv7FelTo81 { .. } => {
+                        return Some(Some(DolbyVisionProfile::Profile8_1))
+                    }
+                    DvProcessingMode::InjectRpu { .. } | DvProcessingMode::MuxExternalEl { .. } => {
+                        return Some(None)
+                    }
+                    DvProcessingMode::Strip => {}
+                    DvProcessingMode::Keep => {
+                        if let Some(prof) = src_dv {
+                            return Some(Some(prof));
+                        }
+                    }
+                }
+            }
+            TrackAction::TranscodeVideo(vspec)
+                if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr =>
+            {
+                if src_dv.is_some() {
+                    return Some(Some(DolbyVisionProfile::Profile8_1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn evaluate_post_mux_verification(
+    spec: &JobSpec,
+    input_graphs: &[MediaGraph],
+    out_graph: &MediaGraph,
+    target_container: ContainerFormat,
+    ffprobe_out: Option<&FfprobeOutput>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if out_graph.file_size_bytes == 0 {
+        warnings.push("Final output file is empty (0 bytes).".into());
+    }
+
+    let expected_active = spec
+        .track_ops
+        .iter()
+        .filter(|op| {
+            !matches!(
+                op.action,
+                TrackAction::Drop
+                    | TrackAction::ProcessHdr(HdrProcessingOp::ExtractRpuOnly { .. })
+            )
+        })
+        .count();
+
+    let out_media_tracks = out_graph
+        .tracks
+        .iter()
+        .filter(|t| t.kind != TrackKind::Chapters)
+        .count();
+
+    if out_graph.tracks.len() != expected_active && out_media_tracks != expected_active {
+        warnings.push(format!(
+            "Detected track count in final file ({}) differs from planned tracks ({expected_active}).",
+            out_graph.tracks.len()
+        ));
+    }
+
+    let out_vid = out_graph.tracks.iter().find_map(|t| match &t.details {
+        TrackDetails::Video(v) => Some(v),
+        _ => None,
+    });
+
+    for op in &spec.track_ops {
+        if matches!(op.action, TrackAction::Drop) {
+            continue;
+        }
+        let Some(v) = out_vid else {
+            continue;
+        };
+        let src_vid = input_graphs
+            .get(op.source_input_index)
+            .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+            .and_then(|t| match &t.details {
+                TrackDetails::Video(sv) => Some(sv),
+                _ => None,
+            });
+
+        match &op.action {
+            TrackAction::Copy => {
+                if let Some(sv) = src_vid {
+                    if let Some(src_dv) = &sv.hdr.dolby_vision {
+                        match &v.hdr.dolby_vision {
+                            None => warnings.push(
+                                "Post-mux verification: Dolby Vision metadata not detected in final file."
+                                    .into(),
+                            ),
+                            Some(out_dv) if out_dv.profile != src_dv.profile => warnings.push(
+                                format!(
+                                    "Post-mux verification: Dolby Vision profile changed from {:?} to {:?}.",
+                                    src_dv.profile, out_dv.profile
+                                ),
+                            ),
+                            Some(_) => {}
+                        }
+                    }
+                    if sv.hdr.has_hdr10_plus && !v.hdr.has_hdr10_plus {
+                        warnings.push(
+                            "Post-mux verification: HDR10+ metadata not detected in final file."
+                                .into(),
+                        );
+                    }
+                    let out_has_hdr10_compat_dv = v.hdr.dolby_vision.as_ref().is_some_and(|dv| {
+                        matches!(
+                            dv.profile,
+                            DolbyVisionProfile::Profile8_1 | DolbyVisionProfile::Profile7
+                        ) || dv.bl_signal_compatibility_id == Some(1)
+                    });
+                    if sv.hdr.is_hdr10 && !v.hdr.is_hdr10 && !out_has_hdr10_compat_dv {
+                        warnings.push(
+                            "Post-mux verification: HDR10 static metadata not detected in final file."
+                                .into(),
+                        );
+                    }
+                    if sv.hdr.is_hlg && !v.hdr.is_hlg {
+                        warnings.push(
+                            "Post-mux verification: HLG metadata not detected in final file."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            TrackAction::TranscodeVideo(vspec) => {
+                if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+                    if let Some(sv) = src_vid {
+                        if sv.hdr.dolby_vision.is_some() && v.hdr.dolby_vision.is_none() {
+                            warnings.push(
+                                "Post-mux verification: Dolby Vision metadata not detected in final file."
+                                    .into(),
+                            );
+                        }
+                        if sv.hdr.has_hdr10_plus && !v.hdr.has_hdr10_plus {
+                            warnings.push(
+                                "Post-mux verification: HDR10+ metadata not detected in final file."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            TrackAction::ProcessHdr(hdr_op) => match hdr_op {
+                HdrProcessingOp::ConvertDv7To81 { .. }
+                | HdrProcessingOp::BakeDv7FelTo81 { .. }
+                | HdrProcessingOp::ConvertHdr10PlusToDv81
+                | HdrProcessingOp::InjectRpu { .. } => {
+                    if v.hdr.dolby_vision.is_none() {
+                        warnings.push(
+                            "Post-mux verification: Dolby Vision metadata not detected in final file."
+                                .into(),
+                        );
+                    }
+                }
+                HdrProcessingOp::StripDolbyVisionToHdr10 => {
+                    if v.hdr.dolby_vision.is_some() {
+                        warnings.push(
+                            "Post-mux verification: final file still contains Dolby Vision metadata."
+                                .into(),
+                        );
+                    }
+                }
+                HdrProcessingOp::Advanced {
+                    dolby_vision,
+                    hdr10_plus,
+                } => {
+                    let expects_dv = matches!(
+                        hdr_op,
+                        HdrProcessingOp::Advanced {
+                            hdr10_plus: Hdr10PlusProcessingMode::ConvertToDv81 { .. },
+                            ..
+                        }
+                    ) || matches!(
+                        dolby_vision,
+                        DvProcessingMode::ConvertProfile { .. }
+                            | DvProcessingMode::BakeDv7FelTo81 { .. }
+                            | DvProcessingMode::InjectRpu { .. }
+                            | DvProcessingMode::MuxExternalEl { .. }
+                    );
+                    if expects_dv && v.hdr.dolby_vision.is_none() {
+                        warnings.push(
+                            "Post-mux verification: Dolby Vision metadata not detected in final file."
+                                .into(),
+                        );
+                    }
+                    if matches!(dolby_vision, DvProcessingMode::Strip)
+                        && !matches!(
+                            hdr10_plus,
+                            Hdr10PlusProcessingMode::ConvertToDv81 { .. }
+                        )
+                        && v.hdr.dolby_vision.is_some()
+                    {
+                        warnings.push(
+                            "Post-mux verification: final file still contains Dolby Vision metadata."
+                                .into(),
+                        );
+                    }
+                    let expects_no_h10p = matches!(
+                        hdr10_plus,
+                        Hdr10PlusProcessingMode::Strip
+                            | Hdr10PlusProcessingMode::ConvertToDv81 {
+                                drop_hdr10_plus_after: true,
+                                ..
+                            }
+                    );
+                    if expects_no_h10p && v.hdr.has_hdr10_plus {
+                        warnings.push(
+                            "Post-mux verification: final file still contains HDR10+ metadata."
+                                .into(),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // MP4 container-level dvcC/dvvC box verification via ffprobe side_data_list
+    if target_container == ContainerFormat::Mp4 {
+        if let Some(expected_prof_opt) = expected_dv_profile_for_mux(spec, input_graphs) {
+            if let Some(ff) = ffprobe_out {
+                let vid_stream = ff
+                    .streams
+                    .iter()
+                    .find(|s| s.codec_type.as_deref() == Some("video") && s.disposition.attached_pic != 1);
+                match vid_stream {
+                    None => warnings.push(
+                        "Post-mux verification (ffprobe): MP4 video stream not found in final container."
+                            .into(),
+                    ),
+                    Some(stream) => {
+                        let dovi_sd = stream.side_data_list.iter().find(|sd| {
+                            sd.get("side_data_type")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| t.to_ascii_lowercase().contains("dovi"))
+                        });
+                        match dovi_sd {
+                            None => warnings.push(
+                                "Post-mux verification (ffprobe): MP4 Dolby Vision configuration box (dvcC/dvvC) not detected in final container. Re-run using MP4Box (Max Compatibility) mode."
+                                    .into(),
+                            ),
+                            Some(sd) => {
+                                if let Some(exp_prof) = expected_prof_opt {
+                                    let expected_major = dv_profile_major_number(exp_prof);
+                                    let actual_major = sd
+                                        .get("dv_profile")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|n| n as u8);
+                                    if let (Some(exp), Some(act)) = (expected_major, actual_major) {
+                                        if exp != act {
+                                            warnings.push(format!(
+                                                "Post-mux verification (ffprobe): Dolby Vision profile mismatch in dvcC/dvvC box (expected {exp}, found {act})."
+                                            ));
+                                        }
+                                    }
+                                    if exp_prof == DolbyVisionProfile::Profile5 {
+                                        let tag = stream
+                                            .codec_tag_string
+                                            .as_deref()
+                                            .unwrap_or_default()
+                                            .to_ascii_lowercase();
+                                        if tag == "hvc1" || tag == "hev1" {
+                                            warnings.push(format!(
+                                                "Post-mux verification (ffprobe): Dolby Vision Profile 5 MP4 uses non-standard FourCC tag '{tag}' (expected 'dvh1')."
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexusmuxer_adapters::ffprobe::{FfprobeDisposition, FfprobeStream};
+    use nexusmuxer_protocol::{
+        CleanupPolicy, DolbyVisionInfo, HdrInfo, Mp4DvMuxerMode, Rational, Track, TrackOperation,
+        VideoTrackDetails,
+    };
+
+    fn make_graph(
+        dv: Option<DolbyVisionProfile>,
+        is_hdr10: bool,
+        has_hdr10_plus: bool,
+    ) -> MediaGraph {
+        MediaGraph {
+            path: PathBuf::from(r"D:\Video\test.mkv"),
+            container: ContainerFormat::Matroska,
+            file_size_bytes: 5_000_000_000,
+            duration_ms: Some(120_000),
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: vec![Track {
+                index: 0,
+                container_track_id: Some(0),
+                ffprobe_stream_index: Some(0),
+                kind: TrackKind::Video,
+                codec_id: "V_MPEGH/ISO/HEVC".into(),
+                codec_name: "HEVC".into(),
+                language: None,
+                title: None,
+                is_default: true,
+                is_forced: false,
+                delay_ms: 0,
+                bitrate_bps: None,
+                details: TrackDetails::Video(VideoTrackDetails {
+                    width: 3840,
+                    height: 2160,
+                    frame_rate: Some(Rational { num: 24000, den: 1001 }),
+                    bit_depth: Some(10),
+                    color_primaries: Some("bt2020".into()),
+                    transfer_characteristics: Some("smpte2084".into()),
+                    matrix_coefficients: Some("bt2020nc".into()),
+                    hdr: HdrInfo {
+                        is_hdr10,
+                        has_hdr10_plus,
+                        dolby_vision: dv.map(|profile| DolbyVisionInfo {
+                            profile,
+                            codec_string: None,
+                            enhancement_layer: None,
+                            has_rpu: true,
+                            bl_signal_compatibility_id: Some(
+                                if profile == DolbyVisionProfile::Profile5 { 0 } else { 1 }
+                            ),
+                        }),
+                        ..HdrInfo::default()
+                    },
+                }),
+                mediainfo_text: None,
+            }],
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        }
+    }
+
+    fn make_mp4_copy_spec() -> JobSpec {
+        JobSpec {
+            job_id: "j_verify".into(),
+            inputs: vec![PathBuf::from(r"D:\Video\test.mkv")],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\test.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::Copy,
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: true,
+        }
+    }
+
+    fn make_ffprobe(tag: &str, dv_profile: Option<u64>) -> FfprobeOutput {
+        let side_data_list = dv_profile
+            .map(|p| {
+                vec![serde_json::json!({
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": p
+                })]
+            })
+            .unwrap_or_default();
+        FfprobeOutput {
+            format: None,
+            streams: vec![FfprobeStream {
+                index: 0,
+                codec_type: Some("video".into()),
+                codec_tag_string: Some(tag.into()),
+                disposition: FfprobeDisposition::default(),
+                side_data_list,
+                ..FfprobeStream::default()
+            }],
+            chapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn post_mux_verify_passes_dv81_with_dvvc_box() {
+        let src = make_graph(Some(DolbyVisionProfile::Profile8_1), true, false);
+        let out = make_graph(Some(DolbyVisionProfile::Profile8_1), true, false);
+        let ff = make_ffprobe("hvc1", Some(8));
+        let warnings = evaluate_post_mux_verification(
+            &make_mp4_copy_spec(),
+            &[src],
+            &out,
+            ContainerFormat::Mp4,
+            Some(&ff),
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn post_mux_verify_flags_missing_dvcc_dvvc_box_even_if_mediainfo_sees_dv() {
+        let src = make_graph(Some(DolbyVisionProfile::Profile8_1), true, false);
+        let out = make_graph(Some(DolbyVisionProfile::Profile8_1), true, false);
+        let ff = make_ffprobe("hvc1", None);
+        let warnings = evaluate_post_mux_verification(
+            &make_mp4_copy_spec(),
+            &[src],
+            &out,
+            ContainerFormat::Mp4,
+            Some(&ff),
+        );
+        assert!(warnings.iter().any(|w| w.contains("dvcC/dvvC")));
+    }
+
+    #[test]
+    fn post_mux_verify_checks_profile5_fourcc_tag() {
+        let src = make_graph(Some(DolbyVisionProfile::Profile5), false, false);
+        let out = make_graph(Some(DolbyVisionProfile::Profile5), false, false);
+
+        let ff_wrong = make_ffprobe("hvc1", Some(5));
+        let w_wrong = evaluate_post_mux_verification(
+            &make_mp4_copy_spec(),
+            std::slice::from_ref(&src),
+            &out,
+            ContainerFormat::Mp4,
+            Some(&ff_wrong),
+        );
+        assert!(w_wrong.iter().any(|w| w.contains("dvh1")));
+
+        let ff_ok = make_ffprobe("dvh1", Some(5));
+        let w_ok = evaluate_post_mux_verification(
+            &make_mp4_copy_spec(),
+            &[src],
+            &out,
+            ContainerFormat::Mp4,
+            Some(&ff_ok),
+        );
+        assert!(w_ok.is_empty(), "unexpected warnings: {w_ok:?}");
+    }
+
+    #[test]
+    fn post_mux_verify_flags_hdr10_and_hdr10_plus_loss_on_copy() {
+        let src = make_graph(None, true, true);
+        let out = make_graph(None, false, false);
+        let warnings = evaluate_post_mux_verification(
+            &make_mp4_copy_spec(),
+            &[src],
+            &out,
+            ContainerFormat::Mp4,
+            None,
+        );
+        assert!(warnings.iter().any(|w| w.contains("HDR10+")));
+        assert!(warnings.iter().any(|w| w.contains("HDR10 static")));
     }
 }

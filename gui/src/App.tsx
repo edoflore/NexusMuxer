@@ -24,6 +24,7 @@ import { MultiplexerView } from "./components/MultiplexerView";
 import type { LiveLogEntry, NodeLiveMetrics } from "./components/QueueView";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
+import { UpdateModal } from "./components/UpdateModal";
 
 const BatchView = lazy(() =>
   import("./components/BatchView").then((m) => ({ default: m.BatchView }))
@@ -64,6 +65,7 @@ import {
   type SourceEntry,
   type ToolchainStatus,
   type TrackRowState,
+  type UpdateReleaseInfo,
 } from "./types/ipc";
 import {
   dirname,
@@ -152,6 +154,8 @@ function createEmptyMuxTab(): MuxTabState {
     demuxCreateFolder: true,
     demuxPrefix: "",
     targetContainer: "matroska",
+    mp4Faststart: false,
+    mp4DvMuxer: "mp4_box",
     muxTitle: "",
     keepChapters: true,
     keepAttachments: false,
@@ -206,6 +210,15 @@ export const App: React.FC = () => {
   const [pendingInfoPath, setPendingInfoPath] = useState<string | null>(null);
   const [infoMounted, setInfoMounted] = useState(false);
 
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateReleaseInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [lastUpdateStatus, setLastUpdateStatus] = useState<string | null>(null);
+  const checkingUpdatesRef = useRef(false);
+
   useEffect(() => {
     if (activeNav === "info") {
       setInfoMounted(true);
@@ -217,6 +230,8 @@ export const App: React.FC = () => {
   const effectiveTabId = tabs.some((t) => t.id === activeTabId)
     ? activeTabId
     : tabs[0]?.id ?? "";
+  const effectiveTabIdRef = useRef<string>(effectiveTabId);
+  effectiveTabIdRef.current = effectiveTabId;
 
   const notify = useCallback((kind: ToastItem["kind"], text: string) => {
     const id = makeUid("toast");
@@ -330,8 +345,130 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void ipcApi.getAppMeta().then(setMeta).catch(() => {});
+    void ipcApi
+      .getAppSettings()
+      .then((s) => {
+        setAutoCheckUpdates(Boolean(s.auto_check_updates));
+        setSkippedUpdateVersion(s.skipped_update_version ?? null);
+      })
+      .catch(() => {
+        // Default to enabled if settings cannot be read yet; backend still gates strictly.
+      })
+      .finally(() => {
+        setSettingsLoaded(true);
+      });
     void connectAndBootstrap();
   }, [connectAndBootstrap]);
+
+  const runUpdateCheck = useCallback(
+    async (manual: boolean) => {
+      if (checkingUpdatesRef.current) return;
+      checkingUpdatesRef.current = true;
+      setCheckingUpdates(true);
+      try {
+        const res = await ipcApi.checkForUpdates(manual);
+        if (res.status === "disabled") {
+          setLastUpdateStatus(tRef.current("settings.updates.statusDisabled"));
+          return;
+        }
+        if (res.status === "update_available" && res.release) {
+          setAvailableUpdate(res.release);
+          setLastUpdateStatus(
+            tRef.current("settings.updates.statusAvailable", {
+              version: res.release.version,
+            })
+          );
+          if (manual || !res.skipped) {
+            setUpdateModalOpen(true);
+          }
+        } else {
+          setAvailableUpdate(null);
+          setLastUpdateStatus(
+            tRef.current("settings.updates.statusUpToDate", {
+              version: res.current_version,
+            })
+          );
+          if (manual) {
+            notify(
+              "success",
+              tRef.current("update.upToDateNotice", {
+                version: res.current_version,
+              })
+            );
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          const msg = extractErrorMessage(err, tRef.current("common.unexpectedError"));
+          setLastUpdateStatus(tRef.current("settings.updates.statusError"));
+          notify("error", tRef.current("update.checkFailedNotice", { error: msg }));
+        }
+      } finally {
+        checkingUpdatesRef.current = false;
+        setCheckingUpdates(false);
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    if (!settingsLoaded || !autoCheckUpdates) {
+      return;
+    }
+    const initialTimer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 4000);
+    const intervalId = window.setInterval(() => {
+      void runUpdateCheck(false);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [settingsLoaded, autoCheckUpdates, runUpdateCheck]);
+
+  const handleToggleAutoCheckUpdates = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const saved = await ipcApi.saveAppSettings({ auto_check_updates: enabled });
+        setAutoCheckUpdates(Boolean(saved.auto_check_updates));
+        if (!enabled) {
+          setLastUpdateStatus(tRef.current("settings.updates.statusDisabled"));
+          notify("info", tRef.current("settings.updates.disabledNotice"));
+        } else {
+          setLastUpdateStatus(null);
+          notify("success", tRef.current("settings.updates.enabledNotice"));
+        }
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const handleSkipUpdateVersion = useCallback(
+    async (version: string) => {
+      try {
+        const saved = await ipcApi.saveAppSettings({ skipped_update_version: version });
+        setSkippedUpdateVersion(saved.skipped_update_version ?? null);
+        setUpdateModalOpen(false);
+        notify("info", tRef.current("update.skippedNotice", { version }));
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const handleClearSkippedVersion = useCallback(async () => {
+    try {
+      const saved = await ipcApi.saveAppSettings({ skipped_update_version: "" });
+      setSkippedUpdateVersion(saved.skipped_update_version ?? null);
+      notify("info", tRef.current("settings.updates.skippedClearedNotice"));
+    } catch (err) {
+      notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+    }
+  }, [notify]);
 
   // Windows taskbar progress bar integration (like gMKVExtractGUI).
   const lastTaskbarStateRef = useRef<{ status: string; progress: number | null }>({
@@ -738,11 +875,25 @@ export const App: React.FC = () => {
   }, []);
 
   const handleCloseTab = useCallback((id: string) => {
-    setTabs((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((t) => t.id !== id);
-      return next;
-    });
+    const current = tabsRef.current;
+    const idx = current.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+
+    if (current.length <= 1) {
+      const fresh = createEmptyMuxTab();
+      tabsRef.current = [fresh];
+      setTabs([fresh]);
+      setActiveTabId(fresh.id);
+      return;
+    }
+
+    const next = current.filter((t) => t.id !== id);
+    tabsRef.current = next;
+    setTabs(next);
+    if (effectiveTabIdRef.current === id) {
+      const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+      setActiveTabId(fallback.id);
+    }
   }, []);
 
   const addFilesToTab = useCallback(
@@ -949,6 +1100,8 @@ export const App: React.FC = () => {
               outputMode: "mux",
               outputPath: resolvedOut,
               targetContainer: spec.output.target_container,
+              mp4Faststart: Boolean(spec.output.mp4_faststart),
+              mp4DvMuxer: spec.output.mp4_dv_muxer ?? "mp4_box",
               muxTitle: spec.output.title ?? "",
               keepChapters: spec.output.keep_chapters,
               keepAttachments: spec.output.keep_attachments,
@@ -1196,6 +1349,8 @@ export const App: React.FC = () => {
                 outputMode: "mux" as const,
                 outputPath: spec.output.output_path,
                 targetContainer: spec.output.target_container,
+                mp4Faststart: Boolean(spec.output.mp4_faststart),
+                mp4DvMuxer: spec.output.mp4_dv_muxer ?? "mp4_box",
                 muxTitle: spec.output.title ?? "",
                 keepChapters: spec.output.keep_chapters,
                 keepAttachments: spec.output.keep_attachments,
@@ -1461,6 +1616,7 @@ export const App: React.FC = () => {
         meta={meta}
         daemonInfo={daemonInfo}
         activeNav={activeNav}
+        availableUpdate={availableUpdate}
         onNavigate={setActiveNav}
         onNewMuxTab={handleNewTab}
         onAddSourceFiles={() => {
@@ -1477,6 +1633,10 @@ export const App: React.FC = () => {
         onPlanCurrent={() => currentTab && void planTab(currentTab.id)}
         onStartMuxCurrent={() => currentTab && void submitTab(currentTab.id, true)}
         onReconnectDaemon={() => void handleReconnect()}
+        onCheckUpdates={() => void runUpdateCheck(true)}
+        onOpenUpdateModal={() => {
+          if (availableUpdate) setUpdateModalOpen(true);
+        }}
         onQuitApp={() => void handleQuitApp()}
       />
 
@@ -1584,7 +1744,21 @@ export const App: React.FC = () => {
             )}
 
             {activeNav === "settings" && (
-              <SettingsView onNotify={notify} />
+              <SettingsView
+                currentVersion={meta?.app_version ?? "1.4.0"}
+                autoCheckUpdates={autoCheckUpdates}
+                skippedUpdateVersion={skippedUpdateVersion}
+                checkingUpdates={checkingUpdates}
+                availableUpdate={availableUpdate}
+                lastUpdateStatus={lastUpdateStatus}
+                onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+                onClearSkippedVersion={handleClearSkippedVersion}
+                onManualCheckUpdates={() => runUpdateCheck(true)}
+                onOpenUpdateModal={() => {
+                  if (availableUpdate) setUpdateModalOpen(true);
+                }}
+                onNotify={notify}
+              />
             )}
           </Suspense>
         </main>
@@ -1626,6 +1800,17 @@ export const App: React.FC = () => {
       )}
 
       <ContextMenu state={contextMenu} onClose={closeContextMenu} />
+
+      {updateModalOpen && availableUpdate && (
+        <UpdateModal
+          currentVersion={meta?.app_version ?? "1.4.0"}
+          release={availableUpdate}
+          hasRunningJobs={jobs.some((j) => j.status === "running")}
+          onClose={() => setUpdateModalOpen(false)}
+          onSkipVersion={handleSkipUpdateVersion}
+          onNotify={notify}
+        />
+      )}
     </div>
   );
 };

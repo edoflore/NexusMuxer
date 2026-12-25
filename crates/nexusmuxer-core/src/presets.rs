@@ -4,10 +4,10 @@ use nexusmuxer_protocol::{
     CustomHdr10PlusRule, CustomPresetSpec, CustomSubtitleRule, CustomVideoRule, DemuxSidecarKind,
     DemuxSidecarSpec, DolbyVisionProfile, DvConvertTargetProfile, DvProcessingMode,
     FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp,
-    JobOutputMode, JobSpec, MediaGraph, PresetApplyResult, PresetCategory, PresetInfo,
-    SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction, TrackDetails,
-    TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend, VideoHdrEncodeMode,
-    VideoRateControl, VideoTranscodeSpec,
+    JobOutputMode, JobSpec, MediaGraph, Mp4DvMuxerMode, PresetApplyResult, PresetCategory,
+    PresetInfo, SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction,
+    TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
+    VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
 };
 use std::path::PathBuf;
 use thiserror::Error;
@@ -892,6 +892,8 @@ impl RuleEngine {
                 keep_chapters: custom.keep_chapters,
                 keep_attachments: custom.keep_attachments,
                 external_chapters_input: None,
+                mp4_faststart: custom.mp4_faststart,
+                mp4_dv_muxer: custom.mp4_dv_muxer,
             }
         };
 
@@ -1089,6 +1091,8 @@ fn build_universal_mp4(
             keep_chapters: true,
             keep_attachments: false,
             external_chapters_input: None,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
@@ -1733,6 +1737,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
         let yt_spec = CustomPresetSpec {
             id: "streaming_hdr10_clean_mkv".into(),
@@ -1756,6 +1762,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
 
         store.save(&lg_spec).unwrap();
@@ -1850,6 +1858,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
 
         let info = store.save(&custom).expect("Saving custom preset should succeed");
@@ -1914,6 +1924,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
         assert!(custom_spec_to_info(&custom).requires_gpu);
 

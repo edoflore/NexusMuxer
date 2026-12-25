@@ -2,7 +2,7 @@
 ; Automatically invoked by the release build workflow: scripts\build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.0"
+  #define MyAppVersion "1.4.0"
 #endif
 
 #define MyAppName "NexusMuxer"
@@ -36,6 +36,7 @@ SolidCompression=yes
 #if VER >= 0x06070000
 WizardStyle=modern dark windows11 includetitlebar
 WizardBackColor=#0a0b0e
+WizardSmallImageBackColor=none
 #else
 WizardStyle=modern
 #endif

@@ -1,4 +1,5 @@
 mod ipc_client;
+mod updater;
 
 use ipc_client::{DaemonConnectionInfo, IpcClientManager, IpcCommandError};
 use nexusmuxer_protocol::{
@@ -22,6 +23,8 @@ pub struct AppMeta {
 pub struct AppSettings {
     pub language: Option<String>,
     pub theme: String,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
     pub settings_path: String,
 }
 
@@ -31,6 +34,10 @@ pub struct AppSettingsInput {
     pub language: Option<String>,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,9 +243,23 @@ fn get_app_settings() -> AppSettings {
         .unwrap_or("system")
         .to_string();
 
+    let auto_check_updates = map
+        .get("auto_check_updates")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let skipped_update_version = map
+        .get("skipped_update_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     AppSettings {
         language,
         theme,
+        auto_check_updates,
+        skipped_update_version,
         settings_path: settings_path.display().to_string(),
     }
 }
@@ -266,6 +287,25 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         );
     }
 
+    if let Some(auto_check) = settings.auto_check_updates {
+        obj.insert(
+            "auto_check_updates".to_string(),
+            serde_json::Value::Bool(auto_check),
+        );
+    }
+
+    if let Some(raw_skipped) = &settings.skipped_update_version {
+        let trimmed = raw_skipped.trim();
+        if trimmed.is_empty() {
+            obj.remove("skipped_update_version");
+        } else {
+            obj.insert(
+                "skipped_update_version".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+
     write_settings_map(&settings_path, &obj)?;
 
     let mut language = obj
@@ -282,10 +322,22 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         .and_then(normalize_supported_theme)
         .unwrap_or("system")
         .to_string();
+    let auto_check_updates = obj
+        .get("auto_check_updates")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let skipped_update_version = obj
+        .get("skipped_update_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     Ok(AppSettings {
         language,
         theme,
+        auto_check_updates,
+        skipped_update_version,
         settings_path: settings_path.display().to_string(),
     })
 }
@@ -493,6 +545,55 @@ async fn shutdown_owned_daemon(
     state.shutdown_owned_daemon_if_idle(force).await
 }
 
+#[tauri::command]
+async fn check_for_updates(manual: bool) -> Result<updater::UpdateCheckResult, String> {
+    let settings = get_app_settings();
+    let auto_enabled = settings.auto_check_updates;
+    let skipped = settings.skipped_update_version;
+    tokio::task::spawn_blocking(move || updater::check_for_updates(manual, auto_enabled, skipped))
+        .await
+        .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    updater_state: State<'_, Arc<updater::UpdaterState>>,
+    ipc_state: State<'_, Arc<IpcClientManager>>,
+    release: updater::UpdateReleaseInfo,
+) -> Result<updater::UpdateInstallResult, String> {
+    let state_arc = Arc::clone(updater_state.inner());
+    let app_clone = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        updater::download_and_install_update(&app_clone, &state_arc, release)
+    })
+    .await
+    .map_err(|e| format!("Update download task failed: {e}"))??;
+
+    if result.launched_installer {
+        let _ = ipc_state.shutdown_owned_daemon_if_idle(false).await;
+        let app_exit = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            app_exit.exit(0);
+        });
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+fn cancel_update_download(updater_state: State<'_, Arc<updater::UpdaterState>>) {
+    updater_state.request_cancel();
+}
+
+#[tauri::command]
+async fn open_release_url(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || updater::open_release_url(&url))
+        .await
+        .map_err(|e| format!("Failed to open release URL task: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Session mutex held for the lifetime of the GUI: the Inno Setup installer/uninstaller
@@ -501,12 +602,17 @@ pub fn run() {
 
     let ipc_manager = Arc::new(IpcClientManager::default());
     let placement_state = Arc::new(WindowPlacementState::default());
+    let updater_state = Arc::new(updater::UpdaterState::default());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ipc_manager)
         .manage(placement_state)
+        .manage(updater_state)
         .setup(|app| {
+            // Local filesystem cleanup only (zero network traffic).
+            updater::cleanup_stale_update_files();
+
             if let Some(win) = app.get_webview_window("main") {
                 let settings = get_app_settings();
                 let _ = win.set_theme(theme_pref_to_tauri(&settings.theme));
@@ -607,6 +713,10 @@ pub fn run() {
             save_job_spec_file,
             load_job_spec_file,
             shutdown_owned_daemon,
+            check_for_updates,
+            download_and_install_update,
+            cancel_update_download,
+            open_release_url,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to initialize NexusMuxer Tauri application");

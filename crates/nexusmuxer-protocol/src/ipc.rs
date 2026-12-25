@@ -6,7 +6,7 @@ use crate::hdr::{
 };
 use crate::job::{
     DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource, JobSpec,
-    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
+    Mp4DvMuxerMode, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
     VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
@@ -350,6 +350,12 @@ pub struct CustomPresetSpec {
     /// When `is_demux` is true, extract HDR10+ dynamic metadata (.json) from video tracks.
     #[serde(default)]
     pub demux_extract_hdr10_plus: bool,
+    /// When `true` and targeting MP4/MOV, FFmpeg appends `-movflags +faststart` (2nd pass).
+    #[serde(default)]
+    pub mp4_faststart: bool,
+    /// Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.
+    #[serde(default)]
+    pub mp4_dv_muxer: Mp4DvMuxerMode,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -640,6 +646,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
         let c_json = serde_json::to_string(&custom).unwrap();
         let parsed_c: CustomPresetSpec = serde_json::from_str(&c_json).unwrap();
@@ -648,8 +656,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.9.0".into(),
-                daemon_version: "1.3.0".into(),
+                protocol_version: "1.10.0".into(),
+                daemon_version: "1.4.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };
@@ -718,6 +726,8 @@ mod tests {
             demux_extract_bl: false,
             demux_extract_el: false,
             demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
         };
         let gpu_json = serde_json::to_string(&gpu_custom).unwrap();
         let parsed_gpu: CustomPresetSpec = serde_json::from_str(&gpu_json).unwrap();
@@ -725,6 +735,48 @@ mod tests {
             parsed_gpu.video_rule,
             CustomVideoRule::TranscodeGpu {
                 backend: Some(VideoEncoderBackend::QsvEncC),
+                ..
+            }
+        ));
+
+        // Backward-compatible defaults for missing mp4_faststart / mp4_dv_muxer fields
+        let legacy_mux_json = r#"{
+            "mode": "mux",
+            "output_path": "D:\\Video\\out.mp4",
+            "target_container": "mp4",
+            "title": null,
+            "keep_chapters": true,
+            "keep_attachments": false,
+            "external_chapters_input": null
+        }"#;
+        let legacy_mux: crate::job::JobOutputMode = serde_json::from_str(legacy_mux_json).unwrap();
+        assert!(matches!(
+            legacy_mux,
+            crate::job::JobOutputMode::Mux {
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                ..
+            }
+        ));
+
+        // Explicit mp4_faststart / mp4_dv_muxer roundtrip
+        let fast_mux = crate::job::JobOutputMode::Mux {
+            output_path: PathBuf::from(r"D:\Video\fast.mp4"),
+            target_container: ContainerFormat::Mp4,
+            title: None,
+            keep_chapters: true,
+            keep_attachments: false,
+            external_chapters_input: None,
+            mp4_faststart: true,
+            mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
+        };
+        let fast_json = serde_json::to_string(&fast_mux).unwrap();
+        let parsed_fast: crate::job::JobOutputMode = serde_json::from_str(&fast_json).unwrap();
+        assert!(matches!(
+            parsed_fast,
+            crate::job::JobOutputMode::Mux {
+                mp4_faststart: true,
+                mp4_dv_muxer: Mp4DvMuxerMode::FfmpegFastRemux,
                 ..
             }
         ));

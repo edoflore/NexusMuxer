@@ -2,12 +2,18 @@ import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import logoUrl from "../assets/logo.png";
 import { useI18n } from "../i18n";
-import type { AppMeta, AppNavSection, DaemonConnectionInfo } from "../types/ipc";
+import type {
+  AppMeta,
+  AppNavSection,
+  DaemonConnectionInfo,
+  UpdateReleaseInfo,
+} from "../types/ipc";
 
 interface MenuBarProps {
   meta: AppMeta | null;
   daemonInfo: DaemonConnectionInfo | null;
   activeNav: AppNavSection;
+  availableUpdate: UpdateReleaseInfo | null;
   onNavigate: (section: AppNavSection) => void;
   onNewMuxTab: () => void;
   onAddSourceFiles: () => void;
@@ -17,6 +23,8 @@ interface MenuBarProps {
   onPlanCurrent: () => void;
   onStartMuxCurrent: () => void;
   onReconnectDaemon: () => void;
+  onCheckUpdates: () => void;
+  onOpenUpdateModal: () => void;
   onQuitApp: () => void;
 }
 
@@ -26,6 +34,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
   meta,
   daemonInfo,
   activeNav,
+  availableUpdate,
   onNavigate,
   onNewMuxTab,
   onAddSourceFiles,
@@ -35,6 +44,8 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
   onPlanCurrent,
   onStartMuxCurrent,
   onReconnectDaemon,
+  onCheckUpdates,
+  onOpenUpdateModal,
   onQuitApp,
 }) => {
   const { t } = useI18n();
@@ -191,6 +202,10 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
             </button>
             {openMenu === "help" && (
               <div className="menu-dropdown">
+                <button className="menu-action" onClick={() => runAndClose(onCheckUpdates)}>
+                  <span>{t("menu.checkUpdates")}</span>
+                </button>
+                <div className="menu-sep" />
                 <button className="menu-action" onClick={() => runAndClose(() => setShowAbout(true))}>
                   <span>{t("menu.about")}</span>
                 </button>
@@ -200,9 +215,19 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
         </div>
 
         <div className="menu-bar-right">
+          {availableUpdate && (
+            <button
+              type="button"
+              className="update-pill"
+              onClick={onOpenUpdateModal}
+              title={t("update.modalTitle")}
+            >
+              {t("menu.updateAvailablePill", { version: availableUpdate.version })}
+            </button>
+          )}
           <span>
-            NexusMuxer v{meta?.app_version ?? "1.3.0"} • IPC v
-            {meta?.protocol_version ?? "1.9.0"}
+            NexusMuxer v{meta?.app_version ?? "1.4.0"} • IPC v
+            {meta?.protocol_version ?? "1.10.0"}
           </span>
         </div>
       </header>
@@ -225,7 +250,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
                 />
                 <div>
                   <div style={{ fontSize: 15, fontWeight: 700 }}>
-                    NexusMuxer (NexMux) v{meta?.app_version ?? "1.3.0"}
+                    NexusMuxer (NexMux) v{meta?.app_version ?? "1.4.0"}
                   </div>
                   <div style={{ color: "var(--text-secondary)", marginTop: 2 }}>
                     {t("about.subtitle")}
@@ -236,11 +261,11 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
                 <span className="prop-label">{t("about.author")}</span>
                 <span>Edoardo Flore</span>
                 <span className="prop-label">{t("about.guiVersion")}</span>
-                <span className="mono">{meta?.app_version ?? "1.3.0"}</span>
+                <span className="mono">{meta?.app_version ?? "1.4.0"}</span>
                 <span className="prop-label">{t("about.daemonVersion")}</span>
                 <span className="mono">{daemonInfo?.daemon_version ?? "-"}</span>
                 <span className="prop-label">{t("about.ipcProtocol")}</span>
-                <span className="mono">{meta?.protocol_version ?? "1.9.0"} (NDJSON Named Pipe)</span>
+                <span className="mono">{meta?.protocol_version ?? "1.10.0"} (NDJSON Named Pipe)</span>
                 <span className="prop-label">{t("about.namedPipe")}</span>
                 <span className="mono">{meta?.pipe_name ?? "\\\\.\\pipe\\nexusmuxer-ipc"}</span>
                 <span className="prop-label">{t("about.codeLicense")}</span>

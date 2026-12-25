@@ -1730,23 +1730,27 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexusmuxer-gui"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "nexusmuxer-protocol",
  "nexusmuxer-win32",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "url",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "nexusmuxer-protocol"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1754,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-win32"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]

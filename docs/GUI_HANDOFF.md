@@ -9,8 +9,8 @@ Rust back-end over the NDJSON IPC protocol, without needing to inspect the inter
 ## 1. Identity, Paths, and Daemon Lifecycle
 
 - **Official Name:** NexusMuxer (short alias: NexMux)
-- **Back-End Version:** `1.3.0` (see `Cargo.toml` for current release version)
-- **IPC Protocol Version:** `1.9.0` (GPU transcode `target_fps`/`fps_mode`/`preserve_audio_pitch`, live `ffmpeg_nvenc_available`/`ffmpeg_nvenc_error` hardware probe, `cancel_analysis` for abortable HDR analyses, composable `HdrProcessingOp::Advanced` & `CustomVideoRule::AdvancedHdr`, independent `DemuxSidecarSpec` tracks in Demux mode, `resolve_output_path` collision suffixing, Complex FEL detection & Profile 7 → 8.1 FEL baking, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export, live `AnalysisProgress` events; see `crates/nexusmuxer-protocol`)
+- **Back-End Version:** `1.4.0` (see `Cargo.toml` for current release version)
+- **IPC Protocol Version:** `1.10.0` (optional `mp4_faststart` and `mp4_dv_muxer` on `JobOutputMode::Mux` / `CustomPresetSpec` for single-pass MP4/DV remux with automatic `MP4Box` fallback and `ffprobe` `dvcC`/`dvvC` verification, GPU transcode `target_fps`/`fps_mode`/`preserve_audio_pitch`, live `ffmpeg_nvenc_available`/`ffmpeg_nvenc_error` hardware probe, `cancel_analysis` for abortable HDR analyses, composable `HdrProcessingOp::Advanced` & `CustomVideoRule::AdvancedHdr`, independent `DemuxSidecarSpec` tracks in Demux mode, `resolve_output_path` collision suffixing, Complex FEL detection & Profile 7 → 8.1 FEL baking, dynamic HDR/RPU diagnostics with L1/L2/L8/HDR10+ charts, fake/static DV detector, RPU Metadata Studio, PNG chart export, live `AnalysisProgress` events; see `crates/nexusmuxer-protocol`)
 - **Windows IPC Channel (Named Pipe):** `\\.\pipe\nexusmuxer-ipc`
 - **IPC Fallback (embedding/debug):** `nexusmuxer.exe serve --stdio`
 - **Win32 Session AppMutex:** `NexusMuxerAppMutex` (shared with Inno Setup `AppMutex`)
@@ -49,7 +49,7 @@ broadcast events for all active jobs (`kind: "event"`).
 
 ### Example Responses and Events (`IpcMessage`)
 ```json
-{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.9.0","daemon_version":"1.3.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
+{"kind":"response","id":"req-1","result":{"type":"pong","data":{"protocol_version":"1.10.0","daemon_version":"1.4.0","pipe_name":"\\\\.\\pipe\\nexusmuxer-ipc"}}}
 {"kind":"event","event":{"event":"node_progress","job_id":"a1b2c3d4e5f6","node_id":"dv7_to_81_pipe_op0","percent":42.5,"throughput_mb_s":null,"eta_seconds":51}}
 {"kind":"error","id":"req-9","code":-32007,"message":"Pre-flight validation failed","details":{"is_valid":false,"issues":[...]}}
 ```

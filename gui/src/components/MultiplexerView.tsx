@@ -136,6 +136,10 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
   }, [presets, selectedPresetId]);
 
   useEffect(() => {
+    setShowDecisions(true);
+  }, [tab?.id]);
+
+  useEffect(() => {
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -943,25 +947,35 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
             key={item.id}
             className={`job-tab ${item.id === tab.id ? "active" : ""}`}
             onClick={() => onSelectTab(item.id)}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                onCloseTab(item.id);
+              }
+            }}
             title={tabTitle(item)}
           >
             <Layers size={13} />
             <span className="job-tab-title">{tabTitle(item)}</span>
-            {tabs.length > 1 && (
-              <button
-                className="job-tab-close"
-                title={t("mux.closeTab")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(item.id);
-                }}
-              >
-                <X size={12} />
-              </button>
-            )}
+            <button
+              type="button"
+              className="job-tab-close"
+              title={t("mux.closeTab")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCloseTab(item.id);
+              }}
+            >
+              <X size={12} />
+            </button>
           </div>
         ))}
-        <button className="job-tab-add" onClick={onNewTab} title={t("mux.newTab")}>
+        <button
+          type="button"
+          className="job-tab-add"
+          onClick={onNewTab}
+          title={t("mux.newTab")}
+        >
           <Plus size={15} />
         </button>
       </div>
@@ -1526,6 +1540,46 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                           <option value="mov">MOV (.mov)</option>
                         </select>
                       </div>
+
+                      {tab.targetContainer === "mp4" && (
+                        <div className="prop-row" title={t("mux.mp4DvMuxerTooltip")}>
+                          <label className="prop-label">{t("mux.mp4DvMuxer")}</label>
+                          <select
+                            value={tab.mp4DvMuxer}
+                            onChange={(e) =>
+                              updateCurrent((prev) => ({
+                                ...prev,
+                                mp4DvMuxer: e.target.value as typeof prev.mp4DvMuxer,
+                                validationReport: null,
+                                dagPlan: null,
+                              }))
+                            }
+                          >
+                            <option value="mp4_box">{t("mux.mp4DvMuxer.mp4Box")}</option>
+                            <option value="ffmpeg_fast_remux">
+                              {t("mux.mp4DvMuxer.ffmpegFastRemux")}
+                            </option>
+                          </select>
+                        </div>
+                      )}
+
+                      {(tab.targetContainer === "mp4" || tab.targetContainer === "mov") && (
+                        <label className="prop-inline" title={t("mux.mp4FaststartTooltip")}>
+                          <input
+                            type="checkbox"
+                            checked={tab.mp4Faststart}
+                            onChange={(e) =>
+                              updateCurrent((prev) => ({
+                                ...prev,
+                                mp4Faststart: e.target.checked,
+                                validationReport: null,
+                                dagPlan: null,
+                              }))
+                            }
+                          />
+                          <span>{t("mux.mp4Faststart")}</span>
+                        </label>
+                      )}
 
                       <div className="prop-row">
                         <label className="prop-label">{t("mux.fileTitle")}</label>

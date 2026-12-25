@@ -8,7 +8,8 @@
 param(
     [string]$SourceImage = "",
     [string]$AppVersion = "1.0",
-    [switch]$WizardBackOnly
+    [switch]$WizardBackOnly,
+    [switch]$WizardSmallOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -659,9 +660,12 @@ public static class NexusBrandRenderer
         var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.CompositingQuality = CompositingQuality.HighQuality;
             g.SmoothingMode = SmoothingMode.HighQuality;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.Clear(Color.FromArgb(14, 16, 21));
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(Color.Transparent);
 
             float iconSize = Math.Min(width, height) * 0.84f;
             float x = (width - iconSize) * 0.5f;
@@ -737,6 +741,26 @@ if ($WizardBackOnly) {
     return
 }
 
+if ($WizardSmallOnly) {
+    Write-Host "==> Generating transparent small wizard logo (assets\wizard-small.*)" -ForegroundColor Cyan
+    $Icon256 = [NexusBrandRenderer]::RenderSquircleIcon($MetallicLogo, 256, $false)
+    $Icon128 = [NexusBrandRenderer]::RenderSquircleIcon($MetallicLogo, 128, $false)
+    $WizSmallPng = [NexusBrandRenderer]::RenderWizardSmall($Icon256, 116, 116)
+    $WizSmall2x = [NexusBrandRenderer]::RenderWizardSmall($Icon256, 110, 116)
+    $WizSmall1x = [NexusBrandRenderer]::RenderWizardSmall($Icon128, 55, 58)
+    [NexusBrandRenderer]::SavePng($WizSmallPng, (Join-Path $AssetsDir "wizard-small.png"))
+    [NexusBrandRenderer]::SaveBmp24($WizSmall2x, (Join-Path $AssetsDir "wizard-small@2x.bmp"))
+    [NexusBrandRenderer]::SaveBmp24($WizSmall1x, (Join-Path $AssetsDir "wizard-small.bmp"))
+    $WizSmallPng.Dispose()
+    $WizSmall2x.Dispose()
+    $WizSmall1x.Dispose()
+    $Icon256.Dispose()
+    $Icon128.Dispose()
+    $MetallicLogo.Dispose()
+    Write-Host "`nSmall wizard logo assets\wizard-small.* generated successfully!" -ForegroundColor Green
+    return
+}
+
 $Icons = @{}
 $AllSizes = @(16, 24, 30, 32, 44, 48, 50, 64, 71, 89, 107, 128, 142, 150, 256, 284, 310, 512, 1024)
 
@@ -788,9 +812,10 @@ $WizLarge1x = [NexusBrandRenderer]::RenderWizardLarge($Icons[256], 164, 314, $Ap
 [NexusBrandRenderer]::SaveBmp24($WizLarge2x, (Join-Path $AssetsDir "wizard-large@2x.bmp"))
 [NexusBrandRenderer]::SaveBmp24($WizLarge1x, (Join-Path $AssetsDir "wizard-large.bmp"))
 
-$WizSmall2x = [NexusBrandRenderer]::RenderWizardSmall($Icons[128], 110, 116)
+$WizSmallPng = [NexusBrandRenderer]::RenderWizardSmall($Icons[256], 116, 116)
+$WizSmall2x = [NexusBrandRenderer]::RenderWizardSmall($Icons[256], 110, 116)
 $WizSmall1x = [NexusBrandRenderer]::RenderWizardSmall($Icons[128], 55, 58)
-[NexusBrandRenderer]::SavePng($WizSmall2x, (Join-Path $AssetsDir "wizard-small.png"))
+[NexusBrandRenderer]::SavePng($WizSmallPng, (Join-Path $AssetsDir "wizard-small.png"))
 [NexusBrandRenderer]::SaveBmp24($WizSmall2x, (Join-Path $AssetsDir "wizard-small@2x.bmp"))
 [NexusBrandRenderer]::SaveBmp24($WizSmall1x, (Join-Path $AssetsDir "wizard-small.bmp"))
 
@@ -799,6 +824,7 @@ $WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, 1000, 700)
 
 $WizLarge2x.Dispose()
 $WizLarge1x.Dispose()
+$WizSmallPng.Dispose()
 $WizSmall2x.Dispose()
 $WizSmall1x.Dispose()
 $WizBack.Dispose()

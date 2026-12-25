@@ -40,6 +40,13 @@ export type CustomAudioRule =
 export type TargetAudioCodec =
   "eac3" | "ac3" | "aac" | "flac" | "alac" | "pcm_s24le" | "pcm_s16le" | "wav_s24le" | "wav_s16le" | "opus";
 /**
+ * Selects the MP4 muxing engine when the output contains Dolby Vision video.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "Mp4DvMuxerMode".
+ */
+export type Mp4DvMuxerMode = "mp4_box" | "ffmpeg_fast_remux";
+/**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "CustomSubtitleRule".
  */
@@ -534,6 +541,14 @@ export type JobOutputMode =
       keep_attachments: boolean;
       keep_chapters: boolean;
       mode: "mux";
+      /**
+       * Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.
+       */
+      mp4_dv_muxer?: Mp4DvMuxerMode & string;
+      /**
+       * When `true`, FFmpeg MP4/MOV muxer appends `-movflags +faststart` (second pass relocating the `moov` atom to the start of the file for progressive HTTP streaming). Defaults to `false` for single-pass local playback speed.
+       */
+      mp4_faststart?: boolean;
       output_path: string;
       target_container: ContainerFormat;
       title?: string | null;
@@ -1283,6 +1298,14 @@ export interface CustomPresetSpec {
   is_demux?: boolean;
   keep_attachments?: boolean;
   keep_chapters?: boolean;
+  /**
+   * Selects `Mp4Box` (default) vs `FfmpegFastRemux` when outputting Dolby Vision to `.mp4`.
+   */
+  mp4_dv_muxer?: Mp4DvMuxerMode & string;
+  /**
+   * When `true` and targeting MP4/MOV, FFmpeg appends `-movflags +faststart` (2nd pass).
+   */
+  mp4_faststart?: boolean;
   name: string;
   /**
    * Default languages for this preset (used when the request does not specify others).

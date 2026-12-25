@@ -1,8 +1,73 @@
-# NexusMuxer (NexMux) v1.5.0
+<div align="center">
 
-**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams — built to handle everything from everyday remuxes to 70–400 GB 4K/8K UHD files safely and atomically.
+![NexusMuxer — High-Performance Media Muxing, Dynamic HDR & Selective Transcoding Suite](assets/readme/banner-hero.png)
 
-It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a **Tauri v2 + React/TypeScript desktop GUI** featuring light/dark/system themes, Windows taskbar progress integration, persistent window placement, live queue logs, batch folder processing, and custom Smart Presets.
+<p>
+  <a href="https://github.com/edoflore/nexusmuxer/releases/latest">
+    <img src="https://img.shields.io/badge/Release-v1.5.0-2d6cb5?style=flat-square" alt="Release v1.5.0" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-1e293b?style=flat-square" alt="Platform Windows x64" />
+  <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20Tauri%20v2-334155?style=flat-square" alt="Rust + Tauri v2" />
+  <img src="https://img.shields.io/badge/IPC%20Protocol-v1.11.0-475569?style=flat-square" alt="IPC Protocol v1.11.0" />
+  <img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-16a34a?style=flat-square" alt="License MIT OR Apache-2.0" />
+</p>
+
+<p>
+  <a href="#download--installation"><strong>Download</strong></a> ·
+  <a href="#interface-preview"><strong>Interface</strong></a> ·
+  <a href="#technical-deep-dive"><strong>Technical Deep Dive</strong></a> ·
+  <a href="#licenses--third-party-notices"><strong>Licenses</strong></a>
+</p>
+
+</div>
+
+---
+
+## What Is NexusMuxer?
+
+**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams. It handles everything from quick everyday remuxes to **80+ GB** 4K/8K UHD files safely, atomically, and offline.
+
+### Why It Was Built
+
+Working with high-bitrate UHD media usually means juggling half a dozen command-line utilities, hand-written scripts, and massive temporary writes just to inspect dynamic HDR metadata, convert incompatible profiles, transcode surround audio, or OCR graphical subtitles. **NexusMuxer** was born to solve that workflow fragmentation: it places proven open-source media tools behind one deterministic **5-crate Rust engine** and a fast, responsive desktop interface — with pre-flight safety checks, in-RAM streaming pipes, and zero orphan processes.
+
+### At a Glance
+
+- **One Unified Workspace:** Remux, demux, inspect, batch-process, and selectively transcode video, audio, subtitles, and chapters from a single window or CLI.
+- **Built for 80+ GB Files:** Atomic `.part.<ext>` writes, free-space pre-flight checks, in-RAM streaming pipes, and Windows Job Objects keep large jobs safe and responsive.
+- **Dynamic HDR & DV Native:** Profile 7 → 8.1 conversion, Complex FEL detection and baking, L1/L2/L8/HDR10+ charts, fake/static DV detection, and an RPU metadata editor.
+- **Smart Compatibility Tools:** Composable Smart Presets (built-in and custom), hardware-accelerated & CPU `x264`/`x265` encoding, graphical subtitle OCR, and folder batch queues.
+- **Offline-First & Transparent:** Zero telemetry, an opt-out verified auto-updater that makes zero network requests when disabled, 8 UI languages, and System/Dark/Light themes.
+
+---
+
+<div align="center">
+
+![NexusMuxer Architecture — Inputs, Rust DAG Engine, Outputs](assets/readme/banner-architecture.png)
+
+</div>
+
+---
+
+## Interface Preview
+
+The main **Multiplexer** adapts automatically to your OS theme (Dark and Light shown below):
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/gui-multiplexer-light.png" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/gui-multiplexer-dark.png" />
+    <img src="assets/readme/gui-multiplexer-dark.png" alt="NexusMuxer Multiplexer Workspace" width="100%" />
+  </picture>
+  <sub><em>Multiplexer workspace — track inspection, composable DV/HDR options, audio conversion, subtitle OCR, and live status telemetry.</em></sub>
+</div>
+
+<br />
+
+| Dynamic HDR & FEL Diagnostics | Job Queue & Live Logs | Smart Preset Editor |
+| :---: | :---: | :---: |
+| ![Dynamic HDR and FEL Diagnostics](assets/readme/gui-hdr-diagnostics-dark.png) | ![Job Queue and Live Engine Logs](assets/readme/gui-queue-dark.png) | ![Smart Preset Editor](assets/readme/gui-presets-dark.png) |
+| <sub>Complex FEL verdict, static/fake DV detector, and interactive L1/L2/L8/HDR10+ charts.</sub> | <sub>Live progress, throughput, ETA, collapsible error rows, and real-time engine logs.</sub> | <sub>Built-in and custom rule-based presets stored in `%AppData%\NexusMuxer\presets\`.</sub> |
 
 ---
 
@@ -10,52 +75,151 @@ It unifies a **5-crate Rust backend** (`nexusmuxer.exe` / `nexmux.exe`) with a *
 
 Pre-built Windows x64 binaries are available on the [Releases page](https://github.com/edoflore/nexusmuxer/releases/latest):
 
-- **Installer (`.exe` — Recommended):** `NexusMuxer-v1.5.0-Setup.exe` — Complete desktop suite with the bundled open-source toolchain. Supports per-user installation without administrator privileges (`%LocalAppData%\Programs\NexusMuxer`) or system-wide installation (`%ProgramFiles%\NexusMuxer`).
-- **Portable (`.zip`):** `NexusMuxer-v1.5.0-Portable-x64.zip` — Extract anywhere and launch `NexusMuxer-v1.5.0.exe` directly (no installation required).
-- **Checksums:** `SHA256SUMS.txt` — Verify downloaded files with PowerShell `Get-FileHash`.
+| Package | File | Notes |
+| :--- | :--- | :--- |
+| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.5.0-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
+| **Portable (`.zip`)** | `NexusMuxer-v1.5.0-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.5.0.exe` directly with no installation required. |
+| **Checksums** | `SHA256SUMS.txt` | Verify download integrity via PowerShell `Get-FileHash`. |
 
 ---
 
-## Key Features
+<a id="technical-deep-dive"></a>
 
-- **Unified Media Engine:** Orchestrates an isolated external toolchain (`FFmpeg`, `MKVToolNix`, `GPAC/MP4Box`, `dovi_tool`, `hdr10plus_tool`, `tsMuxeR`, `MediaInfo CLI`, `NVEncC64`, `QSVEncC64`, `VCEEncC64`, `SubtitleEdit CLI / SeConv`).
-- **Safe High-Volume I/O:** Atomic `.part.<ext>` writes with commit-on-zero-exit, pre-flight free-space checks (`GetDiskFreeSpaceExW`), Windows Job Objects (`KILL_ON_JOB_CLOSE`), and `BelowNormal` CPU priority with EcoQoS disabled.
-- **Dynamic HDR & DV Workflows:** Profile 7 to 8.1 conversion, RPU/HDR10+ sidecar extraction and injection, streaming in-RAM pipe nodes (`ffmpeg | dovi_tool/hdr10plus_tool`), and hardware auto-crop.
-- **Smart MP4/MOV Remux:** Direct single-pass FFmpeg remux for standard (non-DV) MP4/MOV outputs (preserving MPEG-TS PTS/DTS/sync tables on Open-GOP 8K/4K HEVC streams) with automatic `MP4Box` routing for DV streams (`dvcC`/`dvvC`).
-- **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
-- **CPU `x264`/`x265` Transcoding, Hardware-Filtered Menus, MP4/MKV Fixes & OS Theme Fix (v1.5.0):** High-quality CPU software video transcoding (`x264` / `x265` via `VideoEncoderBackend::FfmpegCpu`, IPC protocol **v1.11.0**) with CRF/ABR control, presets (`veryfast..veryslow`, default `slow`), 10-bit HDR10/HLG signaling, and Dolby Vision Profile 8.1 RPU + HDR10+ injection for `libx265`; hardware-filtered encoder backend menus across Track Properties and Preset Editor (both Video Transcode and FEL Bake) hiding unavailable GPU vendors/encoders and removing checkmarks from backend options; MP4/MKV muxing fixes (`mkvmerge -J` container identification across all containers with native track-number matching, FFmpeg fallback extraction when a track lacks a `mkvmerge` ID, and `mov_text`/`tx3g` timed-text subtitle extraction as `.srt` via `-c:s srt -f srt`); and true Windows OS theme detection via `HKCU\...\Themes\Personalize\AppsUseLightTheme` so the `System (Default)` `OS: Dark/Light` badge stays accurate when overriding the window theme.
-- **Fast Single-Pass MP4/DV Remux, Info Tool Tabs, Auto-Updater & UI Polish (v1.4.0):** Optional **FFmpeg Single-Pass (Fast Remux)** mode for dynamic HDR (DV) Profile 5/8.x container-to-container MP4 copy (dynamic `dvh1`/`hvc1` FourCC tagging, automatic fallback to `MP4Box` for Profile 7, `.mov`, or processed/encoded video, and mandatory post-mux `ffprobe` `dvcC`/`dvvC` + `MediaInfo` HDR verification); `-movflags +faststart` disabled by default and exposed as an optional checkbox for true single-pass local MP4/MOV remux speed; multi-tab **Info Tool** workspace matching the Multiplexer tab bar (independent MediaGraph, Auto-Crop, FEL, and HDR state per tab plus multi-file drag-and-drop) with an always-clickable single-tab `X` close button resetting to the default empty state in both Multiplexer and Info Tool; streamlined Job Queue layout (removed `Nodes` column, dynamic `Folder` column width with reserved scrollbar gutter so only `Telemetry` resizes); theme-aware ISO 639-2 language combobox; transparent installer header logo; and a **secure opt-out auto-updater** (native Windows WinHTTP TLS 1.2/1.3, strict GitHub host allowlist, manual redirect validation, mandatory `SHA256SUMS.txt` constant-time SHA-256 + `WinVerifyTrust` Authenticode verification, strict WebView CSP, and zero network activity when disabled in Settings).
-- **GPU Video FPS Conversion, FFmpeg NVENC Pre-Flight & UI Ergonomics (v1.3.0):** Target frame-rate conversion inside GPU video transcoding (common presets + custom FPS) with selectable **Keep duration** (frame resampling) or **Change duration** (1:1 frame pacing with automatic same-input audio tempo/pitch, subtitle, and chapter recalibration); live FFmpeg NVENC runtime driver/API capability probing with one-click `NVEncC64` fallback and clean raw-stream metadata; instant cancellation of in-progress Dynamic HDR / RPU analyses (`cancel_analysis` with orphan-free Win32 process cleanup); compact collapsible Job Queue rows with expandable error logs; and per-track detail/JSON copy actions in Info Tool.
-- **Streamlined DV/HDR & Demux Workflows (v1.2.0):** Composable Advanced DV & HDR track options, independent subordinate DV/HDR10+ demux tracks (RPU, BL.hevc, EL.hevc, HDR10+ JSON), smart conditional audio core extraction, automatic output collision suffixing (`_2`, `_3`, …), persistent error toasts, cached fast PNG plot export, and timeout-free long dynamic HDR analyses.
-- **Complex FEL Detection & Baking (v1.1.0):** Inspects Dolby Vision Profile 7 streams for complex Enhancement Layer brightness/reshaping data (with optional VapourSynth pixel verification) and supports automated Profile 7 → 8.1 FEL baking via `VapourSynth` + `felbaker` piped to `NVEncC64`, `QSVEncC64`, `VCEEncC64`, or `libx265`.
-- **Dynamic HDR Diagnostics & RPU Studio (v1.1.0):** Interactive L1/L2/L8 Dolby Vision and HDR10+ luminance/trim charts, static/fake Dolby Vision detection, high-resolution PNG plot export, and atomic RPU metadata editing (`dovi_tool editor`) with before/after summaries.
-- **Instant GPU Caching & Multi-GPU Routing (v1.0.1):** Persistent GPU & toolchain caches in `%AppData%\NexusMuxer\` (<30 ms warm startup), non-blocking GUI boot, separate encode/decode capability tracking, and workload-aware hybrid GPU routing (e.g. Intel QSV AV1 decode alongside discrete GPU HEVC 10-bit / DV encode).
-- **Desktop UX (v1.0.0+):**
-  - Native Windows taskbar progress bar during active jobs.
-  - Persistent window position, size, and maximized state (multi-monitor aware).
-  - Visual theme selector: **System (default)**, **Dark**, or **Light**.
-  - 8 UI languages (`en`, `it`, `es`, `fr`, `pt`, `de`, `ru`, `zh`).
-  - Non-admin per-user installation (`%LocalAppData%\Programs\NexusMuxer`) and admin system-wide installation (`%ProgramFiles%\NexusMuxer`).
+<details>
+<summary><strong>Technical Deep Dive — Architecture, HDR/DV Engine, Encoders, IPC Protocol, CLI &amp; Release History</strong></summary>
+
+<br />
+
+### 1. Core Architecture &amp; 5-Crate Rust Workspace
+
+NexusMuxer targets **`x86_64-pc-windows-msvc`** and separates its back-end into five focused Rust crates so the execution engine, OS supervision layer, external tool adapters, IPC contract, and desktop UI stay cleanly decoupled:
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `nexusmuxer-protocol` | Shared IPC protocol `v1.11.0` contract (`MediaGraph`, `JobSpec`, `DagPlan`, `ValidationReport`, `JobEvent`, `HardwareCapabilities`, `AutoCropResult`, `CustomPresetSpec`, `BatchScanResult`, `TrackKind::Chapters`, etc.) and automated JSON Schema export. |
+| `nexusmuxer-win32` | Native Windows primitives: `CREATE_NO_WINDOW`, `Win32JobObject` (`KILL_ON_JOB_CLOSE`), `Win32AppMutex`, `ProcessPriority::BelowNormal`, EcoQoS opt-out, free-space probing via `GetDiskFreeSpaceExW`, Named Pipe ACLs, and extended-length `\\?\` paths. |
+| `nexusmuxer-adapters` | Structured wrappers for `ffprobe`, `MediaInfo CLI`, `mkvmerge -J` container/track identification, and hardware-accelerated auto-crop detection. |
+| `nexusmuxer-core` | `ToolchainManager`, `HardwareProber`, `MediaInspector`, `ScratchManager`, process supervisor, `DagExecutor`, `JobValidator`, `JobPlanner`, `RuleEngine` (built-in + custom Smart Presets), persistent `JobManager` queue, and batch folder engine. |
+| `nexusmuxer-daemon` | Dual-executable entry point (`nexusmuxer.exe` and NTFS hardlink `nexmux.exe`), full CLI surface, and full-duplex NDJSON IPC server (`\\.\pipe\nexusmuxer-ipc` and `--stdio`). |
+
+- **Windows MSVC Stack Stability:** Configures an explicit 8 MiB main-thread stack (`/STACK:8388608` in `crates/nexusmuxer-daemon/build.rs`) and isolates heavy schema/async paths so debug and release builds remain immune to Windows default 1 MiB stack overflows.
+- **Clean Machine-Readable Streams:** `tracing` diagnostics write exclusively to `stderr`, guaranteeing `stdout` stays uncorrupted for `--json` CLI responses and `--stdio` NDJSON IPC framing.
 
 ---
 
-## Repository Structure
+### 2. DAG Execution Engine, In-RAM `PipeNode` &amp; High-Volume I/O Safety (80+ GB)
+
+Every job is compiled into a directed acyclic graph (**DAG**) before a single byte is written to disk:
+
+- **Parallel Scheduling with Dual Semaphores:** Independent branches (for example video processing, audio conversion, and subtitle OCR) run concurrently under separate `NodeResource::CpuIo` and `NodeResource::Gpu` semaphores, preventing GPU session exhaustion without throttling I/O or CPU workers.
+- **In-RAM Streaming Pipes (`PipeNode`):** On container sources, single-pass dynamic HDR workflows (`ConvertDv7To81` without custom L5 crop, `StripDolbyVisionToHdr10`, `StripHdr10Plus`, `ExtractRpuOnly`) stream directly through a **256 KiB** in-RAM buffer (`ffmpeg | dovi_tool` or `hdr10plus_tool`). This completely eliminates **80+ GB** raw intermediate `.hevc` writes from scratch storage while delivering continuous progress percentages and ETA from the very first second.
+- **Deterministic Checkpoints:** Each DAG node computes a deterministic `fingerprint()` recorded inside `manifest.json` within its isolated `nexmux_job_<id>` scratch workspace, enabling safe stage reuse and error diagnostics. Configurable cleanup policies support deleting intermediates on success while keeping them on failure, always deleting, or keeping all intermediates.
+- **Atomic Output Commits &amp; Pre-Flight Checks:** All writes target temporary `.part.<ext>` files and are atomically committed to the final destination only when the process exits with code `0`. Before execution starts, `JobValidator` estimates peak scratch and output sizes and checks free space via `GetDiskFreeSpaceExW` on both scratch and target volumes.
+- **Zero Orphan Processes:** Every spawned external binary is attached to a `Win32JobObject` configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `CREATE_NO_WINDOW`, and `BelowNormal` CPU priority with EcoQoS disabled. Cancelling a job (`cancel_job`) or closing the daemon terminates every child process instantly while keeping the desktop responsive under heavy 80+ GB disk loads.
+
+---
+
+### 3. Dynamic HDR, DV, FEL &amp; RPU Diagnostics
+
+- **Composable DV &amp; HDR Operations:** Configure dynamic HDR (DV) and HDR10+ independently per video track:
+  - **DV operations:** Keep, strip to HDR10, lossless Profile 7 → 8.1 conversion (with optional automatic or manual L5 active-area crop), Profile 8.1 preserve-mapping (`-m 5`), Profile 7 MEL (`-m 1`), Profile 8.4 HLG (`-m 4`), inject external `RPU.bin`, or mux an external Enhancement Layer (`.hevc`).
+  - **HDR10+ operations:** Keep, strip, inject external HDR10+ `.json`, or convert HDR10+ → DV Profile 8.1 with selectable peak-brightness source (`histogram`, `histogram99`, `max_scl`, `max_scl_luminance`) and optional HDR10+ removal after conversion.
+  - Combined operations (such as DV conversion alongside HDR10+ stripping) run in a single pass where supported.
+- **Complex FEL Detection &amp; Baking:** Analyzes DV Profile 7 streams for complex Enhancement Layer brightness/reshaping residuals (active NLQ, MMR chroma, non-identity mapping, and peak excess above Base Layer mastering luminance) with optional `VapourSynth` pixel verification. When complex FEL data is detected, automated Profile 7 → 8.1 FEL baking runs through `VapourSynth` + `felbaker` piped directly to `NVEncC64`, `QSVEncC64`, `VCEEncC64`, or CPU `libx265`.
+- **Dynamic HDR Diagnostics &amp; RPU Studio:**
+  - Interactive charts for **DV L1 luminance** (nits / PQ toggle, scene-cut markers), **L2 creative trims (CMv2.9)**, **L8 creative trims (CMv4.0)**, and **HDR10+ dynamic luminance**.
+  - Automatic **genuine vs. static/fake DV assessment** inspecting scene counts, L1 variance/standard deviation, mapping curves, and active trim presence.
+  - **RPU Metadata Studio (`dovi_tool editor`):** Atomic metadata edits (profile conversion mode, L5 crop/drop, L6 mastering/CLL/FALL override, L9 primaries, L11 content type, CMv4.0 add/remove, level transfer from an external RPU) with structured before/after summaries.
+  - **Fast PNG Chart Export &amp; Cancellable Analysis:** High-resolution PNG exports reuse cached extracted RPU/HDR10+ artifacts; long-running HDR analyses report live progress (`AnalysisProgressEvent`) without arbitrary timeouts and can be aborted immediately via `cancel_analysis` with orphan-free cleanup.
+- **Independent Demux Sidecars:** In Demux mode, `RPU.bin`, `BL.hevc`, `EL.hevc`, and HDR10+ `.json` extractions are listed as independent subordinate rows beneath each video track so they can be extracted even when the parent video stream is excluded.
+- **Hardware Auto-Crop:** Detects active picture bounds and letterbox margins via hardware-accelerated decoding (with CPU fallback) and feeds coordinates directly into encoder crop settings or RPU L5 borders.
+
+---
+
+### 4. Containers, Multi-Vendor GPU &amp; CPU Transcoding, Audio &amp; Subtitles
+
+- **Smart Container Routing:**
+  - **Matroska (`.mkv`):** Full-featured remuxing and property editing via `MKVToolNix` (`mkvmerge`, `mkvextract`, `mkvpropedit`). Uses `mkvmerge -J` container identification across containers with native track-number matching and automatic `FFmpeg` fallback extraction when a track lacks a `mkvmerge` ID.
+  - **MP4 / MOV (`.mp4` / `.mov`):** Direct single-pass `FFmpeg` remux for standard (non-DV) outputs preserving MPEG-TS PTS/DTS sync tables on Open-GOP 4K/8K HEVC streams. Includes an optional **FFmpeg Single-Pass (Fast Remux)** mode for DV Profile 5/8.x container-to-container MP4 copy with dynamic `dvh1`/`hvc1` FourCC tagging, automatic fallback to `MP4Box` for Profile 7, `.mov`, or processed/encoded video, and mandatory post-mux `ffprobe` `dvcC`/`dvvC` + `MediaInfo` HDR verification. `-movflags +faststart` is disabled by default and exposed as an opt-in checkbox so local playback remuxes stay single-pass. `mov_text`/`tx3g` timed-text subtitles extract cleanly as `.srt` (`-c:s srt -f srt`).
+  - **MPEG-TS / M2TS / Blu-ray:** `.meta`-driven muxing and BDMV folder or `.iso` image generation via `tsMuxeR`.
+- **Multi-Vendor GPU &amp; CPU Video Transcoding:**
+  - Dedicated hardware encoder integration via `NVEncC64`, `QSVEncC64`, `VCEEncC64`, and `FFmpeg` hardware backends (HEVC 10-bit, AV1, H.264), with live runtime driver/API capability probing and **hardware-filtered backend menus** across Track Properties and Preset Editor that automatically hide unavailable hardware encoders.
+  - **Workload-Aware Multi-GPU Routing:** Tracks encode and decode capabilities separately per detected adapter so hybrid systems can pair dedicated hardware decode with discrete 10-bit / dynamic HDR encoding.
+  - **CPU Software Transcoding (`x264` / `x265`):** Exposed via `VideoEncoderBackend::FfmpegCpu` with CRF/ABR rate control, presets (`veryfast..veryslow`, default `slow`), 10-bit HDR10/HLG signaling, and DV Profile 8.1 RPU + HDR10+ injection for `libx265`.
+  - **Target FPS Conversion:** Built into video transcoding with common presets and custom rational FPS input. Supports **Keep duration** (frame resampling) or **Change duration** (1:1 frame pacing with automatic same-input audio tempo/pitch, subtitle, and chapter recalibration).
+- **Audio, Subtitles &amp; Chapters:**
+  - Bit-exact audio stream copy, conditional **Extract Core** (AC3 core from TrueHD / DTS core), multi-codec conversion via `FFmpeg` (`E-AC3`, `AC3`, `AAC`, `FLAC`, `ALAC`, `Opus`, `PCM 16/24-bit`), **24-bit PCM WAV** with automatic RF64 header switching above 4 GiB, and high-precision speed/FPS conversion (`libsoxr` resampling or pitch-preserving `rubberband`).
+  - Graphical subtitle OCR (`PGS`, `VobSub` → `SRT`, `ASS`, `WebVTT`) powered by `SubtitleEdit CLI / SeConv` with common-error fixing and localized OCR language selection.
+  - **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
+
+---
+
+### 5. Smart Presets, Folder Batching &amp; CLI (`nexmux`)
+
+- **Rule-Based Smart Presets:** Ships with built-in compatibility, audio-extraction, and full-demux presets, plus a visual **Custom Preset Editor** mapped 1:1 to `CustomPresetSpec` JSON files persisted in `%AppData%\NexusMuxer\presets\`. Every preset application returns human-readable `decisions[]` explaining exactly why each track was copied, converted, OCR'd, or dropped.
+- **Batch Folder Mode:** `scan_batch` previews recursive folder/season trees with total size and suggested outputs; `submit_batch` applies the selected preset across every matching file and enqueues them directly into `JobManager` with automatic output collision suffixing (`_2`, `_3`, …).
+- **Companion CLI (`nexmux.exe`):**
+
+```powershell
+# Inspect detected external toolchain binaries and hardware capabilities
+nexmux doctor
+
+# Inspect a media container or elementary stream
+nexmux probe "D:\Media\Sample_4K_UHD.mkv"
+
+# Export the 21 IPC protocol JSON Schemas
+nexmux export-schema --out .\schemas
+
+# Start the background NDJSON IPC daemon (Named Pipe or --stdio)
+nexmux serve --max-parallel-cpu 2 --max-concurrent-jobs 1
+```
+
+---
+
+### 6. Desktop UX, Named Pipe IPC Protocol (`v1.11.0`) &amp; Security
+
+- **Tauri v2 + React/TypeScript Desktop Shell:**
+  - Native Windows taskbar progress bar mirroring queued/active jobs.
+  - Multi-monitor-aware persistent window size, position, and maximized state.
+  - Multi-tab **Multiplexer** and **Info Tool** workspaces with independent state per tab, multi-file drag-and-drop, and always-clickable single-tab `X` reset to empty state.
+  - Streamlined **Job Queue** with dynamic `Folder` column width, reserved scrollbar gutter, collapsible error rows, live throughput/ETA telemetry, and filterable engine logs.
+  - Theme-aware ISO 639-2 language combobox, **8 UI languages** (`en`, `it`, `es`, `fr`, `pt`, `de`, `ru`, `zh`), and **System (default) / Dark / Light** themes using real Windows registry detection (`HKCU\...\Themes\Personalize\AppsUseLightTheme`).
+- **Instant Warm Startup:** Persistent GPU and toolchain caches stored in `%AppData%\NexusMuxer\` deliver `<30 ms` warm startup with non-blocking GUI boot.
+- **Full-Duplex Named Pipe IPC (`v1.11.0`):** Single-line NDJSON protocol over `\\.\pipe\nexusmuxer-ipc` (with `nexusmuxer.exe serve --stdio` fallback), documented in [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) and backed by **21 JSON Schemas** in `schemas/`.
+- **Secure Opt-Out Auto-Updater:** Built on native Windows WinHTTP (TLS 1.2/1.3) with strict release host allowlisting, manual redirect validation, mandatory `SHA256SUMS.txt` constant-time SHA-256 verification, `WinVerifyTrust` Authenticode validation, strict WebView CSP, and **zero network activity** when disabled in Settings.
+
+---
+
+### 7. Isolated Bundled Toolchain (`tools/`)
+
+| Category | Tools |
+| :--- | :--- |
+| **Core Muxing &amp; Inspection** | `FFmpeg` / `ffprobe`, `MKVToolNix` (`mkvmerge`, `mkvextract`, `mkvpropedit`), `GPAC/MP4Box`, `tsMuxeR`, `MediaInfo CLI` |
+| **Dynamic HDR &amp; DV** | `dovi_tool`, `hdr10plus_tool`, `VapourSynth` (`vspipe`), `felbaker`, `ffms2` |
+| **Hardware Encoders** | `NVEncC64`, `QSVEncC64`, `VCEEncC64` |
+| **Subtitles &amp; Audio** | `SubtitleEdit CLI / SeConv`, `SoX` |
+
+All external binaries remain isolated inside `tools/` (with dedicated subfolders to avoid DLL conflicts) and unmodified under their respective upstream open-source licenses.
+
+---
+
+### 8. Repository Structure
 
 | Path | Description |
 | :--- | :--- |
-| `crates/nexusmuxer-protocol` | Shared IPC protocol v1.11.0 structs & JSON Schema export |
+| `crates/nexusmuxer-protocol` | Shared IPC protocol `v1.11.0` structs &amp; JSON Schema export |
 | `crates/nexusmuxer-win32` | Native Windows primitives (Job Objects, Mutex, Named Pipe ACL, disk space) |
-| `crates/nexusmuxer-adapters` | Adapters for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
+| `crates/nexusmuxer-adapters` | Wrappers for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
-| `packaging/` | Inno Setup 6 script, local signing certificates, and third-party license notices |
-| `schemas/` | 21 generated JSON Schemas for IPC protocol v1.11.0 |
-| `scripts/` | Toolchain fetch, release build, brand asset, and certificate scripts |
+| `packaging/` | Inno Setup 6 script, public signing certificate helper, and third-party license notices |
+| `schemas/` | 21 generated JSON Schemas for IPC protocol `v1.11.0` |
+| `scripts/` | Toolchain fetch, release build, publish, brand asset, and certificate scripts |
 
 ---
 
-## Development & Build Commands
+### 9. Development &amp; Build Commands
 
 ```powershell
 # Verify backend workspace
@@ -79,17 +243,30 @@ Pop-Location
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 ```
 
-See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC protocol details and [scripts/fetch-tools.ps1](scripts/fetch-tools.ps1) for downloading the isolated external toolchain into `./tools/`.
+See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC integration details and [scripts/fetch-tools.ps1](scripts/fetch-tools.ps1) for downloading the isolated external toolchain into `./tools/`.
 
 ---
 
-## Integrity & Code Signing
+### 10. Release History Highlights
+
+- **v1.5.0:** CPU `x264`/`x265` transcoding (`VideoEncoderBackend::FfmpegCpu`) with HDR10/HLG &amp; DV 8.1/HDR10+ injection; hardware-filtered encoder menus across Track Properties and Preset Editor; MP4/MKV muxing fixes (`mkvmerge -J` track matching, FFmpeg fallback extraction, `mov_text`/`tx3g` → `.srt`); true Windows OS theme detection via `AppsUseLightTheme`.
+- **v1.4.0:** Optional FFmpeg Single-Pass fast remux for DV 5/8.x MP4 with dynamic `dvh1`/`hvc1` tagging, `dvcC`/`dvvC` verification &amp; `MP4Box` fallback; opt-in `+faststart`; multi-tab Info Tool with multi-file drop and single-tab reset; streamlined Job Queue layout; transparent installer header logo; secure opt-out auto-updater.
+- **v1.3.0:** GPU video FPS conversion with Keep/Change duration and companion audio/subtitle/chapter recalibration; live FFmpeg hardware encoder runtime probe; cancellable Dynamic HDR analyses (`cancel_analysis`); collapsible queue rows; per-track copy actions in Info Tool.
+- **v1.2.0:** Composable Advanced DV/HDR options; independent demux sidecars (`RPU.bin`, `BL.hevc`, `EL.hevc`, HDR10+ JSON); conditional audio core extraction; output collision suffixing (`_2`, `_3`, …); persistent error toasts; cached fast PNG plot export; timeout-free HDR analyses.
+- **v1.1.0–v1.1.2:** Complex FEL detector &amp; Profile 7 → 8.1 FEL baking; Dynamic HDR diagnostics &amp; RPU Metadata Studio; live analysis progress reporting; clean AppData uninstall; left-aligned installer watermark; persistent Info Tool state.
+- **v1.0.0–v1.0.1:** Initial public release, persistent GPU/toolchain caches (`<30 ms` warm startup), separate encode/decode tracking, and workload-aware hybrid multi-GPU routing.
+
+</details>
+
+---
+
+## Integrity &amp; Code Signing
 
 Release builds generate `dist\SHA256SUMS.txt` for verifying downloaded artifacts and support Authenticode signing via `scripts/build-release.ps1`. See [packaging/certs/README.md](packaging/certs/README.md) for the public `Edoardo Flore` local signing certificate and verification helper (`Trust-EdoardoFlore-Cert.ps1`).
 
 ---
 
-## Licenses & Third-Party Notices
+## Licenses &amp; Third-Party Notices
 
 NexusMuxer's own source code is dual-licensed under either:
 
@@ -99,6 +276,8 @@ NexusMuxer's own source code is dual-licensed under either:
 at your option.
 
 External command-line tools bundled inside the isolated `tools/` directory of official release archives remain unmodified and are governed by their respective upstream licenses (including GPLv2, GPLv3, LGPLv2.1, Apache-2.0, MIT, and BSD-2-Clause). See [packaging/THIRD_PARTY_NOTICES.md](packaging/THIRD_PARTY_NOTICES.md) and `packaging/licenses/` for full license texts and source code links.
+
+The README banner graphics (`assets/readme/banner-*.png`) incorporate a display typeface licensed for personal, non-commercial use by **Chequered Ink Ltd.** (the font file itself is not distributed in this repository). Accordingly, those banner images are excluded from the MIT / Apache-2.0 source code license and may not be reused for commercial purposes without a separate font license.
 
 ---
 

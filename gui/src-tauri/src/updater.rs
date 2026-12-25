@@ -284,7 +284,16 @@ pub fn validate_https_url(
         return Err(format!("Host '{host}' is not in the update allowlist."));
     }
     if let Some(prefix) = required_prefix {
-        if !parsed.as_str().starts_with(prefix) {
+        let url_str = parsed.as_str();
+        let matches_prefix = url_str
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+        let valid_boundary = prefix.ends_with('/')
+            || url_str
+                .as_bytes()
+                .get(prefix.len())
+                .map_or(true, |&b| matches!(b, b'/' | b'?' | b'#'));
+        if !matches_prefix || !valid_boundary {
             return Err("URL path does not match the official repository prefix.".to_string());
         }
     }
@@ -1378,6 +1387,70 @@ mod tests {
             Some(GITHUB_ASSET_DOWNLOAD_PREFIX)
         )
         .is_err());
+    }
+
+    #[test]
+    fn accepts_mixed_case_github_repo_urls_and_rejects_suffix_spoofing() {
+        assert!(validate_https_url(
+            "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.0",
+            ALLOWED_RELEASE_PAGE_HOSTS,
+            Some(GITHUB_RELEASE_PAGE_PREFIX)
+        )
+        .is_ok());
+        assert!(validate_https_url(
+            "https://github.com/edoflore/NexusMuxer/releases/download/v1.5.0/NexusMuxer-v1.5.0-Setup.exe",
+            ALLOWED_DOWNLOAD_HOSTS,
+            Some(GITHUB_ASSET_DOWNLOAD_PREFIX)
+        )
+        .is_ok());
+        assert!(validate_https_url(
+            "https://github.com/edoflore/NexusMuxer/releases-evil/tag/v1.5.0",
+            ALLOWED_RELEASE_PAGE_HOSTS,
+            Some(GITHUB_RELEASE_PAGE_PREFIX)
+        )
+        .is_err());
+
+        let mixed_case_payload = r#"{
+            "tag_name": "v1.5.0",
+            "name": "NexusMuxer v1.5.0",
+            "body": "Release notes",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-25T23:05:00Z",
+            "html_url": "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.0",
+            "assets": [
+                {
+                    "name": "NexusMuxer-v1.5.0-Setup.exe",
+                    "browser_download_url": "https://github.com/edoflore/NexusMuxer/releases/download/v1.5.0/NexusMuxer-v1.5.0-Setup.exe",
+                    "size": 182793264
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/edoflore/NexusMuxer/releases/download/v1.5.0/SHA256SUMS.txt",
+                    "size": 286
+                }
+            ]
+        }"#;
+        let info = parse_github_release(
+            mixed_case_payload,
+            &Version::new(1, 4, 0),
+            InstallKind::Installed,
+        )
+        .expect("mixed-case GitHub payload should be accepted")
+        .expect("expected newer release");
+        assert!(info.can_auto_install);
+        assert_eq!(
+            info.html_url,
+            "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.0"
+        );
+        assert_eq!(
+            info.asset_url.as_deref(),
+            Some("https://github.com/edoflore/NexusMuxer/releases/download/v1.5.0/NexusMuxer-v1.5.0-Setup.exe")
+        );
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some("https://github.com/edoflore/NexusMuxer/releases/download/v1.5.0/SHA256SUMS.txt")
+        );
     }
 
     #[test]

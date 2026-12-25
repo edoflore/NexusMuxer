@@ -211,9 +211,11 @@ impl CustomPresetStore {
 pub fn custom_spec_to_info(spec: &CustomPresetSpec) -> PresetInfo {
     let requires_gpu = matches!(
         &spec.video_rule,
-        CustomVideoRule::TranscodeNvEncC { .. }
-            | CustomVideoRule::TranscodeGpu { .. }
-            | CustomVideoRule::BakeDv7FelTo81 { .. }
+        CustomVideoRule::TranscodeNvEncC { .. } | CustomVideoRule::BakeDv7FelTo81 { .. }
+    ) || matches!(
+        &spec.video_rule,
+        CustomVideoRule::TranscodeGpu { backend, .. }
+            if *backend != Some(VideoEncoderBackend::FfmpegCpu)
     ) || matches!(
         &spec.video_rule,
         CustomVideoRule::AdvancedHdr {
@@ -609,11 +611,13 @@ impl RuleEngine {
                                 let (resolved_backend, resolved_device_id) = match backend {
                                     Some(explicit) => (
                                         *explicit,
-                                        options
-                                            .hardware
-                                            .as_ref()
-                                            .and_then(|hw| hw.find_gpu(explicit.vendor(), None))
-                                            .map(|g| g.device_id),
+                                        explicit.vendor().and_then(|v| {
+                                            options
+                                                .hardware
+                                                .as_ref()
+                                                .and_then(|hw| hw.find_gpu(v, None))
+                                                .map(|g| g.device_id)
+                                        }),
                                     ),
                                     None => {
                                         if let Some((be, dev_id)) = options
@@ -629,17 +633,27 @@ impl RuleEngine {
                                         {
                                             (be, dev_id)
                                         } else {
+                                            let default_fallback = if options.hardware.is_some() {
+                                                VideoEncoderBackend::FfmpegCpu
+                                            } else {
+                                                VideoEncoderBackend::NvEncC
+                                            };
                                             (
                                                 options
                                                     .preferred_gpu_backend
-                                                    .unwrap_or(VideoEncoderBackend::NvEncC),
+                                                    .unwrap_or(default_fallback),
                                                 None,
                                             )
                                         }
                                     }
                                 };
+                                let mode_label = if resolved_backend.is_gpu() {
+                                    "GPU encoding"
+                                } else {
+                                    "CPU software encoding"
+                                };
                                 decisions.push(format!(
-                                    "Input #{in_idx} Video #{}: GPU encoding via {resolved_backend:?} ({codec:?} {bit_depth}-bit Q={quality}).",
+                                    "Input #{in_idx} Video #{}: {mode_label} via {resolved_backend:?} ({codec:?} {bit_depth}-bit Q={quality}).",
                                     t.index
                                 ));
                                 TrackAction::TranscodeVideo(VideoTranscodeSpec {

@@ -313,9 +313,15 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
       return `Audio -> ${codec}${br}${sox}`;
     }
     case "transcode_video": {
-      const be = formatBackendShortLabel(action.backend);
-      const rcTag =
-        action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
+      const isCpu = action.backend === "ffmpeg_cpu";
+      const be = isCpu
+        ? action.codec === "h264"
+          ? "x264"
+          : "x265"
+        : formatBackendShortLabel(action.backend);
+      const rcTag = isCpu
+        ? "CRF"
+        : action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
           ? "ICQ"
           : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
             ? "CQP"
@@ -334,7 +340,9 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
                 : ` • ${txt} fps`;
             })()
           : "";
-      return `${be} ${action.codec.toUpperCase()} (${rc})${fpsSuffix}`;
+      return isCpu
+        ? `${be} (${rc})${fpsSuffix}`
+        : `${be} ${action.codec.toUpperCase()} (${rc})${fpsSuffix}`;
     }
     case "process_hdr":
       switch (action.mode) {
@@ -451,7 +459,11 @@ export function extractErrorMessage(err: unknown, fallback = "Unexpected error")
   return fallback;
 }
 
-export function getVendorForBackend(backend: VideoEncoderBackend): GpuVendor {
+export function isCpuBackend(backend: VideoEncoderBackend): boolean {
+  return backend === "ffmpeg_cpu";
+}
+
+export function getVendorForBackend(backend: VideoEncoderBackend): GpuVendor | null {
   switch (backend) {
     case "nv_enc_c":
     case "ffmpeg_nvenc":
@@ -462,6 +474,8 @@ export function getVendorForBackend(backend: VideoEncoderBackend): GpuVendor {
     case "vce_enc_c":
     case "ffmpeg_amf":
       return "amd";
+    case "ffmpeg_cpu":
+      return null;
   }
 }
 
@@ -479,6 +493,8 @@ export function getDefaultPresetForBackend(backend: VideoEncoderBackend): string
       return "slow";
     case "ffmpeg_amf":
       return "quality";
+    case "ffmpeg_cpu":
+      return "slow";
   }
 }
 
@@ -496,7 +512,46 @@ export function getPresetsForBackend(backend: VideoEncoderBackend): string[] {
       return ["fast", "balanced", "slow", "slower"];
     case "ffmpeg_amf":
       return ["speed", "balanced", "quality", "high_quality"];
+    case "ffmpeg_cpu":
+      return ["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
   }
+}
+
+export interface AvailableVideoBackendGroups {
+  nvidia: { nvencc: boolean; ffmpegNvenc: boolean };
+  intel: { qsvencc: boolean; ffmpegQsv: boolean };
+  amd: { vceencc: boolean; ffmpegAmf: boolean };
+}
+
+export function getAvailableVideoBackendGroups(
+  hw: HardwareCapabilities | null | undefined,
+  currentBackend?: VideoEncoderBackend | null
+): AvailableVideoBackendGroups {
+  return {
+    nvidia: {
+      nvencc: Boolean(hw?.nvencc_available) || currentBackend === "nv_enc_c",
+      ffmpegNvenc: isFfmpegNvencAvailable(hw) || currentBackend === "ffmpeg_nvenc",
+    },
+    intel: {
+      qsvencc: Boolean(hw?.qsvencc_available) || currentBackend === "qsv_enc_c",
+      ffmpegQsv: Boolean(hw?.qsv_available) || currentBackend === "ffmpeg_qsv",
+    },
+    amd: {
+      vceencc: Boolean(hw?.vceencc_available) || currentBackend === "vce_enc_c",
+      ffmpegAmf: Boolean(hw?.amf_available) || currentBackend === "ffmpeg_amf",
+    },
+  };
+}
+
+export function getAvailableFelBakeBackends(
+  hw: HardwareCapabilities | null | undefined,
+  currentBackend?: FelBakeEncoderBackend | null
+): { nvidia: boolean; intel: boolean; amd: boolean } {
+  return {
+    nvidia: Boolean(hw?.nvencc_available) || currentBackend === "nv_enc_c",
+    intel: Boolean(hw?.qsvencc_available) || currentBackend === "qsv_enc_c",
+    amd: Boolean(hw?.vceencc_available) || currentBackend === "vce_enc_c",
+  };
 }
 
 export function isFfmpegNvencAvailable(
@@ -641,8 +696,9 @@ export function getPreferredEncoderBackend(
     if (isFfmpegNvencAvailable(hw)) return "ffmpeg_nvenc";
     if (hw.qsv_available) return "ffmpeg_qsv";
     if (hw.amf_available) return "ffmpeg_amf";
+    return "ffmpeg_cpu";
   }
-  return "nv_enc_c";
+  return "ffmpeg_cpu";
 }
 
 export function formatBackendShortLabel(backend: VideoEncoderBackend): string {
@@ -659,6 +715,8 @@ export function formatBackendShortLabel(backend: VideoEncoderBackend): string {
       return "VCEEncC";
     case "ffmpeg_amf":
       return "FFmpeg AMF";
+    case "ffmpeg_cpu":
+      return "CPU";
   }
 }
 

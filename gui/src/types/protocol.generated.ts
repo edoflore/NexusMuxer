@@ -226,7 +226,8 @@ export type TargetVideoCodec = "hevc" | "av1" | "h264";
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "VideoEncoderBackend".
  */
-export type VideoEncoderBackend = "nv_enc_c" | "ffmpeg_nvenc" | "qsv_enc_c" | "ffmpeg_qsv" | "vce_enc_c" | "ffmpeg_amf";
+export type VideoEncoderBackend =
+  "nv_enc_c" | "ffmpeg_nvenc" | "qsv_enc_c" | "ffmpeg_qsv" | "vce_enc_c" | "ffmpeg_amf" | "ffmpeg_cpu";
 /**
  * Resource class used by a DAG node (enables dedicated GPU vs CPU/I/O semaphores).
  *

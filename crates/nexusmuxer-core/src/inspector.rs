@@ -6,7 +6,7 @@ use nexusmuxer_protocol::{
     DolbyVisionProfile, EnhancementLayerType, HdrInfo, MediaGraph, Rational, SubtitleFormat,
     SubtitleTrackDetails, ToolKind, Track, TrackDetails, TrackKind, VideoTrackDetails,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
@@ -206,7 +206,7 @@ impl MediaInspector {
             return Err(InspectError::NoProberAvailable);
         }
 
-        let run_mkvmerge = matches!(ext_guess, ContainerFormat::Matroska | ContainerFormat::WebM);
+        let run_mkvmerge = ext_guess.is_container();
 
         let ffprobe_fut = async {
             match ffprobe_bin {
@@ -280,10 +280,24 @@ impl MediaInspector {
         };
 
         let mkv_data = match mkv_res {
-            Some(Ok(data)) => Some(data),
+            Some(Ok(data)) => {
+                let recognized = data.container.as_ref().and_then(|c| c.recognized);
+                let supported = data.container.as_ref().and_then(|c| c.supported);
+                if recognized != Some(false) && supported != Some(false) {
+                    Some(data)
+                } else {
+                    debug!(
+                        "mkvmerge -J did not recognize or support {}: recognized={recognized:?}, supported={supported:?}",
+                        path.display()
+                    );
+                    None
+                }
+            }
             Some(Err(e)) => {
                 debug!("mkvmerge -J not applicable on {}: {e}", path.display());
-                warnings.push(format!("mkvmerge -J: {e}"));
+                if matches!(ext_guess, ContainerFormat::Matroska | ContainerFormat::WebM) {
+                    warnings.push(format!("mkvmerge -J: {e}"));
+                }
                 None
             }
             None => None,
@@ -578,6 +592,7 @@ fn merge_probe_results(
         &mkv_videos,
         &mkv_audios,
         &mkv_subs,
+        mkv.is_some(),
     );
     if !chapters.is_empty() {
         let index = tracks.len() as u32;
@@ -704,6 +719,92 @@ fn extract_chapters(ff: Option<&FfprobeOutput>) -> Vec<Chapter> {
         .collect()
 }
 
+fn match_mediainfo_track<'a>(
+    candidates: &[&'a MediaInfoTrack],
+    used: &mut HashSet<usize>,
+    ff_stream_index: u32,
+    ff_native_id: Option<u64>,
+    ordinal: usize,
+) -> Option<(usize, &'a MediaInfoTrack)> {
+    // 1. Exact native container ID match (e.g. MP4 tkhd ID, Matroska TrackNumber, TS PID).
+    if let Some(nid) = ff_native_id {
+        if let Some((idx, &track)) = candidates
+            .iter()
+            .enumerate()
+            .find(|(idx, t)| !used.contains(idx) && t.get_u64("ID") == Some(nid))
+        {
+            used.insert(idx);
+            return Some((idx, track));
+        }
+    }
+
+    // 2. StreamOrder match (provided both IDs do not exist and conflict).
+    if let Some((idx, &track)) = candidates.iter().enumerate().find(|(idx, t)| {
+        if used.contains(idx) || t.get_u32("StreamOrder") != Some(ff_stream_index) {
+            return false;
+        }
+        match (ff_native_id, t.get_u64("ID")) {
+            (Some(fid), Some(mid)) => fid == mid,
+            _ => true,
+        }
+    }) {
+        used.insert(idx);
+        return Some((idx, track));
+    }
+
+    // 3. Ordinal fallback if unused and its ID does not conflict with ffprobe's native ID.
+    if let Some(&track) = candidates.get(ordinal) {
+        if !used.contains(&ordinal) {
+            let conflicts = matches!(
+                (ff_native_id, track.get_u64("ID")),
+                (Some(fid), Some(mid)) if fid != mid
+            );
+            if !conflicts {
+                used.insert(ordinal);
+                return Some((ordinal, track));
+            }
+        }
+    }
+
+    None
+}
+
+fn match_mkv_track<'a>(
+    candidates: &[&'a MkvTrack],
+    used_ids: &mut HashSet<u64>,
+    native_id: Option<u64>,
+    ordinal: usize,
+) -> Option<&'a MkvTrack> {
+    if let Some(nid) = native_id {
+        // 1. Exact container track number match (MP4 tkhd ID, Matroska TrackNumber, TS PID).
+        if let Some(&m) = candidates
+            .iter()
+            .find(|m| !used_ids.contains(&m.id) && m.properties.number == Some(nid))
+        {
+            used_ids.insert(m.id);
+            return Some(m);
+        }
+
+        // 2. Ordinal fallback only when the candidate does not expose `properties.number`.
+        if let Some(&m) = candidates.get(ordinal) {
+            if !used_ids.contains(&m.id) && m.properties.number.is_none() {
+                used_ids.insert(m.id);
+                return Some(m);
+            }
+        }
+        return None;
+    }
+
+    if let Some(&m) = candidates.get(ordinal) {
+        if !used_ids.contains(&m.id) {
+            used_ids.insert(m.id);
+            return Some(m);
+        }
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_tracks(
     ff: Option<&FfprobeOutput>,
@@ -714,8 +815,13 @@ fn build_tracks(
     mkv_videos: &[&MkvTrack],
     mkv_audios: &[&MkvTrack],
     mkv_subs: &[&MkvTrack],
+    mkv_identified: bool,
 ) -> Vec<Track> {
     let mut tracks = Vec::new();
+    let mut used_mi_videos = HashSet::new();
+    let mut used_mi_audios = HashSet::new();
+    let mut used_mi_texts = HashSet::new();
+    let mut used_mkv_ids = HashSet::new();
 
     if let Some(ff) = ff {
         let mut vid_ord = 0usize;
@@ -733,73 +839,115 @@ fn build_tracks(
                 _ => continue,
             };
 
+            let ff_native_id = stream.id.as_deref().and_then(parse_hex_or_dec_u64);
+
             let (mi_t, mi_txt, mkv_t) = match kind {
                 TrackKind::Video => {
-                    let pair = (
-                        mi_videos.get(vid_ord).copied(),
-                        mi_text.and_then(|t| t.videos.get(vid_ord).cloned()),
-                        mkv_videos.get(vid_ord).copied(),
+                    let mi_match = match_mediainfo_track(
+                        mi_videos,
+                        &mut used_mi_videos,
+                        stream.index,
+                        ff_native_id,
+                        vid_ord,
                     );
+                    let mi_t = mi_match.map(|(_, t)| t);
+                    let mi_txt = mi_match
+                        .and_then(|(idx, _)| mi_text.and_then(|t| t.videos.get(idx).cloned()));
+                    let native_id = ff_native_id.or_else(|| mi_t.and_then(|t| t.get_u64("ID")));
+                    let mkv_t =
+                        match_mkv_track(mkv_videos, &mut used_mkv_ids, native_id, vid_ord);
                     vid_ord += 1;
-                    pair
+                    (mi_t, mi_txt, mkv_t)
                 }
                 TrackKind::Audio => {
-                    let pair = (
-                        mi_audios.get(aud_ord).copied(),
-                        mi_text.and_then(|t| t.audios.get(aud_ord).cloned()),
-                        mkv_audios.get(aud_ord).copied(),
+                    let mi_match = match_mediainfo_track(
+                        mi_audios,
+                        &mut used_mi_audios,
+                        stream.index,
+                        ff_native_id,
+                        aud_ord,
                     );
+                    let mi_t = mi_match.map(|(_, t)| t);
+                    let mi_txt = mi_match
+                        .and_then(|(idx, _)| mi_text.and_then(|t| t.audios.get(idx).cloned()));
+                    let native_id = ff_native_id.or_else(|| mi_t.and_then(|t| t.get_u64("ID")));
+                    let mkv_t =
+                        match_mkv_track(mkv_audios, &mut used_mkv_ids, native_id, aud_ord);
                     aud_ord += 1;
-                    pair
+                    (mi_t, mi_txt, mkv_t)
                 }
                 TrackKind::Subtitle => {
-                    let pair = (
-                        mi_texts.get(sub_ord).copied(),
-                        mi_text.and_then(|t| t.texts.get(sub_ord).cloned()),
-                        mkv_subs.get(sub_ord).copied(),
+                    let mi_match = match_mediainfo_track(
+                        mi_texts,
+                        &mut used_mi_texts,
+                        stream.index,
+                        ff_native_id,
+                        sub_ord,
                     );
+                    let mi_t = mi_match.map(|(_, t)| t);
+                    let mi_txt = mi_match
+                        .and_then(|(idx, _)| mi_text.and_then(|t| t.texts.get(idx).cloned()));
+                    let native_id = ff_native_id.or_else(|| mi_t.and_then(|t| t.get_u64("ID")));
+                    let mkv_t = match_mkv_track(mkv_subs, &mut used_mkv_ids, native_id, sub_ord);
                     sub_ord += 1;
-                    pair
+                    (mi_t, mi_txt, mkv_t)
                 }
                 TrackKind::Chapters => continue,
             };
 
             let index = tracks.len() as u32;
-            tracks.push(build_single_track(index, kind, Some(stream), mi_t, mi_txt, mkv_t));
+            tracks.push(build_single_track(
+                index,
+                kind,
+                Some(stream),
+                mi_t,
+                mi_txt,
+                mkv_t,
+                mkv_identified,
+            ));
         }
     } else {
         // Pure MediaInfo fallback when ffprobe is unavailable or fails
         for (i, &mi_t) in mi_videos.iter().enumerate() {
             let idx = tracks.len() as u32;
+            let native_id = mi_t.get_u64("ID");
+            let mkv_t = match_mkv_track(mkv_videos, &mut used_mkv_ids, native_id, i);
             tracks.push(build_single_track(
                 idx,
                 TrackKind::Video,
                 None,
                 Some(mi_t),
                 mi_text.and_then(|t| t.videos.get(i).cloned()),
-                mkv_videos.get(i).copied(),
+                mkv_t,
+                mkv_identified,
             ));
         }
         for (i, &mi_t) in mi_audios.iter().enumerate() {
             let idx = tracks.len() as u32;
+            let native_id = mi_t.get_u64("ID");
+            let mkv_t = match_mkv_track(mkv_audios, &mut used_mkv_ids, native_id, i);
             tracks.push(build_single_track(
                 idx,
                 TrackKind::Audio,
                 None,
                 Some(mi_t),
                 mi_text.and_then(|t| t.audios.get(i).cloned()),
-                mkv_audios.get(i).copied(),
+                mkv_t,
+                mkv_identified,
             ));
         }
         for (i, &mi_t) in mi_texts.iter().enumerate() {
             let idx = tracks.len() as u32;
+            let native_id = mi_t.get_u64("ID");
+            let mkv_t = match_mkv_track(mkv_subs, &mut used_mkv_ids, native_id, i);
             tracks.push(build_single_track(
                 idx,
                 TrackKind::Subtitle,
                 None,
                 Some(mi_t),
                 mi_text.and_then(|t| t.texts.get(i).cloned()),
-                mkv_subs.get(i).copied(),
+                mkv_t,
+                mkv_identified,
             ));
         }
     }
@@ -814,11 +962,14 @@ fn build_single_track(
     mi: Option<&MediaInfoTrack>,
     mediainfo_text: Option<String>,
     mkv: Option<&MkvTrack>,
+    mkv_identified: bool,
 ) -> Track {
-    let container_track_id = mkv
-        .map(|m| m.id)
-        .or_else(|| mi.and_then(|t| t.get_u64("ID")))
-        .or_else(|| ff.and_then(|s| parse_hex_or_dec_u64(s.id.as_deref()?)));
+    let container_track_id = if mkv_identified {
+        mkv.map(|m| m.id)
+    } else {
+        mi.and_then(|t| t.get_u64("ID"))
+            .or_else(|| ff.and_then(|s| parse_hex_or_dec_u64(s.id.as_deref()?)))
+    };
 
     let ffprobe_stream_index = ff.map(|s| s.index);
 
@@ -835,15 +986,27 @@ fn build_single_track(
         .or_else(|| ff.and_then(|s| s.codec_name.clone()))
         .unwrap_or_else(|| "unknown".into());
 
-    let language = mkv
-        .and_then(|m| {
-            m.properties
-                .language_ietf
-                .clone()
-                .or_else(|| m.properties.language.clone())
-        })
-        .or_else(|| mi.and_then(|t| t.get_str("Language")))
-        .or_else(|| ff.and_then(|s| s.tag_ci("language").map(ToString::to_string)));
+    let mkv_lang = mkv.and_then(|m| {
+        m.properties
+            .language_ietf
+            .clone()
+            .or_else(|| m.properties.language.clone())
+    });
+    let mi_lang = mi.and_then(|t| t.get_str("Language"));
+    let ff_lang = ff.and_then(|s| s.tag_ci("language").map(ToString::to_string));
+    let is_defined_lang = |l: &String| {
+        let trimmed = l.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("und")
+    };
+    let language = mkv_lang
+        .as_ref()
+        .filter(|l| is_defined_lang(l))
+        .or_else(|| mi_lang.as_ref().filter(|l| is_defined_lang(l)))
+        .or_else(|| ff_lang.as_ref().filter(|l| is_defined_lang(l)))
+        .cloned()
+        .or(mkv_lang)
+        .or(mi_lang)
+        .or(ff_lang);
 
     let title = mkv
         .and_then(|m| m.properties.track_name.clone())
@@ -1792,5 +1955,245 @@ mod tests {
         let dv5 = p5.dolby_vision.expect("expected DV P5");
         assert_eq!(dv5.profile, DolbyVisionProfile::Profile5);
         assert_eq!(dv5.codec_string.as_deref(), Some("dvhe.05.06"));
+    }
+
+    #[test]
+    fn merge_probe_mp4_maps_mkvmerge_ids_with_gaps_and_missing_track() {
+        use nexusmuxer_adapters::mkvmerge::{MkvContainer, MkvTrackProperties};
+
+        let ff = FfprobeOutput {
+            streams: vec![
+                FfprobeStream {
+                    index: 0,
+                    id: Some("0x1".into()),
+                    codec_type: Some("video".into()),
+                    codec_name: Some("hevc".into()),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 1,
+                    id: Some("0x2".into()),
+                    codec_type: Some("audio".into()),
+                    codec_name: Some("eac3".into()),
+                    tags: [("language".into(), "ita".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 2,
+                    id: Some("0x4".into()),
+                    codec_type: Some("audio".into()),
+                    codec_name: Some("eac3".into()),
+                    tags: [("language".into(), "eng".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 3,
+                    id: Some("0x5".into()),
+                    codec_type: Some("subtitle".into()),
+                    codec_name: Some("mov_text".into()),
+                    tags: [("language".into(), "ita".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 4,
+                    id: Some("0x6".into()),
+                    codec_type: Some("subtitle".into()),
+                    codec_name: Some("unknown".into()),
+                    tags: [("language".into(), "fra".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 5,
+                    id: Some("0x7".into()),
+                    codec_type: Some("subtitle".into()),
+                    codec_name: Some("mov_text".into()),
+                    tags: [("language".into(), "eng".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mkv = MkvIdentifyOutput {
+            container: Some(MkvContainer {
+                recognized: Some(true),
+                supported: Some(true),
+                container_type: Some("MP4/QuickTime".into()),
+                ..Default::default()
+            }),
+            tracks: vec![
+                MkvTrack {
+                    id: 0,
+                    track_type: "video".into(),
+                    codec: Some("HEVC".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(1),
+                        language: Some("und".into()),
+                        ..Default::default()
+                    },
+                },
+                MkvTrack {
+                    id: 1,
+                    track_type: "audio".into(),
+                    codec: Some("E-AC-3".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(2),
+                        language: Some("ita".into()),
+                        ..Default::default()
+                    },
+                },
+                MkvTrack {
+                    id: 2,
+                    track_type: "audio".into(),
+                    codec: Some("E-AC-3".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(4),
+                        language: Some("eng".into()),
+                        ..Default::default()
+                    },
+                },
+                MkvTrack {
+                    id: 3,
+                    track_type: "subtitles".into(),
+                    codec: Some("Timed Text".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(5),
+                        language: Some("ita".into()),
+                        ..Default::default()
+                    },
+                },
+                // Track with native tkhd ID 6 is intentionally absent from mkvmerge -J.
+                MkvTrack {
+                    id: 4,
+                    track_type: "subtitles".into(),
+                    codec: Some("Timed Text".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(7),
+                        language: Some("eng".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            attachments: Vec::new(),
+        };
+
+        let graph = merge_probe_results(
+            Path::new("movie.mp4"),
+            ContainerFormat::Mp4,
+            1_000_000,
+            Some(&ff),
+            None,
+            None,
+            Some(&mkv),
+            Vec::new(),
+        );
+
+        let ids: Vec<Option<u64>> = graph.tracks.iter().map(|t| t.container_track_id).collect();
+        assert_eq!(ids, vec![Some(0), Some(1), Some(2), Some(3), None, Some(4)]);
+    }
+
+    #[test]
+    fn merge_probe_mp4_preserves_mediainfo_or_ffprobe_language_over_mkvmerge_und() {
+        use nexusmuxer_adapters::mkvmerge::{MkvContainer, MkvTrackProperties};
+
+        let ff = FfprobeOutput {
+            streams: vec![
+                FfprobeStream {
+                    index: 0,
+                    id: Some("0x1".into()),
+                    codec_type: Some("video".into()),
+                    codec_name: Some("hevc".into()),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 1,
+                    id: Some("0x2".into()),
+                    codec_type: Some("audio".into()),
+                    codec_name: Some("eac3".into()),
+                    tags: [("language".into(), "ita".into())].into_iter().collect(),
+                    ..Default::default()
+                },
+                FfprobeStream {
+                    index: 2,
+                    id: Some("0x3".into()),
+                    codec_type: Some("subtitle".into()),
+                    codec_name: Some("mov_text".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mi_sub: MediaInfoTrack = serde_json::from_value(serde_json::json!({
+            "@type": "Text",
+            "ID": "3",
+            "StreamOrder": "2",
+            "Format": "Timed Text",
+            "CodecID": "tx3g",
+            "Language": "en"
+        }))
+        .unwrap();
+        let mi = MediaInfoOutput {
+            media: Some(mediainfo::MediaInfoMedia {
+                track: vec![mi_sub],
+            }),
+        };
+
+        let mkv = MkvIdentifyOutput {
+            container: Some(MkvContainer {
+                recognized: Some(true),
+                supported: Some(true),
+                container_type: Some("MP4/QuickTime".into()),
+                ..Default::default()
+            }),
+            tracks: vec![
+                MkvTrack {
+                    id: 0,
+                    track_type: "video".into(),
+                    codec: Some("HEVC".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(1),
+                        language: Some("und".into()),
+                        ..Default::default()
+                    },
+                },
+                MkvTrack {
+                    id: 1,
+                    track_type: "audio".into(),
+                    codec: Some("E-AC-3".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(2),
+                        language: Some("und".into()),
+                        ..Default::default()
+                    },
+                },
+                MkvTrack {
+                    id: 2,
+                    track_type: "subtitles".into(),
+                    codec: Some("Timed Text".into()),
+                    properties: MkvTrackProperties {
+                        number: Some(3),
+                        language: Some("und".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            attachments: Vec::new(),
+        };
+
+        let graph = merge_probe_results(
+            Path::new("movie.mp4"),
+            ContainerFormat::Mp4,
+            1_000_000,
+            Some(&ff),
+            Some(&mi),
+            None,
+            Some(&mkv),
+            Vec::new(),
+        );
+
+        assert_eq!(graph.tracks[0].language.as_deref(), Some("und"));
+        assert_eq!(graph.tracks[1].language.as_deref(), Some("ita"));
+        assert_eq!(graph.tracks[2].language.as_deref(), Some("en"));
     }
 }

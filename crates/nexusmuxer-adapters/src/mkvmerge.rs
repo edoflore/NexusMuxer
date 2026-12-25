@@ -44,6 +44,7 @@ pub struct MkvTrack {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MkvTrackProperties {
     pub codec_id: Option<String>,
+    pub number: Option<u64>,
     pub language: Option<String>,
     pub language_ietf: Option<String>,
     pub track_name: Option<String>,
@@ -95,4 +96,34 @@ pub async fn identify(mkvmerge_bin: &Path, target: &Path) -> Result<MkvIdentifyO
         tool: ToolKind::MkvMerge,
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_mp4_track_id_and_number_with_gaps() {
+        let json = r#"{
+            "container": {
+                "recognized": true,
+                "supported": true,
+                "type": "MP4/QuickTime"
+            },
+            "tracks": [
+                { "id": 0, "type": "video", "codec": "HEVC", "properties": { "number": 1, "language": "und" } },
+                { "id": 1, "type": "audio", "codec": "E-AC-3", "properties": { "number": 4, "language": "ita" } },
+                { "id": 2, "type": "subtitles", "codec": "Timed Text", "properties": { "number": 6, "language": "ita" } }
+            ],
+            "attachments": []
+        }"#;
+        let parsed: MkvIdentifyOutput = serde_json::from_str(json).expect("valid mkvmerge JSON");
+        assert_eq!(parsed.tracks.len(), 3);
+        assert_eq!(parsed.tracks[0].id, 0);
+        assert_eq!(parsed.tracks[0].properties.number, Some(1));
+        assert_eq!(parsed.tracks[1].id, 1);
+        assert_eq!(parsed.tracks[1].properties.number, Some(4));
+        assert_eq!(parsed.tracks[2].id, 2);
+        assert_eq!(parsed.tracks[2].properties.number, Some(6));
+    }
 }

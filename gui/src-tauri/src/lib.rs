@@ -377,6 +377,14 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn get_system_theme() -> String {
+    match nexusmuxer_win32::is_windows_apps_dark_mode() {
+        Some(false) => "light".to_string(),
+        _ => "dark".to_string(),
+    }
+}
+
+#[tauri::command]
 fn get_app_meta() -> AppMeta {
     AppMeta {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -706,6 +714,7 @@ pub fn run() {
             save_app_settings,
             set_taskbar_progress,
             set_window_theme,
+            get_system_theme,
             ipc_connect_or_start,
             ipc_reconnect,
             ipc_call,

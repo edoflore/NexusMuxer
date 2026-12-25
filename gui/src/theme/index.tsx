@@ -57,18 +57,47 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [preference, resolvedTheme]);
 
-  // Listen to Windows / OS light-dark mode changes live.
+  // Query the real Windows OS theme (unaffected by WebView2 per-window theme overrides)
+  // and keep it updated when the OS theme changes or the window regains focus.
   useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (ev: MediaQueryListEvent) => {
-      setSystemTheme(ev.matches ? "dark" : "light");
+    let active = true;
+    const refreshOsTheme = () => {
+      ipcApi
+        .getSystemTheme()
+        .then((osTheme) => {
+          if (!active) return;
+          setSystemTheme(osTheme === "light" ? "light" : "dark");
+        })
+        .catch(() => {
+          if (!active) return;
+          setSystemTheme(detectSystemTheme());
+        });
     };
-    setSystemTheme(media.matches ? "dark" : "light");
-    media.addEventListener("change", onChange);
-    return () => media.removeEventListener("change", onChange);
+
+    refreshOsTheme();
+
+    const media =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    const onMediaChange = () => refreshOsTheme();
+    const onFocus = () => refreshOsTheme();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshOsTheme();
+      }
+    };
+
+    media?.addEventListener("change", onMediaChange);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      active = false;
+      media?.removeEventListener("change", onMediaChange);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
 
   // Reconcile persisted setting from `%AppData%\NexusMuxer\settings.json`.

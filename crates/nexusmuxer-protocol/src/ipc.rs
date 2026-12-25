@@ -656,8 +656,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.10.0".into(),
-                daemon_version: "1.4.0".into(),
+                protocol_version: "1.11.0".into(),
+                daemon_version: "1.5.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };

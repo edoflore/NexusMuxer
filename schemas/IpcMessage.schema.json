@@ -5772,6 +5772,13 @@
           "enum": [
             "ffmpeg_amf"
           ]
+        },
+        {
+          "description": "High-quality CPU software encoding via FFmpeg (`libx265` for HEVC, `libx264` for H.264), with optional Dolby Vision Profile 8.1 RPU & HDR10+ injection for 10-bit HEVC.",
+          "type": "string",
+          "enum": [
+            "ffmpeg_cpu"
+          ]
         }
       ]
     },

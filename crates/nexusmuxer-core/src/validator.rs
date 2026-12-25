@@ -507,6 +507,16 @@ impl JobValidator {
                         add_demux_tool(graph, track, &mut required_tools);
                     } else if mp4_uses_mp4box && graph.container.is_container() {
                         add_demux_tool(graph, track, &mut required_tools);
+                    } else if matches!(
+                        spec.output,
+                        JobOutputMode::Mux {
+                            target_container: ContainerFormat::Matroska | ContainerFormat::WebM,
+                            ..
+                        }
+                    ) && graph.container.is_container()
+                        && track.container_track_id.is_none()
+                    {
+                        add_demux_tool(graph, track, &mut required_tools);
                     }
                     validate_copy_compatibility(
                         &spec.output,
@@ -615,6 +625,16 @@ impl JobValidator {
                         continue;
                     }
                     video_stages_multiplier += 1;
+                    if vspec.backend == VideoEncoderBackend::FfmpegCpu
+                        && vspec.codec == TargetVideoCodec::Hevc
+                        && vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+                        && matches!(
+                            &track.details,
+                            TrackDetails::Video(v) if v.hdr.dolby_vision.is_some() || v.hdr.has_hdr10_plus
+                        )
+                    {
+                        video_stages_multiplier += 1;
+                    }
                     validate_video_transcode(
                         vspec,
                         track,
@@ -1684,6 +1704,29 @@ fn validate_video_transcode(
                 );
             }
         }
+        VideoEncoderBackend::FfmpegCpu => {
+            required_tools.insert(ToolKind::Ffmpeg);
+            if vspec.codec == TargetVideoCodec::Av1 {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "CPU_AV1_UNSUPPORTED",
+                    "CPU software encoder (x264/x265) supports HEVC (x265) and H.264 (x264), not AV1.",
+                    Some("Select HEVC (x265) or H.264 (x264), or use a hardware GPU encoder that supports AV1."),
+                );
+            }
+            if vspec.codec == TargetVideoCodec::H264
+                && vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+            {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "H264_DYNAMIC_HDR_UNSUPPORTED",
+                    "Dolby Vision / HDR10+ dynamic metadata injection is only supported with 10-bit HEVC (x265), not H.264 (x264).",
+                    Some("Switch codec to HEVC (x265) 10-bit or set HDR handling to SDR."),
+                );
+            }
+        }
     }
 
     if vspec.bit_depth != 8 && vspec.bit_depth != 10 {
@@ -1692,7 +1735,7 @@ fn validate_video_transcode(
             IssueSeverity::Error,
             "INVALID_BIT_DEPTH",
             format!(
-                "Bit depth {} is not supported for hardware GPU encoding (allowed values: 8 or 10).",
+                "Bit depth {} is not supported (allowed values: 8 or 10).",
                 vspec.bit_depth
             ),
             Some("Use 10 for HDR/Dolby Vision streams or 8 for standard SDR."),
@@ -1700,16 +1743,26 @@ fn validate_video_transcode(
     }
 
     if vspec.codec == TargetVideoCodec::H264 && vspec.bit_depth > 8 {
-        push_issue(
-            issues,
-            IssueSeverity::Error,
-            "H264_10BIT_UNSUPPORTED_GPU",
-            format!(
-                "{} H.264 hardware encoders do not support 10-bit encoding.",
-                target_vendor.display_name()
-            ),
-            Some("Use `codec: hevc` or `codec: av1` for 10-bit, or set `bit_depth: 8`."),
-        );
+        if let Some(vendor) = target_vendor {
+            push_issue(
+                issues,
+                IssueSeverity::Error,
+                "H264_10BIT_UNSUPPORTED_GPU",
+                format!(
+                    "{} H.264 hardware encoders do not support 10-bit encoding.",
+                    vendor.display_name()
+                ),
+                Some("Use `codec: hevc` or `codec: av1` for 10-bit, or set `bit_depth: 8`."),
+            );
+        } else {
+            push_issue(
+                issues,
+                IssueSeverity::Warning,
+                "H264_10BIT_COMPAT_WARNING",
+                "10-bit H.264 (x264 high10) has limited compatibility on hardware players and Smart TVs.",
+                Some("Use 8-bit for H.264 or switch to 10-bit HEVC (x265) for wide hardware compatibility."),
+            );
+        }
     }
 
     if let Some(target_fps) = vspec.target_fps {
@@ -1794,95 +1847,99 @@ fn validate_video_transcode(
         }
     }
 
-    let vendor_gpus: Vec<_> = hardware
-        .gpus
-        .iter()
-        .filter(|g| g.vendor == target_vendor)
-        .collect();
+    if let Some(target_vendor) = target_vendor {
+        let vendor_gpus: Vec<_> = hardware
+            .gpus
+            .iter()
+            .filter(|g| g.vendor == target_vendor)
+            .collect();
 
-    if let Some(gpu_id) = vspec.gpu_device_id {
-        // Intel QSVEncC device IDs are 1-based, so treat 0 as auto/default.
-        let ignore_zero_for_qsv =
-            target_vendor == nexusmuxer_protocol::GpuVendor::Intel && gpu_id == 0;
-        if !ignore_zero_for_qsv
-            && !vendor_gpus.is_empty()
-            && !vendor_gpus.iter().any(|g| g.device_id == gpu_id)
-        {
-            push_issue(
-                issues,
-                IssueSeverity::Error,
-                "INVALID_GPU_DEVICE_ID",
-                format!(
-                    "{} GPU device_id #{gpu_id} was not found among detected {} GPUs.",
-                    target_vendor.display_name(),
-                    target_vendor.display_name()
-                ),
-                Some("Leave `gpu_device_id: null` to auto-select, or check `nexmux hardware`."),
-            );
+        if let Some(gpu_id) = vspec.gpu_device_id {
+            // Intel QSVEncC device IDs are 1-based, so treat 0 as auto/default.
+            let ignore_zero_for_qsv =
+                target_vendor == nexusmuxer_protocol::GpuVendor::Intel && gpu_id == 0;
+            if !ignore_zero_for_qsv
+                && !vendor_gpus.is_empty()
+                && !vendor_gpus.iter().any(|g| g.device_id == gpu_id)
+            {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_GPU_DEVICE_ID",
+                    format!(
+                        "{} GPU device_id #{gpu_id} was not found among detected {} GPUs.",
+                        target_vendor.display_name(),
+                        target_vendor.display_name()
+                    ),
+                    Some("Leave `gpu_device_id: null` to auto-select, or check `nexmux hardware`."),
+                );
+            }
+        }
+
+        let selected_gpu = vspec
+            .gpu_device_id
+            .filter(|&id| !(target_vendor == nexusmuxer_protocol::GpuVendor::Intel && id == 0))
+            .and_then(|id| vendor_gpus.iter().copied().find(|g| g.device_id == id))
+            .or_else(|| vendor_gpus.first().copied());
+
+        if let Some(gpu) = selected_gpu {
+            match vspec.codec {
+                TargetVideoCodec::Av1 if !gpu.supports_av1 => {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "GPU_NO_AV1_ENCODE",
+                        format!(
+                            "GPU '{}' does not support AV1 hardware encoding.",
+                            gpu.name
+                        ),
+                        Some("Select 10-bit `codec: hevc`."),
+                    );
+                }
+                TargetVideoCodec::Hevc if vspec.bit_depth == 10 && !gpu.supports_hevc_10bit => {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Warning,
+                        "GPU_HEVC_10BIT_UNCONFIRMED",
+                        format!(
+                            "HEVC 10-bit support on '{}' was not confirmed by hardware probing.",
+                            gpu.name
+                        ),
+                        None,
+                    );
+                }
+                TargetVideoCodec::Hevc if !gpu.supports_hevc => {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "GPU_NO_HEVC_ENCODE",
+                        format!(
+                            "GPU '{}' does not support HEVC hardware encoding.",
+                            gpu.name
+                        ),
+                        Some("Select `codec: h264` or choose a different GPU encoder."),
+                    );
+                }
+                TargetVideoCodec::H264 if !gpu.supports_h264 => {
+                    push_issue(
+                        issues,
+                        IssueSeverity::Error,
+                        "GPU_NO_H264_ENCODE",
+                        format!(
+                            "GPU '{}' does not support H.264 hardware encoding.",
+                            gpu.name
+                        ),
+                        None,
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
-    let selected_gpu = vspec
-        .gpu_device_id
-        .filter(|&id| !(target_vendor == nexusmuxer_protocol::GpuVendor::Intel && id == 0))
-        .and_then(|id| vendor_gpus.iter().copied().find(|g| g.device_id == id))
-        .or_else(|| vendor_gpus.first().copied());
-
-    if let Some(gpu) = selected_gpu {
-        match vspec.codec {
-            TargetVideoCodec::Av1 if !gpu.supports_av1 => {
-                push_issue(
-                    issues,
-                    IssueSeverity::Error,
-                    "GPU_NO_AV1_ENCODE",
-                    format!(
-                        "GPU '{}' does not support AV1 hardware encoding.",
-                        gpu.name
-                    ),
-                    Some("Select 10-bit `codec: hevc`."),
-                );
-            }
-            TargetVideoCodec::Hevc if vspec.bit_depth == 10 && !gpu.supports_hevc_10bit => {
-                push_issue(
-                    issues,
-                    IssueSeverity::Warning,
-                    "GPU_HEVC_10BIT_UNCONFIRMED",
-                    format!(
-                        "HEVC 10-bit support on '{}' was not confirmed by hardware probing.",
-                        gpu.name
-                    ),
-                    None,
-                );
-            }
-            TargetVideoCodec::Hevc if !gpu.supports_hevc => {
-                push_issue(
-                    issues,
-                    IssueSeverity::Error,
-                    "GPU_NO_HEVC_ENCODE",
-                    format!(
-                        "GPU '{}' does not support HEVC hardware encoding.",
-                        gpu.name
-                    ),
-                    Some("Select `codec: h264` or choose a different GPU encoder."),
-                );
-            }
-            TargetVideoCodec::H264 if !gpu.supports_h264 => {
-                push_issue(
-                    issues,
-                    IssueSeverity::Error,
-                    "GPU_NO_H264_ENCODE",
-                    format!(
-                        "GPU '{}' does not support H.264 hardware encoding.",
-                        gpu.name
-                    ),
-                    None,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr {
+    if vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+        && (vspec.codec == TargetVideoCodec::Hevc || vspec.backend.is_gpu())
+    {
         if let TrackDetails::Video(v) = &track.details {
             if v.hdr.dolby_vision.is_some() {
                 required_tools.insert(ToolKind::DoviTool);
@@ -3251,5 +3308,100 @@ mod tests {
             .iter()
             .any(|i| i.code == "MP4_DV_FAST_REMUX_FALLBACK" && i.severity == IssueSeverity::Info));
         assert!(rep_dv7.estimated_peak_scratch_bytes >= g_dv7.file_size_bytes);
+    }
+
+    #[test]
+    fn validates_cpu_x264_x265_without_gpu_and_rejects_cpu_av1() {
+        let g = sample_mkv_graph();
+        let tools = all_tools();
+        let hw = HardwareCapabilities::default();
+        let scratch = std::env::temp_dir();
+
+        let make_spec = |codec: TargetVideoCodec, bit_depth: u8, hdr_mode: VideoHdrEncodeMode| {
+            JobSpec {
+                job_id: "j_cpu_val".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: scratch.join("cpu_out.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: Some(scratch.clone()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend: VideoEncoderBackend::FfmpegCpu,
+                        codec,
+                        gpu_device_id: None,
+                        rate_control: nexusmuxer_protocol::VideoRateControl::ConstantQuality {
+                            value: 18.0,
+                        },
+                        preset: Some("slow".into()),
+                        bit_depth,
+                        hdr_mode,
+                        crop: nexusmuxer_protocol::VideoCropMode::None,
+                        resize: None,
+                        target_fps: None,
+                        fps_mode: VideoFpsChangeMode::KeepDuration,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+                verify_output: false,
+            }
+        };
+
+        let rep_hevc = JobValidator::validate(
+            &make_spec(TargetVideoCodec::Hevc, 10, VideoHdrEncodeMode::PreserveDynamicHdr),
+            std::slice::from_ref(&g),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(
+            rep_hevc.is_valid,
+            "CPU x265 should validate without any GPU: {:?}",
+            rep_hevc.issues
+        );
+
+        let mut tools_no_dovi = tools.clone();
+        tools_no_dovi.remove(&ToolKind::DoviTool);
+        let rep_missing_dovi = JobValidator::validate(
+            &make_spec(TargetVideoCodec::Hevc, 10, VideoHdrEncodeMode::PreserveDynamicHdr),
+            std::slice::from_ref(&g),
+            &tools_no_dovi,
+            &hw,
+            &scratch,
+        );
+        assert!(rep_missing_dovi
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_TOOL" && i.message.contains("dovi_tool")));
+
+        let rep_av1 = JobValidator::validate(
+            &make_spec(TargetVideoCodec::Av1, 10, VideoHdrEncodeMode::Sdr),
+            std::slice::from_ref(&g),
+            &tools,
+            &hw,
+            &scratch,
+        );
+        assert!(!rep_av1.is_valid);
+        assert!(rep_av1
+            .issues
+            .iter()
+            .any(|i| i.code == "CPU_AV1_UNSUPPORTED"));
     }
 }

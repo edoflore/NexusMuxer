@@ -31,6 +31,12 @@ pub enum PlanError {
     #[error("Unsupported output container: {0:?}")]
     UnsupportedContainer(ContainerFormat),
 
+    #[error("Codec {codec:?} is not supported by encoder backend {backend:?}")]
+    UnsupportedCodecForBackend {
+        codec: TargetVideoCodec,
+        backend: VideoEncoderBackend,
+    },
+
     #[error("The plan produces no executable nodes")]
     EmptyPlan,
 }
@@ -335,7 +341,9 @@ pub(crate) fn resolve_mp4_muxer_decision(
                 }
             }
             TrackAction::TranscodeVideo(v) => {
-                v.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr && has_dv
+                v.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+                    && v.codec == TargetVideoCodec::Hevc
+                    && has_dv
             }
             TrackAction::Copy | TrackAction::ProcessHdr(HdrProcessingOp::StripHdr10Plus) => has_dv,
             _ => false,
@@ -967,18 +975,54 @@ impl<'a> PlanBuilder<'a> {
                 graph.path.display().to_string(),
                 "-map".into(),
                 format!("0:{stream_idx}"),
-                "-c".into(),
-                "copy".into(),
             ];
             let codec_low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
-            if track.kind == TrackKind::Video {
-                if codec_low.contains("hevc") || codec_low.contains("h265") || codec_low.contains("h.265") {
-                    args.extend(["-bsf:v".into(), "hevc_mp4toannexb".into(), "-f".into(), "hevc".into()]);
-                } else if codec_low.contains("avc") || codec_low.contains("h264") || codec_low.contains("h.264") {
-                    args.extend(["-bsf:v".into(), "h264_mp4toannexb".into(), "-f".into(), "h264".into()]);
+            let sub_format = match &track.details {
+                TrackDetails::Subtitle(s) => Some(s.format),
+                _ => None,
+            };
+            let is_mov_text = codec_low.contains("mov_text")
+                || codec_low.contains("tx3g")
+                || codec_low.contains("timed text")
+                || sub_format == Some(SubtitleFormat::Ttxt);
+            let transcode_sub_to_srt = track.kind == TrackKind::Subtitle
+                && (is_mov_text || sub_format == Some(SubtitleFormat::Unknown));
+
+            if transcode_sub_to_srt {
+                args.extend(["-c:s".into(), "srt".into(), "-f".into(), "srt".into()]);
+            } else {
+                args.extend(["-c".into(), "copy".into()]);
+                if track.kind == TrackKind::Video {
+                    if codec_low.contains("hevc")
+                        || codec_low.contains("h265")
+                        || codec_low.contains("h.265")
+                    {
+                        args.extend([
+                            "-bsf:v".into(),
+                            "hevc_mp4toannexb".into(),
+                            "-f".into(),
+                            "hevc".into(),
+                        ]);
+                    } else if codec_low.contains("avc")
+                        || codec_low.contains("h264")
+                        || codec_low.contains("h.264")
+                    {
+                        args.extend([
+                            "-bsf:v".into(),
+                            "h264_mp4toannexb".into(),
+                            "-f".into(),
+                            "h264".into(),
+                        ]);
+                    }
+                } else if track.kind == TrackKind::Subtitle {
+                    match ext {
+                        "sup" => args.extend(["-f".into(), "sup".into()]),
+                        "srt" => args.extend(["-f".into(), "srt".into()]),
+                        "ass" => args.extend(["-f".into(), "ass".into()]),
+                        "vtt" => args.extend(["-f".into(), "webvtt".into()]),
+                        _ => {}
+                    }
                 }
-            } else if track.kind == TrackKind::Subtitle && ext == "sup" {
-                args.extend(["-f".into(), "sup".into()]);
             }
             args.push(part.display().to_string());
 
@@ -1285,7 +1329,13 @@ impl<'a> PlanBuilder<'a> {
                     }));
                 }
 
-                if requires_elementary_for_copy && graph.container.is_container() {
+                let mkv_needs_fallback_extract = is_mkv_output
+                    && graph.container.is_container()
+                    && track.container_track_id.is_none();
+
+                if (requires_elementary_for_copy || mkv_needs_fallback_extract)
+                    && graph.container.is_container()
+                {
                     let (dep, out_path) =
                         self.ensure_raw_extracted(op.source_input_index, op.source_track_index, None)?;
                     return Ok(Some(PreparedTrack {
@@ -3842,7 +3892,10 @@ impl<'a> PlanBuilder<'a> {
         let Some(hw) = self.options.hardware.as_ref() else {
             return true;
         };
-        let Some(gpu) = hw.find_gpu(vspec.backend.vendor(), vspec.gpu_device_id) else {
+        let Some(vendor) = vspec.backend.vendor() else {
+            return false;
+        };
+        let Some(gpu) = hw.find_gpu(vendor, vspec.gpu_device_id) else {
             return true;
         };
         if !gpu.has_decode_info() {
@@ -3885,18 +3938,25 @@ impl<'a> PlanBuilder<'a> {
                 | VideoEncoderBackend::VceEncC
         );
         if is_rigaya && !target_can_hw_decode {
-            self.warnings.push(format!(
-                "Track #{}: target {:?} GPU does not support hardware decoding of {}; using software decode (--avsw) with hardware encoding.",
-                track.index,
-                vspec.backend.vendor(),
-                track.codec_name
-            ));
+            if let Some(vendor) = vspec.backend.vendor() {
+                self.warnings.push(format!(
+                    "Track #{}: target {:?} GPU does not support hardware decoding of {}; using software decode (--avsw) with hardware encoding.",
+                    track.index,
+                    vendor,
+                    track.codec_name
+                ));
+            }
         }
 
+        let out_prefix = if vspec.backend.is_gpu() {
+            "gpu_video"
+        } else {
+            "cpu_video"
+        };
         let out_path = if is_demux_mode {
             self.demux_target_path(op, track, ext)
         } else {
-            self.workspace.join(format!("gpu_video_op{op_idx}.{ext}"))
+            self.workspace.join(format!("{out_prefix}_op{op_idx}.{ext}"))
         };
         let out_part = ScratchManager::part_path_preserving_ext(&out_path);
 
@@ -4584,6 +4644,257 @@ impl<'a> PlanBuilder<'a> {
                 });
 
                 Ok((out_path, vec![n_gpu], codec_hint))
+            }
+
+            VideoEncoderBackend::FfmpegCpu => {
+                let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
+                let stream_idx = track.ffprobe_stream_index.unwrap_or(track.index);
+                let enc_name = match vspec.codec {
+                    TargetVideoCodec::Hevc => "libx265",
+                    TargetVideoCodec::H264 => "libx264",
+                    TargetVideoCodec::Av1 => {
+                        return Err(PlanError::UnsupportedCodecForBackend {
+                            codec: vspec.codec,
+                            backend: vspec.backend,
+                        });
+                    }
+                };
+
+                let mut hdr_extract_deps = Vec::new();
+                let (rpu_path_opt, hdr10plus_path_opt) = if vspec.codec == TargetVideoCodec::Hevc
+                    && vspec.hdr_mode == VideoHdrEncodeMode::PreserveDynamicHdr
+                {
+                    self.plan_dynamic_hdr_extracts(
+                        op_idx,
+                        op,
+                        graph,
+                        track,
+                        resolved_crop,
+                        "x265",
+                        "libx265",
+                        &mut hdr_extract_deps,
+                    )?
+                } else {
+                    (None, None)
+                };
+
+                let needs_post_inject = rpu_path_opt.is_some() || hdr10plus_path_opt.is_some();
+                let (raw_out, raw_part) = if needs_post_inject {
+                    let raw = self.workspace.join(format!("cpu_video_op{op_idx}_raw.{ext}"));
+                    let part = ScratchManager::part_path_preserving_ext(&raw);
+                    (raw, part)
+                } else {
+                    (out_path.clone(), out_part.clone())
+                };
+
+                let vfilters = build_ffmpeg_video_filters(
+                    resolved_crop,
+                    vspec.resize,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
+
+                let mut args = vec![
+                    "-nostdin".into(),
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "warning".into(),
+                    "-stats".into(),
+                    "-y".into(),
+                    "-threads".into(),
+                    "0".into(),
+                    "-i".into(),
+                    graph.path.display().to_string(),
+                    "-map".into(),
+                    format!("0:{stream_idx}"),
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-an".into(),
+                    "-sn".into(),
+                    "-dn".into(),
+                    "-c:v".into(),
+                    enc_name.into(),
+                    "-preset".into(),
+                    normalize_x26x_preset(vspec.preset.as_deref()),
+                ];
+
+                if vspec.bit_depth >= 10 {
+                    args.extend(["-pix_fmt".into(), "yuv420p10le".into()]);
+                    if vspec.codec == TargetVideoCodec::Hevc {
+                        args.extend(["-profile:v".into(), "main10".into()]);
+                    } else if vspec.codec == TargetVideoCodec::H264 {
+                        args.extend(["-profile:v".into(), "high10".into()]);
+                    }
+                } else {
+                    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                    if vspec.codec == TargetVideoCodec::H264 {
+                        args.extend(["-profile:v".into(), "high".into()]);
+                    }
+                }
+
+                match vspec.rate_control {
+                    VideoRateControl::ConstantQuality { value } => {
+                        args.extend([
+                            "-crf".into(),
+                            format!("{:.1}", value.clamp(0.0, 51.0)),
+                        ]);
+                    }
+                    VideoRateControl::AverageBitrate { kbps } => {
+                        args.extend(["-b:v".into(), format!("{kbps}k")]);
+                    }
+                }
+
+                if vspec.codec == TargetVideoCodec::Hevc {
+                    let x265_params = match vspec.hdr_mode {
+                        VideoHdrEncodeMode::PreserveDynamicHdr | VideoHdrEncodeMode::Hdr10Only => {
+                            let video_details = match &track.details {
+                                TrackDetails::Video(v) => Some(v),
+                                _ => None,
+                            };
+                            let is_pure_hlg = video_details.is_some_and(|v| {
+                                v.hdr.is_hlg && !v.hdr.is_hdr10 && v.hdr.dolby_vision.is_none()
+                            });
+                            if is_pure_hlg {
+                                "repeat-headers=1:aud=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited".to_string()
+                            } else {
+                                let mut params = if vspec.bit_depth >= 10 {
+                                    String::from("hdr10=1:hdr10-opt=1:")
+                                } else {
+                                    String::new()
+                                };
+                                params.push_str(
+                                    "repeat-headers=1:aud=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited",
+                                );
+                                if let Some(v) = video_details {
+                                    if v.hdr.max_cll.is_some() || v.hdr.max_fall.is_some() {
+                                        params.push_str(&format!(
+                                            ":max-cll={},{}",
+                                            v.hdr.max_cll.unwrap_or(0),
+                                            v.hdr.max_fall.unwrap_or(0)
+                                        ));
+                                    }
+                                }
+                                params
+                            }
+                        }
+                        VideoHdrEncodeMode::Sdr => "repeat-headers=1:aud=1".to_string(),
+                    };
+                    args.extend(["-x265-params".into(), x265_params]);
+                } else if vspec.codec == TargetVideoCodec::H264 {
+                    args.extend(["-x264-params".into(), "aud=1".into()]);
+                }
+
+                if !vfilters.is_empty() {
+                    args.extend(["-vf".into(), vfilters.join(",")]);
+                }
+                append_ffmpeg_fps_output_args(
+                    &mut args,
+                    vspec.codec,
+                    vspec.target_fps,
+                    vspec.fps_mode,
+                );
+
+                args.extend(["-f".into(), mux_fmt.into(), raw_part.display().to_string()]);
+
+                let n_cpu = format!("ffmpeg_cpu_op{op_idx}");
+                let enc_label = if vspec.codec == TargetVideoCodec::Hevc {
+                    "x265"
+                } else {
+                    "x264"
+                };
+                self.nodes.push(ExecutableNode {
+                    id: n_cpu.clone(),
+                    label: format!(
+                        "CPU {enc_label} software encode ({:?} {}-bit)",
+                        vspec.codec, vspec.bit_depth
+                    ),
+                    tool: ToolKind::Ffmpeg,
+                    resource: NodeResource::CpuIo,
+                    program: ffmpeg_bin,
+                    args,
+                    working_dir: None,
+                    pipe_producer: None,
+                    depends_on: Vec::new(),
+                    expected_outputs: vec![raw_out.clone()],
+                    atomic_commits: vec![(raw_part, raw_out.clone())],
+                    duration_hint_ms: node_duration_hint_ms,
+                });
+
+                if !needs_post_inject {
+                    return Ok((out_path, vec![n_cpu], codec_hint));
+                }
+
+                let mut current_input = raw_out;
+                let mut current_dep = n_cpu;
+
+                if let Some(rpu_file) = rpu_path_opt {
+                    let dovi_bin = self.tool(ToolKind::DoviTool)?;
+                    let is_final = hdr10plus_path_opt.is_none();
+                    let (step_out, step_part) = if is_final {
+                        (out_path.clone(), out_part.clone())
+                    } else {
+                        let next = self.workspace.join(format!("cpu_video_op{op_idx}_rpu.hevc"));
+                        let part = ScratchManager::part_path_preserving_ext(&next);
+                        (next, part)
+                    };
+                    let n_inj = format!("x265_inject_rpu_op{op_idx}");
+                    let rpu_dep = format!("x265_extract_rpu_op{op_idx}");
+                    self.nodes.push(ExecutableNode {
+                        id: n_inj.clone(),
+                        label: "Inject Profile 8.1 RPU into x265 HEVC (dovi_tool)".into(),
+                        tool: ToolKind::DoviTool,
+                        resource: NodeResource::CpuIo,
+                        program: dovi_bin,
+                        args: vec![
+                            "inject-rpu".into(),
+                            "-i".into(),
+                            current_input.display().to_string(),
+                            "--rpu-in".into(),
+                            rpu_file.display().to_string(),
+                            "-o".into(),
+                            step_part.display().to_string(),
+                        ],
+                        working_dir: None,
+                        pipe_producer: None,
+                        depends_on: vec![current_dep, rpu_dep],
+                        expected_outputs: vec![step_out.clone()],
+                        atomic_commits: vec![(step_part, step_out.clone())],
+                        duration_hint_ms: node_duration_hint_ms,
+                    });
+                    current_input = step_out;
+                    current_dep = n_inj;
+                }
+
+                if let Some(hdr10p_file) = hdr10plus_path_opt {
+                    let hdr_bin = self.tool(ToolKind::Hdr10PlusTool)?;
+                    let n_inj = format!("x265_inject_hdr10plus_op{op_idx}");
+                    let h10p_dep = format!("x265_extract_hdr10plus_op{op_idx}");
+                    self.nodes.push(ExecutableNode {
+                        id: n_inj.clone(),
+                        label: "Inject HDR10+ metadata into x265 HEVC (hdr10plus_tool)".into(),
+                        tool: ToolKind::Hdr10PlusTool,
+                        resource: NodeResource::CpuIo,
+                        program: hdr_bin,
+                        args: vec![
+                            "inject".into(),
+                            "-i".into(),
+                            current_input.display().to_string(),
+                            "-j".into(),
+                            hdr10p_file.display().to_string(),
+                            "-o".into(),
+                            out_part.display().to_string(),
+                        ],
+                        working_dir: None,
+                        pipe_producer: None,
+                        depends_on: vec![current_dep, h10p_dep],
+                        expected_outputs: vec![out_path.clone()],
+                        atomic_commits: vec![(out_part, out_path.clone())],
+                        duration_hint_ms: node_duration_hint_ms,
+                    });
+                    current_dep = n_inj;
+                }
+
+                Ok((out_path, vec![current_dep], codec_hint))
             }
         }
     }
@@ -6785,7 +7096,8 @@ fn elementary_extension_for_track(track: &Track) -> &'static str {
                 SubtitleFormat::Pgs => "sup",
                 SubtitleFormat::VobSub => "sub",
                 SubtitleFormat::WebVtt => "vtt",
-                SubtitleFormat::Ttxt => "ttxt",
+                // FFmpeg has no GPAC `.ttxt` output muxer; `.srt` is supported by MP4Box, seconv, and demux.
+                SubtitleFormat::Ttxt => "srt",
                 SubtitleFormat::Unknown => "srt",
             },
             _ => "srt",
@@ -7102,6 +7414,22 @@ fn normalize_ffmpeg_amf_quality(raw: Option<&str>) -> String {
         Some("balanced" | "medium" | "p4") => "balanced",
         Some("speed" | "fast" | "faster" | "fastest" | "veryfast" | "p3" | "p2" | "p1") => "speed",
         _ => "quality",
+    }
+    .to_string()
+}
+
+fn normalize_x26x_preset(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ultrafast") => "ultrafast",
+        Some("superfast") => "superfast",
+        Some("veryfast" | "fastest" | "speed" | "p1") => "veryfast",
+        Some("faster" | "p2") => "faster",
+        Some("fast" | "p3") => "fast",
+        Some("medium" | "balanced" | "p4") => "medium",
+        Some("slow" | "higher" | "high" | "quality" | "p5" | "p6") => "slow",
+        Some("slower") => "slower",
+        Some("veryslow" | "best" | "high_quality" | "p7") => "veryslow",
+        _ => "slow",
     }
     .to_string()
 }
@@ -10147,5 +10475,508 @@ mod tests {
             .expect("expected scaled chapters_ffmeta.txt");
         assert!(chap_file.content.contains("START=30000"));
         assert!(chap_file.content.contains("END=60000"));
+    }
+
+    fn make_mp4_tx3g_test_graph() -> MediaGraph {
+        MediaGraph {
+            path: PathBuf::from(r"D:\Video\dv_tx3g.mp4"),
+            container: ContainerFormat::Mp4,
+            file_size_bytes: 5_000_000_000,
+            duration_ms: Some(120_000),
+            overall_bitrate_bps: None,
+            title: None,
+            tracks: vec![
+                Track {
+                    index: 0,
+                    container_track_id: Some(0),
+                    ffprobe_stream_index: Some(0),
+                    kind: TrackKind::Video,
+                    codec_id: "hvc1".into(),
+                    codec_name: "HEVC".into(),
+                    language: Some("und".into()),
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Video(VideoTrackDetails {
+                        width: 3840,
+                        height: 2160,
+                        frame_rate: Some(Rational {
+                            num: 24000,
+                            den: 1001,
+                        }),
+                        bit_depth: Some(10),
+                        color_primaries: Some("bt2020".into()),
+                        transfer_characteristics: Some("smpte2084".into()),
+                        matrix_coefficients: Some("bt2020nc".into()),
+                        hdr: HdrInfo {
+                            dolby_vision: Some(DolbyVisionInfo {
+                                profile: DolbyVisionProfile::Profile8_1,
+                                codec_string: Some("dvhe.08.06".into()),
+                                enhancement_layer: None,
+                                has_rpu: true,
+                                bl_signal_compatibility_id: Some(1),
+                            }),
+                            has_hdr10_plus: true,
+                            is_hdr10: true,
+                            ..HdrInfo::default()
+                        },
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 1,
+                    container_track_id: Some(1),
+                    ffprobe_stream_index: Some(1),
+                    kind: TrackKind::Audio,
+                    codec_id: "ec-3".into(),
+                    codec_name: "E-AC-3".into(),
+                    language: Some("ita".into()),
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Audio(AudioTrackDetails {
+                        channels: 6,
+                        channel_layout: Some("5.1".into()),
+                        sample_rate_hz: Some(48_000),
+                        is_lossless: false,
+                        has_atmos: true,
+                        has_dts_x: false,
+                        dialnorm_db: None,
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 2,
+                    container_track_id: Some(2),
+                    ffprobe_stream_index: Some(2),
+                    kind: TrackKind::Audio,
+                    codec_id: "ec-3".into(),
+                    codec_name: "E-AC-3".into(),
+                    language: Some("eng".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Audio(AudioTrackDetails {
+                        channels: 6,
+                        channel_layout: Some("5.1".into()),
+                        sample_rate_hz: Some(48_000),
+                        is_lossless: false,
+                        has_atmos: true,
+                        has_dts_x: false,
+                        dialnorm_db: None,
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 3,
+                    container_track_id: Some(3),
+                    ffprobe_stream_index: Some(3),
+                    kind: TrackKind::Subtitle,
+                    codec_id: "tx3g".into(),
+                    codec_name: "Timed Text".into(),
+                    language: Some("ita".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Subtitle(SubtitleTrackDetails {
+                        is_graphical: false,
+                        format: SubtitleFormat::Ttxt,
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 4,
+                    container_track_id: Some(4),
+                    ffprobe_stream_index: Some(4),
+                    kind: TrackKind::Subtitle,
+                    codec_id: "tx3g".into(),
+                    codec_name: "Timed Text".into(),
+                    language: Some("eng".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Subtitle(SubtitleTrackDetails {
+                        is_graphical: false,
+                        format: SubtitleFormat::Ttxt,
+                    }),
+                    mediainfo_text: None,
+                },
+                Track {
+                    index: 5,
+                    container_track_id: Some(5),
+                    ffprobe_stream_index: Some(5),
+                    kind: TrackKind::Subtitle,
+                    codec_id: "tx3g".into(),
+                    codec_name: "Timed Text".into(),
+                    language: Some("fra".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Subtitle(SubtitleTrackDetails {
+                        is_graphical: false,
+                        format: SubtitleFormat::Ttxt,
+                    }),
+                    mediainfo_text: None,
+                },
+            ],
+            chapters: Vec::new(),
+            attachments_count: 0,
+            probe_warnings: Vec::new(),
+            mediainfo_general_text: None,
+        }
+    }
+
+    #[test]
+    fn mp4_dv_mp4box_copy_extracts_tx3g_subtitles_as_srt_in_singlepass_ffmpeg() {
+        let g = make_mp4_tx3g_test_graph();
+        let spec = JobSpec {
+            job_id: "j_mp4_tx3g".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv_tx3g_out.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![0, 2, 3]
+                .into_iter()
+                .map(|idx| TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: idx,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                })
+                .collect(),
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        let demux = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "ffmpeg_demux_singlepass_0")
+            .expect("expected coalesced single-pass ffmpeg demux node");
+        assert!(demux.args.iter().all(|a| !a.ends_with(".ttxt")));
+        let sub_pos = demux
+            .args
+            .iter()
+            .position(|a| a == "0:3")
+            .expect("expected subtitle map 0:3");
+        assert_eq!(
+            &demux.args[sub_pos + 1..sub_pos + 5],
+            &["-c:s", "srt", "-f", "srt"]
+        );
+        assert!(demux.args[sub_pos + 5].ends_with(".part.srt"));
+
+        let mp4_node = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mp4_final")
+            .unwrap();
+        assert_eq!(mp4_node.tool, ToolKind::Mp4Box);
+        assert!(mp4_node.args.iter().any(|a| a.contains("demux_in0_t3.srt")));
+    }
+
+    #[test]
+    fn mp4_to_mkv_copy_uses_mkvmerge_track_ids() {
+        let g = make_mp4_tx3g_test_graph();
+        let spec = JobSpec {
+            job_id: "j_mp4_to_mkv".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv_tx3g_out.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![0, 2, 3, 4, 5]
+                .into_iter()
+                .map(|idx| TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: idx,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                })
+                .collect(),
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        assert_eq!(planned.dag.nodes.len(), 1);
+        let mkv = &planned.dag.nodes[0];
+        assert_eq!(mkv.id, "mux_mkv_final");
+        let arg_after = |flag: &str| -> &str {
+            let pos = mkv.args.iter().position(|a| a == flag).unwrap();
+            mkv.args[pos + 1].as_str()
+        };
+        assert_eq!(arg_after("--video-tracks"), "0");
+        assert_eq!(arg_after("--audio-tracks"), "2");
+        assert_eq!(arg_after("--subtitle-tracks"), "3,4,5");
+    }
+
+    #[test]
+    fn mkv_copy_extracts_track_via_ffmpeg_when_container_track_id_is_none() {
+        let mut g = make_mp4_tx3g_test_graph();
+        g.tracks[3].container_track_id = None;
+
+        let spec = JobSpec {
+            job_id: "j_mkv_fallback_extract".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\dv_tx3g_fallback.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![0, 2, 3]
+                .into_iter()
+                .map(|idx| TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: idx,
+                    action: TrackAction::Copy,
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                })
+                .collect(),
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        let ff_demux = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.tool == ToolKind::Ffmpeg && n.id.starts_with("demux_in0_t3_"))
+            .expect("track without container_track_id should be extracted via ffmpeg");
+        assert!(ff_demux.args.iter().any(|a| a == "srt"));
+
+        let mkv = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mkv_final")
+            .unwrap();
+        assert!(mkv.depends_on.contains(&ff_demux.id));
+        assert!(mkv.args.iter().any(|a| a.ends_with("demux_in0_t3.srt")));
+        assert!(mkv.args.iter().any(|a| a == "--no-subtitles"));
+    }
+
+    #[test]
+    fn plans_cpu_x265_10bit_with_dv_and_hdr10plus_injection() {
+        let g = make_mp4_tx3g_test_graph();
+        let spec = JobSpec {
+            job_id: "j_cpu_x265".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\x265_out.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend: VideoEncoderBackend::FfmpegCpu,
+                    codec: TargetVideoCodec::Hevc,
+                    gpu_device_id: None,
+                    rate_control: VideoRateControl::ConstantQuality { value: 18.0 },
+                    preset: Some("slow".into()),
+                    bit_depth: 10,
+                    hdr_mode: VideoHdrEncodeMode::PreserveDynamicHdr,
+                    crop: VideoCropMode::None,
+                    resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        assert!(planned.dag.validate().is_ok());
+
+        let enc = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "ffmpeg_cpu_op0")
+            .expect("expected CPU x265 node");
+        assert_eq!(enc.resource, NodeResource::CpuIo);
+        assert!(enc.args.iter().any(|a| a == "libx265"));
+        assert!(enc.args.iter().any(|a| a == "yuv420p10le"));
+        assert!(enc.args.iter().any(|a| a == "-crf"));
+        assert!(enc.args.iter().any(|a| a == "slow"));
+        assert!(enc
+            .args
+            .iter()
+            .any(|a| a.contains("hdr10=1:hdr10-opt=1:")));
+
+        let rpu_inj = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "x265_inject_rpu_op0")
+            .expect("expected RPU injection node");
+        assert_eq!(rpu_inj.tool, ToolKind::DoviTool);
+        assert!(rpu_inj.depends_on.contains(&"ffmpeg_cpu_op0".into()));
+        assert!(rpu_inj.depends_on.contains(&"x265_extract_rpu_op0".into()));
+
+        let h10p_inj = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "x265_inject_hdr10plus_op0")
+            .expect("expected HDR10+ injection node");
+        assert_eq!(h10p_inj.tool, ToolKind::Hdr10PlusTool);
+        assert!(h10p_inj
+            .depends_on
+            .contains(&"x265_inject_rpu_op0".into()));
+        assert!(h10p_inj
+            .depends_on
+            .contains(&"x265_extract_hdr10plus_op0".into()));
+
+        let mkv = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "mux_mkv_final")
+            .unwrap();
+        assert!(mkv.depends_on.contains(&"x265_inject_hdr10plus_op0".into()));
+    }
+
+    #[test]
+    fn plans_cpu_x264_8bit_sdr() {
+        let g = make_mp4_tx3g_test_graph();
+        let spec = JobSpec {
+            job_id: "j_cpu_x264".into(),
+            inputs: vec![g.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Video\x264_out.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![TrackOperation {
+                source_input_index: 0,
+                source_track_index: 0,
+                action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                    backend: VideoEncoderBackend::FfmpegCpu,
+                    codec: TargetVideoCodec::H264,
+                    gpu_device_id: None,
+                    rate_control: VideoRateControl::ConstantQuality { value: 19.0 },
+                    preset: Some("medium".into()),
+                    bit_depth: 8,
+                    hdr_mode: VideoHdrEncodeMode::Sdr,
+                    crop: VideoCropMode::None,
+                    resize: None,
+                    target_fps: None,
+                    fps_mode: VideoFpsChangeMode::KeepDuration,
+                    preserve_audio_pitch: true,
+                }),
+                override_language: None,
+                override_title: None,
+                set_default: None,
+                set_forced: None,
+                delay_ms_override: None,
+                frame_rate_override: None,
+                demux_filename_override: None,
+            }],
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            verify_output: false,
+        };
+
+        let planned =
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default()).unwrap();
+        assert!(planned.dag.validate().is_ok());
+
+        let enc = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "ffmpeg_cpu_op0")
+            .expect("expected CPU x264 node");
+        assert_eq!(enc.resource, NodeResource::CpuIo);
+        assert!(enc.args.iter().any(|a| a == "libx264"));
+        assert!(enc.args.iter().any(|a| a == "yuv420p"));
+        assert!(enc.args.iter().any(|a| a == "high"));
+        assert!(enc.args.iter().any(|a| a == "-crf"));
+        assert!(!planned
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.id.contains("x265_inject")));
     }
 }

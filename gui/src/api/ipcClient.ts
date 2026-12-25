@@ -82,6 +82,7 @@ export const ipcApi = {
     }),
   setWindowTheme: (theme: ThemePreference) =>
     invoke<void>("set_window_theme", { theme }),
+  getSystemTheme: () => invoke<"dark" | "light">("get_system_theme"),
   connectDaemon: () => invoke<DaemonConnectionInfo>("ipc_connect_or_start"),
   reconnectDaemon: () => invoke<DaemonConnectionInfo>("ipc_reconnect"),
   shutdownOwnedDaemon: (force: boolean) =>

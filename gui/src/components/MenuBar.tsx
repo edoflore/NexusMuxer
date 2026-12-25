@@ -226,8 +226,8 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
             </button>
           )}
           <span>
-            NexusMuxer v{meta?.app_version ?? "1.4.0"} • IPC v
-            {meta?.protocol_version ?? "1.10.0"}
+            NexusMuxer v{meta?.app_version ?? "1.5.0"} • IPC v
+            {meta?.protocol_version ?? "1.11.0"}
           </span>
         </div>
       </header>
@@ -250,7 +250,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
                 />
                 <div>
                   <div style={{ fontSize: 15, fontWeight: 700 }}>
-                    NexusMuxer (NexMux) v{meta?.app_version ?? "1.4.0"}
+                    NexusMuxer (NexMux) v{meta?.app_version ?? "1.5.0"}
                   </div>
                   <div style={{ color: "var(--text-secondary)", marginTop: 2 }}>
                     {t("about.subtitle")}
@@ -261,11 +261,11 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({
                 <span className="prop-label">{t("about.author")}</span>
                 <span>Edoardo Flore</span>
                 <span className="prop-label">{t("about.guiVersion")}</span>
-                <span className="mono">{meta?.app_version ?? "1.4.0"}</span>
+                <span className="mono">{meta?.app_version ?? "1.5.0"}</span>
                 <span className="prop-label">{t("about.daemonVersion")}</span>
                 <span className="mono">{daemonInfo?.daemon_version ?? "-"}</span>
                 <span className="prop-label">{t("about.ipcProtocol")}</span>
-                <span className="mono">{meta?.protocol_version ?? "1.10.0"} (NDJSON Named Pipe)</span>
+                <span className="mono">{meta?.protocol_version ?? "1.11.0"} (NDJSON Named Pipe)</span>
                 <span className="prop-label">{t("about.namedPipe")}</span>
                 <span className="mono">{meta?.pipe_name ?? "\\\\.\\pipe\\nexusmuxer-ipc"}</span>
                 <span className="prop-label">{t("about.codeLicense")}</span>

@@ -117,8 +117,8 @@ mod imp {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
@@ -713,6 +713,52 @@ mod imp {
         }
         adapters
     }
+
+    /// Reads the real Windows OS apps theme from `HKCU\...\Themes\Personalize\AppsUseLightTheme`
+    /// (`Some(true)` = Dark mode, `Some(false)` = Light mode, `None` = unavailable).
+    /// Unlike WebView2 `prefers-color-scheme`, this is unaffected by per-window theme overrides.
+    pub fn is_windows_apps_dark_mode() -> Option<bool> {
+        const PERSONALIZE_KEY: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        let key_w = to_wide_z(PERSONALIZE_KEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return None;
+        }
+
+        let name_w = to_wide_z("AppsUseLightTheme");
+        let mut val_type: u32 = 0;
+        let mut raw: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                (&mut raw as *mut u32).cast::<u8>(),
+                &mut size,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+
+        if qrc == 0 && val_type == REG_DWORD && size == std::mem::size_of::<u32>() as u32 {
+            Some(raw == 0)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -789,12 +835,16 @@ mod imp {
     pub fn enumerate_display_adapters() -> Vec<super::Win32DisplayAdapter> {
         Vec::new()
     }
+
+    pub fn is_windows_apps_dark_mode() -> Option<bool> {
+        None
+    }
 }
 
 pub use imp::{
     create_large_pipe, disable_process_power_throttling, enumerate_display_adapters,
-    free_disk_space_bytes, set_process_priority, CurrentUserPipeSecurity, Win32AppMutex,
-    Win32JobObject, Win32ProcessWatch,
+    free_disk_space_bytes, is_windows_apps_dark_mode, set_process_priority,
+    CurrentUserPipeSecurity, Win32AppMutex, Win32JobObject, Win32ProcessWatch,
 };
 
 #[cfg(test)]
@@ -870,5 +920,11 @@ mod tests {
         for a in &adapters {
             assert!(!a.name.trim().is_empty());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_windows_apps_dark_mode_without_panicking() {
+        let _ = is_windows_apps_dark_mode();
     }
 }

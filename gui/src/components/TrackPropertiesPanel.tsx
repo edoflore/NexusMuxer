@@ -31,6 +31,8 @@ import {
   formatDurationMs,
   formatDvProfile,
   formatRational,
+  getAvailableFelBakeBackends,
+  getAvailableVideoBackendGroups,
   getDefaultFelBakePreset,
   getDefaultPresetForBackend,
   getFelBakePresets,
@@ -40,6 +42,7 @@ import {
   getVendorForBackend,
   gpuSupportsCodecEncode,
   hasExtractableAudioCore,
+  isCpuBackend,
   isFfmpegNvencAvailable,
   parseCustomFpsInput,
 } from "../utils/format";
@@ -989,44 +992,54 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                           <>
                             <div className="prop-row">
                               <label className="prop-label">{t("prop.fel.backend")}</label>
-                              <select
-                                value={dv.backend}
-                                onChange={(e) => {
-                                  const nextBe = e.target.value as FelBakeEncoderBackend;
-                                  const matchingGpu =
-                                    nextBe === "x265"
-                                      ? null
-                                      : hardware?.gpus?.find(
-                                          (g) =>
-                                            g.vendor ===
-                                            (nextBe === "nv_enc_c"
-                                              ? "nvidia"
-                                              : nextBe === "qsv_enc_c"
-                                                ? "intel"
-                                                : "amd")
-                                        )?.device_id ?? null;
-                                  updateAdvanced(
-                                    {
-                                      ...dv,
-                                      backend: nextBe,
-                                      gpu_device_id: matchingGpu,
-                                      preset: getDefaultFelBakePreset(nextBe),
-                                    },
-                                    h10p
-                                  );
-                                }}
-                              >
-                                <option value="nv_enc_c">
-                                  NVEncC64 (NVIDIA){hardware?.nvencc_available ? " ✓" : ""}
-                                </option>
-                                <option value="qsv_enc_c">
-                                  QSVEncC64 (Intel){hardware?.qsvencc_available ? " ✓" : ""}
-                                </option>
-                                <option value="vce_enc_c">
-                                  VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
-                                </option>
-                                <option value="x265">libx265 (CPU)</option>
-                              </select>
+                                <select
+                                  value={dv.backend}
+                                  onChange={(e) => {
+                                    const nextBe = e.target.value as FelBakeEncoderBackend;
+                                    const matchingGpu =
+                                      nextBe === "x265"
+                                        ? null
+                                        : hardware?.gpus?.find(
+                                            (g) =>
+                                              g.vendor ===
+                                              (nextBe === "nv_enc_c"
+                                                ? "nvidia"
+                                                : nextBe === "qsv_enc_c"
+                                                  ? "intel"
+                                                  : "amd")
+                                          )?.device_id ?? null;
+                                    updateAdvanced(
+                                      {
+                                        ...dv,
+                                        backend: nextBe,
+                                        gpu_device_id: matchingGpu,
+                                        preset: getDefaultFelBakePreset(nextBe),
+                                      },
+                                      h10p
+                                    );
+                                  }}
+                                >
+                                  {(() => {
+                                    const avail = getAvailableFelBakeBackends(
+                                      hardware,
+                                      dv.backend
+                                    );
+                                    return (
+                                      <>
+                                        {avail.nvidia && (
+                                          <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                                        )}
+                                        {avail.intel && (
+                                          <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                                        )}
+                                        {avail.amd && (
+                                          <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                                        )}
+                                        <option value="x265">libx265 (CPU)</option>
+                                      </>
+                                    );
+                                  })()}
+                                </select>
                             </div>
 
                             <div className="prop-grid-2">
@@ -1368,38 +1381,72 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     onChange={(e) => {
                       const nextBackend = e.target.value as VideoEncoderBackend;
                       const nextVendor = getVendorForBackend(nextBackend);
-                      const matchingGpu = hardware?.gpus?.find(
-                        (g) => (g.vendor ?? "nvidia") === nextVendor
-                      );
+                      const matchingGpu =
+                        nextVendor == null
+                          ? null
+                          : hardware?.gpus?.find(
+                              (g) => (g.vendor ?? "nvidia") === nextVendor
+                            ) ?? null;
+                      const nextCodec =
+                        isCpuBackend(nextBackend) && action.codec === "av1"
+                          ? "hevc"
+                          : action.codec;
                       updateAction({
                         ...action,
                         backend: nextBackend,
+                        codec: nextCodec,
                         preset: getDefaultPresetForBackend(nextBackend),
                         gpu_device_id: matchingGpu ? matchingGpu.device_id : null,
                       });
                     }}
                   >
-                    <optgroup label="NVIDIA (GeForce / RTX / Quadro)">
-                      <option value="nv_enc_c">{t("prop.nvenccRecommended")}</option>
-                      <option value="ffmpeg_nvenc">
-                        FFmpeg NVENC
-                        {hardware
-                          ? isFfmpegNvencAvailable(hardware)
-                            ? " ✓"
-                            : hardware.ffmpeg_nvenc_error
-                              ? " ⚠"
-                              : ""
-                          : ""}
-                      </option>
-                    </optgroup>
-                    <optgroup label="Intel (Arc / QuickSync)">
-                      <option value="qsv_enc_c">{t("prop.qsvenccRecommended")}</option>
-                      <option value="ffmpeg_qsv">FFmpeg QSV</option>
-                    </optgroup>
-                    <optgroup label="AMD (Radeon / VCN)">
-                      <option value="vce_enc_c">{t("prop.vceenccRecommended")}</option>
-                      <option value="ffmpeg_amf">FFmpeg AMF</option>
-                    </optgroup>
+                    {(() => {
+                      const groups = getAvailableVideoBackendGroups(hardware, action.backend);
+                      return (
+                        <>
+                          {(groups.nvidia.nvencc || groups.nvidia.ffmpegNvenc) && (
+                            <optgroup label="NVIDIA (GeForce / RTX / Quadro)">
+                              {groups.nvidia.nvencc && (
+                                <option value="nv_enc_c">{t("prop.nvenccRecommended")}</option>
+                              )}
+                              {groups.nvidia.ffmpegNvenc && (
+                                <option value="ffmpeg_nvenc">
+                                  FFmpeg NVENC
+                                  {hardware &&
+                                  !isFfmpegNvencAvailable(hardware) &&
+                                  hardware.ffmpeg_nvenc_error
+                                    ? " ⚠"
+                                    : ""}
+                                </option>
+                              )}
+                            </optgroup>
+                          )}
+                          {(groups.intel.qsvencc || groups.intel.ffmpegQsv) && (
+                            <optgroup label="Intel (Arc / QuickSync)">
+                              {groups.intel.qsvencc && (
+                                <option value="qsv_enc_c">{t("prop.qsvenccRecommended")}</option>
+                              )}
+                              {groups.intel.ffmpegQsv && (
+                                <option value="ffmpeg_qsv">FFmpeg QSV</option>
+                              )}
+                            </optgroup>
+                          )}
+                          {(groups.amd.vceencc || groups.amd.ffmpegAmf) && (
+                            <optgroup label="AMD (Radeon / VCN)">
+                              {groups.amd.vceencc && (
+                                <option value="vce_enc_c">{t("prop.vceenccRecommended")}</option>
+                              )}
+                              {groups.amd.ffmpegAmf && (
+                                <option value="ffmpeg_amf">FFmpeg AMF</option>
+                              )}
+                            </optgroup>
+                          )}
+                          <optgroup label={t("prop.cpuBackendGroup")}>
+                            <option value="ffmpeg_cpu">{t("prop.ffmpegCpuHighQuality")}</option>
+                          </optgroup>
+                        </>
+                      );
+                    })()}
                   </select>
                 </div>
 
@@ -1447,6 +1494,7 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
 
                 {(() => {
                   const vendor = getVendorForBackend(action.backend);
+                  if (!vendor) return null;
                   const vendorGpus = (hardware?.gpus ?? []).filter(
                     (g) => (g.vendor ?? "nvidia") === vendor
                   );
@@ -1484,13 +1532,18 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                       const nextCodec = e.target.value as TargetVideoCodec;
                       const requireDyn = action.hdr_mode === "preserve_dynamic_hdr";
                       const curVendor = getVendorForBackend(action.backend);
-                      const curGpu = (hardware?.gpus ?? []).find(
-                        (g) =>
-                          (g.vendor ?? "nvidia") === curVendor &&
-                          (action.gpu_device_id == null || g.device_id === action.gpu_device_id)
-                      );
+                      const curGpu =
+                        curVendor == null
+                          ? undefined
+                          : (hardware?.gpus ?? []).find(
+                              (g) =>
+                                (g.vendor ?? "nvidia") === curVendor &&
+                                (action.gpu_device_id == null ||
+                                  g.device_id === action.gpu_device_id)
+                            );
                       if (
                         hardware &&
+                        curVendor != null &&
                         curGpu &&
                         !gpuSupportsCodecEncode(curGpu, nextCodec, action.bit_depth)
                       ) {
@@ -1501,12 +1554,19 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                           requireDyn
                         );
                         const bestVendor = getVendorForBackend(best.backend);
-                        const bestGpu = (hardware.gpus ?? []).find(
-                          (g) =>
-                            (g.vendor ?? "nvidia") === bestVendor &&
-                            (best.gpuDeviceId == null || g.device_id === best.gpuDeviceId)
-                        );
-                        if (bestGpu && gpuSupportsCodecEncode(bestGpu, nextCodec, action.bit_depth)) {
+                        const bestGpu =
+                          bestVendor == null
+                            ? undefined
+                            : (hardware.gpus ?? []).find(
+                                (g) =>
+                                  (g.vendor ?? "nvidia") === bestVendor &&
+                                  (best.gpuDeviceId == null ||
+                                    g.device_id === best.gpuDeviceId)
+                              );
+                        if (
+                          bestGpu &&
+                          gpuSupportsCodecEncode(bestGpu, nextCodec, action.bit_depth)
+                        ) {
                           updateAction({
                             ...action,
                             codec: nextCodec,
@@ -1520,9 +1580,15 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                       updateAction({ ...action, codec: nextCodec });
                     }}
                   >
-                    <option value="hevc">HEVC (H.265)</option>
-                    <option value="av1">AV1</option>
-                    <option value="h264">H.264 (AVC)</option>
+                    <option value="hevc">
+                      {isCpuBackend(action.backend) ? "HEVC (H.265 — x265)" : "HEVC (H.265)"}
+                    </option>
+                    {(!isCpuBackend(action.backend) || action.codec === "av1") && (
+                      <option value="av1">AV1</option>
+                    )}
+                    <option value="h264">
+                      {isCpuBackend(action.backend) ? "H.264 (AVC — x264)" : "H.264 (AVC)"}
+                    </option>
                   </select>
                 </div>
 
@@ -1591,11 +1657,13 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                 <div className="prop-row">
                   <label className="prop-label">
                     {action.rate_control.type === "constant_quality"
-                      ? action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
-                        ? t("prop.qsvQuality")
-                        : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
-                          ? t("prop.cqpQuality")
-                          : t("prop.qvbrValue")
+                      ? isCpuBackend(action.backend)
+                        ? t("prop.crfValue")
+                        : action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
+                          ? t("prop.qsvQuality")
+                          : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
+                            ? t("prop.cqpQuality")
+                            : t("prop.qvbrValue")
                       : t("prop.bitrateKbps")}
                   </label>
                   <input
@@ -1629,36 +1697,46 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                         | "hdr10_only"
                         | "sdr";
                       if (nextHdr === "preserve_dynamic_hdr" && hardware) {
-                        const curVendor = getVendorForBackend(action.backend);
-                        const curGpu = (hardware.gpus ?? []).find(
-                          (g) =>
-                            (g.vendor ?? "nvidia") === curVendor &&
-                            (action.gpu_device_id == null || g.device_id === action.gpu_device_id)
-                        );
-                        const isStandalone =
-                          action.backend === "nv_enc_c" ||
-                          action.backend === "qsv_enc_c" ||
-                          action.backend === "vce_enc_c";
-                        if (!isStandalone || (curGpu && !curGpu.supports_dynamic_hdr_encode)) {
-                          const best = getPreferredEncoderForWorkload(
-                            hardware,
-                            action.codec,
-                            action.bit_depth,
-                            true
-                          );
-                          const bestStandalone =
-                            best.backend === "nv_enc_c" ||
-                            best.backend === "qsv_enc_c" ||
-                            best.backend === "vce_enc_c";
-                          if (bestStandalone) {
-                            updateAction({
-                              ...action,
-                              hdr_mode: nextHdr,
-                              backend: best.backend,
-                              gpu_device_id: best.gpuDeviceId,
-                              preset: getDefaultPresetForBackend(best.backend),
-                            });
-                            return;
+                        const cpuHevc = isCpuBackend(action.backend) && action.codec === "hevc";
+                        if (!cpuHevc) {
+                          const curVendor = getVendorForBackend(action.backend);
+                          const curGpu =
+                            curVendor == null
+                              ? undefined
+                              : (hardware.gpus ?? []).find(
+                                  (g) =>
+                                    (g.vendor ?? "nvidia") === curVendor &&
+                                    (action.gpu_device_id == null ||
+                                      g.device_id === action.gpu_device_id)
+                                );
+                          const isStandalone =
+                            action.backend === "nv_enc_c" ||
+                            action.backend === "qsv_enc_c" ||
+                            action.backend === "vce_enc_c";
+                          if (
+                            !isStandalone ||
+                            (curGpu && !curGpu.supports_dynamic_hdr_encode)
+                          ) {
+                            const best = getPreferredEncoderForWorkload(
+                              hardware,
+                              action.codec,
+                              action.bit_depth,
+                              true
+                            );
+                            const bestStandalone =
+                              best.backend === "nv_enc_c" ||
+                              best.backend === "qsv_enc_c" ||
+                              best.backend === "vce_enc_c";
+                            if (bestStandalone) {
+                              updateAction({
+                                ...action,
+                                hdr_mode: nextHdr,
+                                backend: best.backend,
+                                gpu_device_id: best.gpuDeviceId,
+                                preset: getDefaultPresetForBackend(best.backend),
+                              });
+                              return;
+                            }
                           }
                         }
                       }

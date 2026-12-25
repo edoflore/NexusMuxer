@@ -492,21 +492,29 @@ pub enum VideoEncoderBackend {
     VceEncC,
     /// AMD alternative via FFmpeg (`hevc_amf`/`av1_amf`/`h264_amf`).
     FfmpegAmf,
+    /// High-quality CPU software encoding via FFmpeg (`libx265` for HEVC, `libx264` for H.264),
+    /// with optional Dolby Vision Profile 8.1 RPU & HDR10+ injection for 10-bit HEVC.
+    FfmpegCpu,
 }
 
 impl VideoEncoderBackend {
-    pub fn vendor(self) -> crate::hardware::GpuVendor {
+    pub fn vendor(self) -> Option<crate::hardware::GpuVendor> {
         match self {
             VideoEncoderBackend::NvEncC | VideoEncoderBackend::FfmpegNvenc => {
-                crate::hardware::GpuVendor::Nvidia
+                Some(crate::hardware::GpuVendor::Nvidia)
             }
             VideoEncoderBackend::QsvEncC | VideoEncoderBackend::FfmpegQsv => {
-                crate::hardware::GpuVendor::Intel
+                Some(crate::hardware::GpuVendor::Intel)
             }
             VideoEncoderBackend::VceEncC | VideoEncoderBackend::FfmpegAmf => {
-                crate::hardware::GpuVendor::Amd
+                Some(crate::hardware::GpuVendor::Amd)
             }
+            VideoEncoderBackend::FfmpegCpu => None,
         }
+    }
+
+    pub fn is_gpu(self) -> bool {
+        !matches!(self, VideoEncoderBackend::FfmpegCpu)
     }
 
     pub fn supports_dynamic_hdr(self) -> bool {
@@ -515,6 +523,7 @@ impl VideoEncoderBackend {
             VideoEncoderBackend::NvEncC
                 | VideoEncoderBackend::QsvEncC
                 | VideoEncoderBackend::VceEncC
+                | VideoEncoderBackend::FfmpegCpu
         )
     }
 
@@ -526,6 +535,7 @@ impl VideoEncoderBackend {
             VideoEncoderBackend::FfmpegQsv => "slow",
             VideoEncoderBackend::VceEncC => "slow",
             VideoEncoderBackend::FfmpegAmf => "quality",
+            VideoEncoderBackend::FfmpegCpu => "slow",
         }
     }
 }

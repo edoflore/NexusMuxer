@@ -2,7 +2,11 @@ import React, { useState } from "react";
 import { Plus, Save, Trash2 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
-import { isFfmpegNvencAvailable } from "../utils/format";
+import {
+  getAvailableFelBakeBackends,
+  getAvailableVideoBackendGroups,
+  isFfmpegNvencAvailable,
+} from "../utils/format";
 import type {
   ContainerFormat,
   CustomAudioRule,
@@ -605,11 +609,29 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                                         )
                                       }
                                     >
-                                      <option value="">{t("presetEditor.gpuBackendAuto")}</option>
-                                      <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
-                                      <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
-                                      <option value="vce_enc_c">VCEEncC64 (AMD)</option>
-                                      <option value="x265">libx265 (CPU)</option>
+                                      {(() => {
+                                        const avail = getAvailableFelBakeBackends(
+                                          hardware,
+                                          dvRule.backend
+                                        );
+                                        return (
+                                          <>
+                                            <option value="">
+                                              {t("presetEditor.gpuBackendAuto")}
+                                            </option>
+                                            {avail.nvidia && (
+                                              <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                                            )}
+                                            {avail.intel && (
+                                              <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                                            )}
+                                            {avail.amd && (
+                                              <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                                            )}
+                                            <option value="x265">libx265 (CPU)</option>
+                                          </>
+                                        );
+                                      })()}
                                     </select>
                                   </div>
                                   <div className="prop-row">
@@ -750,45 +772,64 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                       <label className="prop-label">{t("presetEditor.gpuBackend")}</label>
                       <select
                         value={draft.video_rule.backend ?? ""}
-                        onChange={(e) =>
-                          draft.video_rule.rule === "transcode_gpu" &&
+                        onChange={(e) => {
+                          if (draft.video_rule.rule !== "transcode_gpu") return;
+                          const nextBe =
+                            e.target.value === ""
+                              ? null
+                              : (e.target.value as VideoEncoderBackend);
+                          const nextCodec =
+                            nextBe === "ffmpeg_cpu" && draft.video_rule.codec === "av1"
+                              ? "hevc"
+                              : draft.video_rule.codec;
                           setDraft({
                             ...draft,
                             video_rule: {
                               ...draft.video_rule,
-                              backend:
-                                e.target.value === ""
-                                  ? null
-                                  : (e.target.value as VideoEncoderBackend),
+                              backend: nextBe,
+                              codec: nextCodec,
                               preset: null,
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
-                        <option value="">{t("presetEditor.gpuBackendAuto")}</option>
-                        <option value="nv_enc_c">
-                          NVEncC64 (NVIDIA){hardware?.nvencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="qsv_enc_c">
-                          QSVEncC64 (Intel){hardware?.qsvencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="vce_enc_c">
-                          VCEEncC64 (AMD){hardware?.vceencc_available ? " ✓" : ""}
-                        </option>
-                        <option value="ffmpeg_nvenc">
-                          FFmpeg NVENC (NVIDIA)
-                          {isFfmpegNvencAvailable(hardware)
-                            ? " ✓"
-                            : hardware?.ffmpeg_nvenc_error
-                              ? " ⚠"
-                              : ""}
-                        </option>
-                        <option value="ffmpeg_qsv">
-                          FFmpeg QSV (Intel){hardware?.qsv_available ? " ✓" : ""}
-                        </option>
-                        <option value="ffmpeg_amf">
-                          FFmpeg AMF (AMD){hardware?.amf_available ? " ✓" : ""}
-                        </option>
+                        {(() => {
+                          const groups = getAvailableVideoBackendGroups(
+                            hardware,
+                            draft.video_rule.backend
+                          );
+                          return (
+                            <>
+                              <option value="">{t("presetEditor.gpuBackendAuto")}</option>
+                              {groups.nvidia.nvencc && (
+                                <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                              )}
+                              {groups.intel.qsvencc && (
+                                <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                              )}
+                              {groups.amd.vceencc && (
+                                <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                              )}
+                              {groups.nvidia.ffmpegNvenc && (
+                                <option value="ffmpeg_nvenc">
+                                  FFmpeg NVENC (NVIDIA)
+                                  {hardware &&
+                                  !isFfmpegNvencAvailable(hardware) &&
+                                  hardware.ffmpeg_nvenc_error
+                                    ? " ⚠"
+                                    : ""}
+                                </option>
+                              )}
+                              {groups.intel.ffmpegQsv && (
+                                <option value="ffmpeg_qsv">FFmpeg QSV (Intel)</option>
+                              )}
+                              {groups.amd.ffmpegAmf && (
+                                <option value="ffmpeg_amf">FFmpeg AMF (AMD)</option>
+                              )}
+                              <option value="ffmpeg_cpu">{t("prop.ffmpegCpuPresetOption")}</option>
+                            </>
+                          );
+                        })()}
                       </select>
                     </div>
                     {draft.video_rule.backend === "ffmpeg_nvenc" &&
@@ -845,9 +886,16 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                             })
                           }
                         >
-                          <option value="hevc">HEVC</option>
-                          <option value="av1">AV1</option>
-                          <option value="h264">H.264</option>
+                          <option value="hevc">
+                            {draft.video_rule.backend === "ffmpeg_cpu" ? "HEVC (x265)" : "HEVC"}
+                          </option>
+                          {(draft.video_rule.backend !== "ffmpeg_cpu" ||
+                            draft.video_rule.codec === "av1") && (
+                            <option value="av1">AV1</option>
+                          )}
+                          <option value="h264">
+                            {draft.video_rule.backend === "ffmpeg_cpu" ? "H.264 (x264)" : "H.264"}
+                          </option>
                         </select>
                       </div>
                       <div className="prop-row">

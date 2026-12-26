@@ -425,6 +425,23 @@ impl FelBakeEncoderBackend {
     pub fn is_gpu(self) -> bool {
         !matches!(self, FelBakeEncoderBackend::X265)
     }
+
+    pub fn quality_range(self) -> VideoQualityRange {
+        match self {
+            FelBakeEncoderBackend::NvEncC | FelBakeEncoderBackend::X265 => VideoQualityRange {
+                min: 0.0,
+                max: 51.0,
+                integer_only: false,
+                default: 18.0,
+            },
+            FelBakeEncoderBackend::QsvEncC | FelBakeEncoderBackend::VceEncC => VideoQualityRange {
+                min: 1.0,
+                max: 51.0,
+                integer_only: true,
+                default: 18.0,
+            },
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -536,6 +553,94 @@ impl VideoEncoderBackend {
             VideoEncoderBackend::VceEncC => "slow",
             VideoEncoderBackend::FfmpegAmf => "quality",
             VideoEncoderBackend::FfmpegCpu => "slow",
+        }
+    }
+
+    pub fn quality_range(self, codec: TargetVideoCodec) -> VideoQualityRange {
+        match self {
+            VideoEncoderBackend::NvEncC | VideoEncoderBackend::FfmpegNvenc => VideoQualityRange {
+                min: 0.0,
+                max: if codec == TargetVideoCodec::Av1 {
+                    63.0
+                } else {
+                    51.0
+                },
+                integer_only: false,
+                default: 20.0,
+            },
+            VideoEncoderBackend::FfmpegCpu => VideoQualityRange {
+                min: 0.0,
+                max: 51.0,
+                integer_only: false,
+                default: 20.0,
+            },
+            VideoEncoderBackend::QsvEncC | VideoEncoderBackend::FfmpegQsv => VideoQualityRange {
+                min: 1.0,
+                max: 51.0,
+                integer_only: true,
+                default: 20.0,
+            },
+            VideoEncoderBackend::VceEncC | VideoEncoderBackend::FfmpegAmf => VideoQualityRange {
+                min: 1.0,
+                max: if codec == TargetVideoCodec::Av1 {
+                    255.0
+                } else {
+                    51.0
+                },
+                integer_only: true,
+                default: 20.0,
+            },
+        }
+    }
+}
+
+/// Valid constant-quality range (`min..=max`) for a video encoder backend and codec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoQualityRange {
+    pub min: f32,
+    pub max: f32,
+    pub integer_only: bool,
+    pub default: f32,
+}
+
+impl VideoQualityRange {
+    /// Auto-backend range used by custom presets when `backend` is `None`.
+    pub fn auto_for_codec(codec: TargetVideoCodec) -> Self {
+        Self {
+            min: 0.0,
+            max: match codec {
+                TargetVideoCodec::Av1 => 63.0,
+                TargetVideoCodec::Hevc | TargetVideoCodec::H264 => 51.0,
+            },
+            integer_only: false,
+            default: 20.0,
+        }
+    }
+
+    /// Auto-backend range for DV7 FEL baking (always 10-bit HEVC).
+    pub fn auto_for_fel_bake() -> Self {
+        Self {
+            min: 0.0,
+            max: 51.0,
+            integer_only: false,
+            default: 18.0,
+        }
+    }
+
+    pub fn contains(self, value: f32) -> bool {
+        value.is_finite() && (self.min..=self.max).contains(&value)
+    }
+
+    /// NaN/Inf-safe clamp to `[min, max]` (rounded to integer when `integer_only`).
+    pub fn clamp(self, value: f32) -> f32 {
+        if !value.is_finite() {
+            return self.default;
+        }
+        let clamped = value.clamp(self.min, self.max);
+        if self.integer_only {
+            clamped.round().clamp(self.min, self.max)
+        } else {
+            clamped
         }
     }
 }
@@ -721,4 +826,104 @@ pub struct DagNode {
     pub depends_on: Vec<String>,
     pub command_preview: Vec<String>,
     pub expected_outputs: Vec<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_quality_range_matches_backend_and_codec() {
+        // NVIDIA (NVEncC & FFmpeg NVENC)
+        for be in [VideoEncoderBackend::NvEncC, VideoEncoderBackend::FfmpegNvenc] {
+            let hevc = be.quality_range(TargetVideoCodec::Hevc);
+            assert_eq!((hevc.min, hevc.max, hevc.integer_only, hevc.default), (0.0, 51.0, false, 20.0));
+            let h264 = be.quality_range(TargetVideoCodec::H264);
+            assert_eq!((h264.min, h264.max, h264.integer_only), (0.0, 51.0, false));
+            let av1 = be.quality_range(TargetVideoCodec::Av1);
+            assert_eq!((av1.min, av1.max, av1.integer_only, av1.default), (0.0, 63.0, false, 20.0));
+        }
+
+        // CPU (x264 / x265)
+        let cpu_hevc = VideoEncoderBackend::FfmpegCpu.quality_range(TargetVideoCodec::Hevc);
+        assert_eq!((cpu_hevc.min, cpu_hevc.max, cpu_hevc.integer_only, cpu_hevc.default), (0.0, 51.0, false, 20.0));
+        let cpu_h264 = VideoEncoderBackend::FfmpegCpu.quality_range(TargetVideoCodec::H264);
+        assert_eq!((cpu_h264.min, cpu_h264.max, cpu_h264.integer_only), (0.0, 51.0, false));
+
+        // Intel QSV (QSVEncC & FFmpeg QSV)
+        for be in [VideoEncoderBackend::QsvEncC, VideoEncoderBackend::FfmpegQsv] {
+            for codec in [TargetVideoCodec::Hevc, TargetVideoCodec::H264, TargetVideoCodec::Av1] {
+                let r = be.quality_range(codec);
+                assert_eq!((r.min, r.max, r.integer_only, r.default), (1.0, 51.0, true, 20.0));
+            }
+        }
+
+        // AMD VCE / AMF
+        for be in [VideoEncoderBackend::VceEncC, VideoEncoderBackend::FfmpegAmf] {
+            let hevc = be.quality_range(TargetVideoCodec::Hevc);
+            assert_eq!((hevc.min, hevc.max, hevc.integer_only), (1.0, 51.0, true));
+            let h264 = be.quality_range(TargetVideoCodec::H264);
+            assert_eq!((h264.min, h264.max, h264.integer_only), (1.0, 51.0, true));
+            let av1 = be.quality_range(TargetVideoCodec::Av1);
+            assert_eq!((av1.min, av1.max, av1.integer_only, av1.default), (1.0, 255.0, true, 20.0));
+        }
+
+        // FEL bake backends
+        for be in [FelBakeEncoderBackend::NvEncC, FelBakeEncoderBackend::X265] {
+            let r = be.quality_range();
+            assert_eq!((r.min, r.max, r.integer_only, r.default), (0.0, 51.0, false, 18.0));
+        }
+        for be in [FelBakeEncoderBackend::QsvEncC, FelBakeEncoderBackend::VceEncC] {
+            let r = be.quality_range();
+            assert_eq!((r.min, r.max, r.integer_only, r.default), (1.0, 51.0, true, 18.0));
+        }
+
+        // Auto helpers
+        assert_eq!(VideoQualityRange::auto_for_codec(TargetVideoCodec::Hevc).max, 51.0);
+        assert_eq!(VideoQualityRange::auto_for_codec(TargetVideoCodec::Av1).max, 63.0);
+        assert_eq!(VideoQualityRange::auto_for_fel_bake().default, 18.0);
+    }
+
+    #[test]
+    fn video_quality_range_contains_and_clamp_edge_cases() {
+        let f_range = VideoEncoderBackend::FfmpegCpu.quality_range(TargetVideoCodec::Hevc);
+        assert!(f_range.contains(0.0));
+        assert!(f_range.contains(20.5));
+        assert!(f_range.contains(51.0));
+        assert!(!f_range.contains(-0.1));
+        assert!(!f_range.contains(51.1));
+        assert!(!f_range.contains(151.0));
+        assert!(!f_range.contains(f32::NAN));
+        assert!(!f_range.contains(f32::INFINITY));
+        assert!(!f_range.contains(f32::NEG_INFINITY));
+
+        assert_eq!(f_range.clamp(-5.0), 0.0);
+        assert_eq!(f_range.clamp(151.0), 51.0);
+        assert_eq!(f_range.clamp(22.5), 22.5);
+        assert_eq!(f_range.clamp(f32::NAN), 20.0);
+        assert_eq!(f_range.clamp(f32::INFINITY), 20.0);
+        assert_eq!(f_range.clamp(f32::NEG_INFINITY), 20.0);
+
+        let i_range = VideoEncoderBackend::QsvEncC.quality_range(TargetVideoCodec::Hevc);
+        assert!(!i_range.contains(0.0));
+        assert!(i_range.contains(1.0));
+        assert!(i_range.contains(20.5));
+        assert!(i_range.contains(51.0));
+        assert!(!i_range.contains(52.0));
+        assert_eq!(i_range.clamp(0.0), 1.0);
+        assert_eq!(i_range.clamp(20.4), 20.0);
+        assert_eq!(i_range.clamp(20.6), 21.0);
+        assert_eq!(i_range.clamp(151.0), 51.0);
+        assert_eq!(i_range.clamp(f32::NAN), 20.0);
+
+        let av1_nv = VideoEncoderBackend::NvEncC.quality_range(TargetVideoCodec::Av1);
+        assert!(av1_nv.contains(63.0));
+        assert!(!av1_nv.contains(64.0));
+        assert_eq!(av1_nv.clamp(151.0), 63.0);
+
+        let av1_amf = VideoEncoderBackend::VceEncC.quality_range(TargetVideoCodec::Av1);
+        assert!(av1_amf.contains(255.0));
+        assert!(!av1_amf.contains(256.0));
+        assert_eq!(av1_amf.clamp(300.0), 255.0);
+    }
 }

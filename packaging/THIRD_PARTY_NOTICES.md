@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.5.0 - Third-Party Open-Source Notices
+# NexusMuxer (NexMux) v1.5.1 - Third-Party Open-Source Notices
 
 NexusMuxer distributes unmodified external command-line tools inside the isolated `tools/`
 directory (and Microsoft Visual C++ Redistributable x64 for Windows runtime support).
@@ -8,7 +8,7 @@ Full license texts and the Written Offer for Corresponding Source Code are bundl
 the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache-2.0.txt`,
 `MIT.txt`, `BSD-2-Clause.txt`, `SOURCE_OFFER.txt`).
 
-## Bundled Open-Source Tools (Pinned Versions in v1.5.0)
+## Bundled Open-Source Tools (Pinned Versions in v1.5.1)
 
 1. **FFmpeg & FFprobe** (BtbN Win64 GPL Shared Build, `n9.1-7-gb19b76de55`)
    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)

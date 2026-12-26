@@ -7,7 +7,7 @@ use nexusmuxer_protocol::{
     JobOutputMode, JobSpec, MediaGraph, Mp4DvMuxerMode, PresetApplyResult, PresetCategory,
     PresetInfo, SubtitleOcrSpec, TargetAudioCodec, TargetSubtitleFormat, Track, TrackAction,
     TrackDetails, TrackKind, TrackOperation, VideoCropMode, VideoEncoderBackend,
-    VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
+    VideoHdrEncodeMode, VideoQualityRange, VideoRateControl, VideoTranscodeSpec,
 };
 use std::path::PathBuf;
 use thiserror::Error;
@@ -25,6 +25,9 @@ pub enum PresetError {
 
     #[error("Cannot overwrite or delete a built-in preset: '{0}'")]
     BuiltInImmutable(String),
+
+    #[error("Invalid video quality {value}: allowed range is {min:.0}..={max:.0}")]
+    InvalidQuality { value: f32, min: f32, max: f32 },
 
     #[error("User preset store I/O error: {0}")]
     StoreIo(#[from] std::io::Error),
@@ -166,6 +169,7 @@ impl CustomPresetStore {
         if RuleEngine::is_builtin_id(&preset.id) {
             return Err(PresetError::BuiltInImmutable(preset.id.clone()));
         }
+        validate_custom_video_rule(&preset.video_rule)?;
         let dir = self.root_dir.as_ref().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -255,6 +259,54 @@ fn validate_custom_id_format(id: &str) -> Result<(), PresetError> {
     if !valid {
         return Err(PresetError::InvalidPresetId(id.to_string()));
     }
+    Ok(())
+}
+
+fn validate_custom_video_rule(rule: &CustomVideoRule) -> Result<(), PresetError> {
+    let check = |value: f32, range: VideoQualityRange| -> Result<(), PresetError> {
+        if !range.contains(value) {
+            return Err(PresetError::InvalidQuality {
+                value,
+                min: range.min,
+                max: range.max,
+            });
+        }
+        Ok(())
+    };
+
+    match rule {
+        CustomVideoRule::TranscodeGpu {
+            backend,
+            codec,
+            quality,
+            ..
+        } => {
+            let range = backend
+                .map(|b| b.quality_range(*codec))
+                .unwrap_or_else(|| VideoQualityRange::auto_for_codec(*codec));
+            check(*quality, range)?;
+        }
+        CustomVideoRule::TranscodeNvEncC { codec, qvbr, .. } => {
+            check(*qvbr, VideoEncoderBackend::NvEncC.quality_range(*codec))?;
+        }
+        CustomVideoRule::BakeDv7FelTo81 {
+            backend, quality, ..
+        }
+        | CustomVideoRule::AdvancedHdr {
+            dolby_vision:
+                CustomDvRule::BakeDv7FelTo81 {
+                    backend, quality, ..
+                },
+            ..
+        } => {
+            let range = backend
+                .map(|b| b.quality_range())
+                .unwrap_or_else(VideoQualityRange::auto_for_fel_bake);
+            check(*quality, range)?;
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 
@@ -473,14 +525,15 @@ impl RuleEngine {
                                                 .and_then(|hw| hw.find_gpu(v, None))
                                                 .map(|g| g.device_id)
                                         });
+                                        let clamped_q = resolved_backend.quality_range().clamp(*quality);
                                         decisions.push(format!(
-                                            "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={quality}).",
+                                            "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={clamped_q}).",
                                             t.index
                                         ));
                                         TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
                                             backend: resolved_backend,
                                             gpu_device_id: resolved_device_id,
-                                            quality: *quality,
+                                            quality: clamped_q,
                                             preset: preset
                                                 .clone()
                                                 .or_else(|| Some(resolved_backend.default_preset().into())),
@@ -556,15 +609,20 @@ impl RuleEngine {
                                 } else {
                                     VideoHdrEncodeMode::Hdr10Only
                                 };
+                                let clamped_qvbr = VideoEncoderBackend::NvEncC
+                                    .quality_range(*codec)
+                                    .clamp(*qvbr);
                                 decisions.push(format!(
-                                    "Input #{in_idx} Video #{}: NVEncC GPU encoding ({codec:?} {bit_depth}-bit QVBR {qvbr}).",
+                                    "Input #{in_idx} Video #{}: NVEncC GPU encoding ({codec:?} {bit_depth}-bit QVBR {clamped_qvbr}).",
                                     t.index
                                 ));
                                 TrackAction::TranscodeVideo(VideoTranscodeSpec {
                                     backend: VideoEncoderBackend::NvEncC,
                                     codec: *codec,
                                     gpu_device_id: Some(0),
-                                    rate_control: VideoRateControl::ConstantQuality { value: *qvbr },
+                                    rate_control: VideoRateControl::ConstantQuality {
+                                        value: clamped_qvbr,
+                                    },
                                     preset: preset.clone().or_else(|| Some("P6".into())),
                                     bit_depth: *bit_depth,
                                     hdr_mode,
@@ -652,8 +710,11 @@ impl RuleEngine {
                                 } else {
                                     "CPU software encoding"
                                 };
+                                let clamped_q = resolved_backend
+                                    .quality_range(*codec)
+                                    .clamp(*quality);
                                 decisions.push(format!(
-                                    "Input #{in_idx} Video #{}: {mode_label} via {resolved_backend:?} ({codec:?} {bit_depth}-bit Q={quality}).",
+                                    "Input #{in_idx} Video #{}: {mode_label} via {resolved_backend:?} ({codec:?} {bit_depth}-bit Q={clamped_q}).",
                                     t.index
                                 ));
                                 TrackAction::TranscodeVideo(VideoTranscodeSpec {
@@ -661,7 +722,7 @@ impl RuleEngine {
                                     codec: *codec,
                                     gpu_device_id: resolved_device_id,
                                     rate_control: VideoRateControl::ConstantQuality {
-                                        value: *quality,
+                                        value: clamped_q,
                                     },
                                     preset: preset
                                         .clone()
@@ -1404,14 +1465,15 @@ fn resolve_custom_advanced_hdr_action(
                             .and_then(|hw| hw.find_gpu(vendor, None))
                             .map(|g| g.device_id)
                     });
+                    let clamped_q = resolved_backend.quality_range().clamp(*quality);
                     decisions.push(format!(
-                        "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={quality}).",
+                        "Input #{in_idx} Video #{}: DV Profile 7 FEL -> bake into Profile 8.1 via {resolved_backend:?} (Q={clamped_q}).",
                         track.index
                     ));
                     DvProcessingMode::BakeDv7FelTo81 {
                         backend: resolved_backend,
                         gpu_device_id: resolved_device_id,
-                        quality: *quality,
+                        quality: clamped_q,
                         preset: preset
                             .clone()
                             .or_else(|| Some(resolved_backend.default_preset().into())),
@@ -1980,5 +2042,148 @@ mod tests {
             }
             other => panic!("Expected TranscodeVideo, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn custom_preset_validates_and_clamps_video_quality() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexmux_preset_q_ut_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = CustomPresetStore::with_dir(dir.clone());
+
+        let base_preset = |video_rule: CustomVideoRule| CustomPresetSpec {
+            id: "test_quality_preset".into(),
+            name: "Quality Test".into(),
+            description: "Validates quality bounds".into(),
+            target_hint: "MKV".into(),
+            target_container: Some(ContainerFormat::Matroska),
+            is_demux: false,
+            preferred_languages: vec!["eng".into()],
+            video_rule,
+            audio_rule: CustomAudioRule::CopyAll,
+            subtitle_rule: CustomSubtitleRule::CopyAll,
+            keep_chapters: true,
+            keep_attachments: false,
+            drop_commentary: false,
+            verify_output: true,
+            demux_extract_rpu: false,
+            demux_extract_bl: false,
+            demux_extract_el: false,
+            demux_extract_hdr10_plus: false,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+        };
+
+        // Reject out-of-range values
+        assert!(matches!(
+            store.save(&base_preset(CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::FfmpegCpu),
+                codec: nexusmuxer_protocol::TargetVideoCodec::Hevc,
+                bit_depth: 10,
+                quality: 151.0,
+                preset: None,
+                preserve_dynamic_hdr: false,
+                auto_crop: false,
+            })),
+            Err(PresetError::InvalidQuality { value: 151.0, min: 0.0, max: 51.0 })
+        ));
+        assert!(matches!(
+            store.save(&base_preset(CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::NvEncC),
+                codec: nexusmuxer_protocol::TargetVideoCodec::Av1,
+                bit_depth: 10,
+                quality: 64.0,
+                preset: None,
+                preserve_dynamic_hdr: false,
+                auto_crop: false,
+            })),
+            Err(PresetError::InvalidQuality { value: 64.0, min: 0.0, max: 63.0 })
+        ));
+        assert!(matches!(
+            store.save(&base_preset(CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::QsvEncC),
+                codec: nexusmuxer_protocol::TargetVideoCodec::Hevc,
+                bit_depth: 10,
+                quality: 0.0,
+                preset: None,
+                preserve_dynamic_hdr: false,
+                auto_crop: false,
+            })),
+            Err(PresetError::InvalidQuality { value: 0.0, min: 1.0, max: 51.0 })
+        ));
+
+        // Accept valid boundary values
+        assert!(store
+            .save(&base_preset(CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::FfmpegCpu),
+                codec: nexusmuxer_protocol::TargetVideoCodec::Hevc,
+                bit_depth: 10,
+                quality: 0.0,
+                preset: None,
+                preserve_dynamic_hdr: false,
+                auto_crop: false,
+            }))
+            .is_ok());
+        assert!(store
+            .save(&base_preset(CustomVideoRule::TranscodeGpu {
+                backend: Some(VideoEncoderBackend::NvEncC),
+                codec: nexusmuxer_protocol::TargetVideoCodec::Av1,
+                bit_depth: 10,
+                quality: 63.0,
+                preset: None,
+                preserve_dynamic_hdr: false,
+                auto_crop: false,
+            }))
+            .is_ok());
+
+        // Auto-backend AV1 quality=60 keeps 60 on NVEncC and clamps to 51 on QSVEncC
+        let auto_av1 = base_preset(CustomVideoRule::TranscodeGpu {
+            backend: None,
+            codec: nexusmuxer_protocol::TargetVideoCodec::Av1,
+            bit_depth: 10,
+            quality: 60.0,
+            preset: None,
+            preserve_dynamic_hdr: false,
+            auto_crop: false,
+        });
+        assert!(store.save(&auto_av1).is_ok());
+        let g = remux_dv7_dts_graph();
+
+        let res_nv = RuleEngine::apply_custom_preset(
+            &auto_av1,
+            std::slice::from_ref(&g),
+            &PresetApplyOptions {
+                output_path: PathBuf::from("out_nv.mkv"),
+                preferred_gpu_backend: Some(VideoEncoderBackend::NvEncC),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        match &res_nv.job_spec.track_ops[0].action {
+            TrackAction::TranscodeVideo(v) => {
+                assert!(matches!(v.rate_control, VideoRateControl::ConstantQuality { value } if value == 60.0));
+            }
+            other => panic!("Expected TranscodeVideo, got {other:?}"),
+        }
+
+        let res_qsv = RuleEngine::apply_custom_preset(
+            &auto_av1,
+            &[g],
+            &PresetApplyOptions {
+                output_path: PathBuf::from("out_qsv.mkv"),
+                preferred_gpu_backend: Some(VideoEncoderBackend::QsvEncC),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        match &res_qsv.job_spec.track_ops[0].action {
+            TrackAction::TranscodeVideo(v) => {
+                assert!(matches!(v.rate_control, VideoRateControl::ConstantQuality { value } if value == 51.0));
+            }
+            other => panic!("Expected TranscodeVideo, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

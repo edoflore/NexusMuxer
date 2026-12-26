@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-adapters"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nexusmuxer-protocol",
  "nexusmuxer-win32",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "dolby_vision",
  "nexusmuxer-adapters",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-daemon"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-protocol"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "schemars",
  "serde",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "nexusmuxer-win32"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]

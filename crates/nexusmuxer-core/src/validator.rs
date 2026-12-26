@@ -5,7 +5,7 @@ use nexusmuxer_protocol::{
     HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, Rational,
     TargetAudioCodec, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
     ValidationIssue, ValidationReport, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
-    VideoTranscodeSpec,
+    VideoRateControl, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::free_disk_space_bytes;
 use std::collections::{HashMap, HashSet};
@@ -1255,13 +1255,28 @@ fn validate_hdr_op(
                 }
             }
 
-            if !(0.0..=51.0).contains(quality) {
+            let range = backend.quality_range();
+            if !range.contains(*quality) {
                 push_issue(
                     issues,
                     IssueSeverity::Error,
                     "INVALID_FEL_QUALITY",
-                    format!("Invalid FEL baking quality value {quality} (expected 0.0..=51.0)."),
+                    format!(
+                        "Invalid FEL baking quality value {quality} for {backend:?} (allowed: {:.0}..={:.0}).",
+                        range.min, range.max
+                    ),
                     Some("Use 14-20 for near-transparent quality."),
+                );
+            } else if range.integer_only && quality.fract().abs() > 1e-4 {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "FEL_QUALITY_ROUNDED_TO_INT",
+                    format!(
+                        "Fractional FEL baking quality value {quality} will be rounded to {} for {backend:?} (integer-only).",
+                        range.clamp(*quality) as u32
+                    ),
+                    None,
                 );
             }
 
@@ -1762,6 +1777,51 @@ fn validate_video_transcode(
                 "10-bit H.264 (x264 high10) has limited compatibility on hardware players and Smart TVs.",
                 Some("Use 8-bit for H.264 or switch to 10-bit HEVC (x265) for wide hardware compatibility."),
             );
+        }
+    }
+
+    match vspec.rate_control {
+        VideoRateControl::ConstantQuality { value } => {
+            let range = vspec.backend.quality_range(vspec.codec);
+            if !range.contains(value) {
+                let fix = format!(
+                    "Set a quality value between {:.0} and {:.0} (typical balanced range: 18-24).",
+                    range.min, range.max
+                );
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_VIDEO_QUALITY",
+                    format!(
+                        "Constant quality value {value} is out of range for {:?} {:?} (allowed: {:.0}..={:.0}).",
+                        vspec.backend, vspec.codec, range.min, range.max
+                    ),
+                    Some(&fix),
+                );
+            } else if range.integer_only && value.fract().abs() > 1e-4 {
+                push_issue(
+                    issues,
+                    IssueSeverity::Warning,
+                    "VIDEO_QUALITY_ROUNDED_TO_INT",
+                    format!(
+                        "Fractional quality value {value} will be rounded to {} for {:?} (integer-only).",
+                        range.clamp(value) as u32,
+                        vspec.backend
+                    ),
+                    None,
+                );
+            }
+        }
+        VideoRateControl::AverageBitrate { kbps } => {
+            if kbps == 0 {
+                push_issue(
+                    issues,
+                    IssueSeverity::Error,
+                    "INVALID_VIDEO_BITRATE",
+                    "Target average video bitrate must be at least 1 kbps (got 0 kbps).",
+                    Some("Enter a positive bitrate in kbps (e.g. 12000 for 12 Mbps), or switch rate control to Constant Quality."),
+                );
+            }
         }
     }
 
@@ -3403,5 +3463,219 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "CPU_AV1_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn validates_dynamic_video_quality_and_bitrate_bounds() {
+        let scratch = std::env::temp_dir();
+        let g = sample_mkv_graph();
+        let mut tools = all_tools();
+        tools.insert(ToolKind::QsvEncC, PathBuf::from("QSVEncC64.exe"));
+        tools.insert(ToolKind::VceEncC, PathBuf::from("VCEEncC64.exe"));
+        tools.insert(ToolKind::VsPipe, PathBuf::from("vspipe.exe"));
+        tools.insert(ToolKind::FelBaker, PathBuf::from("felbaker.dll"));
+        tools.insert(ToolKind::Ffms2, PathBuf::from("ffms2.dll"));
+
+        let hw = HardwareCapabilities {
+            nvenc_available: true,
+            nvencc_available: true,
+            ffmpeg_nvenc_available: true,
+            qsv_available: true,
+            qsvencc_available: true,
+            amf_available: true,
+            vceencc_available: true,
+            gpus: vec![
+                nexusmuxer_protocol::GpuDeviceInfo {
+                    device_id: 0,
+                    vendor: nexusmuxer_protocol::GpuVendor::Nvidia,
+                    name: "Mock RTX".into(),
+                    vram_mb: Some(16384),
+                    driver_version: None,
+                    is_integrated: false,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_h264: true,
+                    supports_av1: true,
+                    supports_hevc_decode: true,
+                    supports_hevc_10bit_decode: true,
+                    supports_h264_decode: true,
+                    supports_av1_decode: true,
+                    supports_vp9_decode: true,
+                    supports_dynamic_hdr_encode: true,
+                },
+                nexusmuxer_protocol::GpuDeviceInfo {
+                    device_id: 1,
+                    vendor: nexusmuxer_protocol::GpuVendor::Intel,
+                    name: "Mock Arc".into(),
+                    vram_mb: Some(8192),
+                    driver_version: None,
+                    is_integrated: false,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_h264: true,
+                    supports_av1: true,
+                    supports_hevc_decode: true,
+                    supports_hevc_10bit_decode: true,
+                    supports_h264_decode: true,
+                    supports_av1_decode: true,
+                    supports_vp9_decode: true,
+                    supports_dynamic_hdr_encode: true,
+                },
+                nexusmuxer_protocol::GpuDeviceInfo {
+                    device_id: 0,
+                    vendor: nexusmuxer_protocol::GpuVendor::Amd,
+                    name: "Mock Radeon".into(),
+                    vram_mb: Some(16384),
+                    driver_version: None,
+                    is_integrated: false,
+                    supports_hevc: true,
+                    supports_hevc_10bit: true,
+                    supports_h264: true,
+                    supports_av1: true,
+                    supports_hevc_decode: true,
+                    supports_hevc_10bit_decode: true,
+                    supports_h264_decode: true,
+                    supports_av1_decode: true,
+                    supports_vp9_decode: true,
+                    supports_dynamic_hdr_encode: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let validate_rc = |backend: VideoEncoderBackend,
+                           codec: TargetVideoCodec,
+                           rate_control: VideoRateControl| {
+            let spec = JobSpec {
+                job_id: "j_rc_val".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: scratch.join("rc_out.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: Some(scratch.clone()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend,
+                        codec,
+                        gpu_device_id: None,
+                        rate_control,
+                        preset: None,
+                        bit_depth: 10,
+                        hdr_mode: VideoHdrEncodeMode::Hdr10Only,
+                        crop: nexusmuxer_protocol::VideoCropMode::None,
+                        resize: None,
+                        target_fps: None,
+                        fps_mode: VideoFpsChangeMode::KeepDuration,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+                verify_output: false,
+            };
+            JobValidator::validate(&spec, std::slice::from_ref(&g), &tools, &hw, &scratch)
+        };
+
+        // FfmpegCpu HEVC: 0 and 51 valid; 151, -1, NaN invalid
+        assert!(validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 0.0 }).is_valid);
+        assert!(validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 51.0 }).is_valid);
+        for bad in [151.0, -1.0, f32::NAN] {
+            let r = validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: bad });
+            assert!(!r.is_valid && r.issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"), "expected error for CPU {bad}: {:?}", r.issues);
+        }
+
+        // NVEncC & FFmpeg NVENC: HEVC 52 fails; AV1 63 passes, 64 fails
+        for be in [VideoEncoderBackend::NvEncC, VideoEncoderBackend::FfmpegNvenc] {
+            let r52 = validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 52.0 });
+            assert!(r52.issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+            assert!(validate_rc(be, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 63.0 }).is_valid);
+            let r64 = validate_rc(be, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 64.0 });
+            assert!(r64.issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+        }
+
+        // QSVEncC & FFmpeg QSV: 0 and 52 fail; 1 and 51 pass; 20.5 warns
+        for be in [VideoEncoderBackend::QsvEncC, VideoEncoderBackend::FfmpegQsv] {
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 0.0 }).issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 52.0 }).issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 1.0 }).is_valid);
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 51.0 }).is_valid);
+            let r_frac = validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 20.5 });
+            assert!(r_frac.is_valid);
+            assert!(r_frac.issues.iter().any(|i| i.code == "VIDEO_QUALITY_ROUNDED_TO_INT"));
+        }
+
+        // VCEEncC & FFmpeg AMF: HEVC 0/52 fail; AV1 100/255 pass, 256 fails
+        for be in [VideoEncoderBackend::VceEncC, VideoEncoderBackend::FfmpegAmf] {
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 0.0 }).issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+            assert!(validate_rc(be, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 52.0 }).issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+            assert!(validate_rc(be, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 100.0 }).is_valid);
+            assert!(validate_rc(be, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 255.0 }).is_valid);
+            assert!(validate_rc(be, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 256.0 }).issues.iter().any(|i| i.code == "INVALID_VIDEO_QUALITY"));
+        }
+
+        // AverageBitrate: 0 fails; 1 and 250000 pass
+        let r_br0 = validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 0 });
+        assert!(!r_br0.is_valid && r_br0.issues.iter().any(|i| i.code == "INVALID_VIDEO_BITRATE"));
+        assert!(validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 1 }).is_valid);
+        assert!(validate_rc(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 250_000 }).is_valid);
+
+        // BakeDv7FelTo81: QsvEncC 0 fails; X265 0 passes; NvEncC 52 fails
+        let validate_fel = |backend: FelBakeEncoderBackend, quality: f32| {
+            let spec = JobSpec {
+                job_id: "j_fel_q".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: scratch.join("fel_q.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: Some(scratch.clone()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
+                        backend,
+                        gpu_device_id: None,
+                        quality,
+                        preset: None,
+                        crop: nexusmuxer_protocol::VideoCropMode::None,
+                        use_vs_resizer: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+                verify_output: false,
+            };
+            JobValidator::validate(&spec, std::slice::from_ref(&g), &tools, &hw, &scratch)
+        };
+        assert!(validate_fel(FelBakeEncoderBackend::QsvEncC, 0.0).issues.iter().any(|i| i.code == "INVALID_FEL_QUALITY"));
+        assert!(validate_fel(FelBakeEncoderBackend::X265, 0.0).is_valid);
+        assert!(validate_fel(FelBakeEncoderBackend::NvEncC, 52.0).issues.iter().any(|i| i.code == "INVALID_FEL_QUALITY"));
     }
 }

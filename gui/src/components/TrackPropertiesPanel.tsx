@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Scan, ShieldAlert } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
+import { ClampedNumberInput } from "./ClampedNumberInput";
 import { ThemedCombobox, type ComboboxOption } from "./ThemedCombobox";
 import {
   toAdvancedHdrPair,
@@ -27,6 +28,7 @@ import {
   type VideoFpsChangeMode,
 } from "../types/ipc";
 import {
+  clampQualityToRange,
   formatBitrate,
   formatDurationMs,
   formatDvProfile,
@@ -36,15 +38,18 @@ import {
   getDefaultFelBakePreset,
   getDefaultPresetForBackend,
   getFelBakePresets,
+  getFelQualityRange,
   getPreferredEncoderForWorkload,
   getPreferredFelBakeBackend,
   getPresetsForBackend,
   getVendorForBackend,
+  getVideoQualityRange,
   gpuSupportsCodecEncode,
   hasExtractableAudioCore,
   isCpuBackend,
   isFfmpegNvencAvailable,
   parseCustomFpsInput,
+  withRangeLabel,
 } from "../utils/format";
 import {
   getLocalizedOcrLanguages,
@@ -1014,6 +1019,10 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                                         backend: nextBe,
                                         gpu_device_id: matchingGpu,
                                         preset: getDefaultFelBakePreset(nextBe),
+                                        quality: clampQualityToRange(
+                                          dv.quality,
+                                          getFelQualityRange(nextBe)
+                                        ),
                                       },
                                       h10p
                                     );
@@ -1042,45 +1051,48 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                                 </select>
                             </div>
 
-                            <div className="prop-grid-2">
-                              <div className="prop-row">
-                                <label className="prop-label">{t("prop.fel.quality")}</label>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={51}
-                                  step={0.5}
-                                  value={dv.quality}
-                                  onChange={(e) =>
-                                    updateAdvanced(
-                                      {
-                                        ...dv,
-                                        quality: Math.max(
-                                          0,
-                                          Math.min(51, Number.parseFloat(e.target.value) || 18)
-                                        ),
-                                      },
-                                      h10p
-                                    )
-                                  }
-                                />
-                              </div>
-                              <div className="prop-row">
-                                <label className="prop-label">{t("prop.fel.preset")}</label>
-                                <select
-                                  value={dv.preset ?? getDefaultFelBakePreset(dv.backend)}
-                                  onChange={(e) =>
-                                    updateAdvanced({ ...dv, preset: e.target.value }, h10p)
-                                  }
-                                >
-                                  {getFelBakePresets(dv.backend).map((p) => (
-                                    <option key={p} value={p}>
-                                      {p}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            </div>
+                            {(() => {
+                              const felRange = getFelQualityRange(dv.backend);
+                              return (
+                                <div className="prop-grid-2">
+                                  <div className="prop-row">
+                                    <label className="prop-label">
+                                      {withRangeLabel(
+                                        t("prop.fel.quality"),
+                                        felRange.min,
+                                        felRange.max
+                                      )}
+                                    </label>
+                                    <ClampedNumberInput
+                                      value={dv.quality}
+                                      min={felRange.min}
+                                      max={felRange.max}
+                                      step={felRange.step}
+                                      integer={felRange.integerOnly}
+                                      fallback={felRange.defaultValue}
+                                      onCommit={(next) =>
+                                        updateAdvanced({ ...dv, quality: next }, h10p)
+                                      }
+                                    />
+                                  </div>
+                                  <div className="prop-row">
+                                    <label className="prop-label">{t("prop.fel.preset")}</label>
+                                    <select
+                                      value={dv.preset ?? getDefaultFelBakePreset(dv.backend)}
+                                      onChange={(e) =>
+                                        updateAdvanced({ ...dv, preset: e.target.value }, h10p)
+                                      }
+                                    >
+                                      {getFelBakePresets(dv.backend).map((p) => (
+                                        <option key={p} value={p}>
+                                          {p}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                              );
+                            })()}
 
                             <div className="prop-row">
                               <label className="prop-label">{t("prop.blackBarCrop")}</label>
@@ -1391,12 +1403,23 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                         isCpuBackend(nextBackend) && action.codec === "av1"
                           ? "hevc"
                           : action.codec;
+                      const nextRc =
+                        action.rate_control.type === "constant_quality"
+                          ? {
+                              type: "constant_quality" as const,
+                              value: clampQualityToRange(
+                                action.rate_control.value,
+                                getVideoQualityRange(nextBackend, nextCodec)
+                              ),
+                            }
+                          : action.rate_control;
                       updateAction({
                         ...action,
                         backend: nextBackend,
                         codec: nextCodec,
                         preset: getDefaultPresetForBackend(nextBackend),
                         gpu_device_id: matchingGpu ? matchingGpu.device_id : null,
+                        rate_control: nextRc,
                       });
                     }}
                   >
@@ -1482,6 +1505,16 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                                   action.gpu_device_id ??
                                   matchingGpu?.device_id ??
                                   null,
+                                rate_control:
+                                  action.rate_control.type === "constant_quality"
+                                    ? {
+                                        type: "constant_quality",
+                                        value: clampQualityToRange(
+                                          action.rate_control.value,
+                                          getVideoQualityRange("nv_enc_c", action.codec)
+                                        ),
+                                      }
+                                    : action.rate_control,
                               });
                             }}
                           >
@@ -1573,11 +1606,34 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                             backend: best.backend,
                             gpu_device_id: best.gpuDeviceId,
                             preset: getDefaultPresetForBackend(best.backend),
+                            rate_control:
+                              action.rate_control.type === "constant_quality"
+                                ? {
+                                    type: "constant_quality",
+                                    value: clampQualityToRange(
+                                      action.rate_control.value,
+                                      getVideoQualityRange(best.backend, nextCodec)
+                                    ),
+                                  }
+                                : action.rate_control,
                           });
                           return;
                         }
                       }
-                      updateAction({ ...action, codec: nextCodec });
+                      updateAction({
+                        ...action,
+                        codec: nextCodec,
+                        rate_control:
+                          action.rate_control.type === "constant_quality"
+                            ? {
+                                type: "constant_quality",
+                                value: clampQualityToRange(
+                                  action.rate_control.value,
+                                  getVideoQualityRange(action.backend, nextCodec)
+                                ),
+                              }
+                            : action.rate_control,
+                      });
                     }}
                   >
                     <option value="hevc">
@@ -1639,53 +1695,72 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                   <label className="prop-label">{t("prop.rateControl")}</label>
                   <select
                     value={action.rate_control.type}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const qRange = getVideoQualityRange(action.backend, action.codec);
                       updateAction({
                         ...action,
                         rate_control:
                           e.target.value === "constant_quality"
-                            ? { type: "constant_quality", value: 20 }
+                            ? { type: "constant_quality", value: qRange.defaultValue }
                             : { type: "average_bitrate", kbps: 18000 },
-                      })
-                    }
+                      });
+                    }}
                   >
                     <option value="constant_quality">{t("prop.rc.cq")}</option>
                     <option value="average_bitrate">{t("prop.rc.abr")}</option>
                   </select>
                 </div>
 
-                <div className="prop-row">
-                  <label className="prop-label">
-                    {action.rate_control.type === "constant_quality"
-                      ? isCpuBackend(action.backend)
-                        ? t("prop.crfValue")
-                        : action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
-                          ? t("prop.qsvQuality")
-                          : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
-                            ? t("prop.cqpQuality")
-                            : t("prop.qvbrValue")
-                      : t("prop.bitrateKbps")}
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={
-                      action.rate_control.type === "constant_quality"
-                        ? action.rate_control.value
-                        : action.rate_control.kbps
-                    }
-                    onChange={(e) => {
-                      const val = Number.parseFloat(e.target.value) || 20;
-                      updateAction({
-                        ...action,
-                        rate_control:
-                          action.rate_control.type === "constant_quality"
-                            ? { type: "constant_quality", value: val }
-                            : { type: "average_bitrate", kbps: Math.round(val) },
-                      });
-                    }}
-                  />
-                </div>
+                {action.rate_control.type === "constant_quality" ? (
+                  (() => {
+                    const qRange = getVideoQualityRange(action.backend, action.codec);
+                    const baseLabel = isCpuBackend(action.backend)
+                      ? t("prop.crfValue")
+                      : action.backend === "qsv_enc_c" || action.backend === "ffmpeg_qsv"
+                        ? t("prop.qsvQuality")
+                        : action.backend === "vce_enc_c" || action.backend === "ffmpeg_amf"
+                          ? t("prop.cqpQuality")
+                          : t("prop.qvbrValue");
+                    return (
+                      <div className="prop-row">
+                        <label className="prop-label">
+                          {withRangeLabel(baseLabel, qRange.min, qRange.max)}
+                        </label>
+                        <ClampedNumberInput
+                          value={action.rate_control.value}
+                          min={qRange.min}
+                          max={qRange.max}
+                          step={qRange.step}
+                          integer={qRange.integerOnly}
+                          fallback={qRange.defaultValue}
+                          onCommit={(val) =>
+                            updateAction({
+                              ...action,
+                              rate_control: { type: "constant_quality", value: val },
+                            })
+                          }
+                        />
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="prop-row">
+                    <label className="prop-label">{t("prop.bitrateKbps")}</label>
+                    <ClampedNumberInput
+                      value={action.rate_control.kbps}
+                      min={1}
+                      step={1}
+                      integer
+                      fallback={18000}
+                      onCommit={(val) =>
+                        updateAction({
+                          ...action,
+                          rate_control: { type: "average_bitrate", kbps: val },
+                        })
+                      }
+                    />
+                  </div>
+                )}
 
                 <div className="prop-row">
                   <label className="prop-label">{t("prop.hdrManagement")}</label>
@@ -1734,6 +1809,16 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                                 backend: best.backend,
                                 gpu_device_id: best.gpuDeviceId,
                                 preset: getDefaultPresetForBackend(best.backend),
+                                rate_control:
+                                  action.rate_control.type === "constant_quality"
+                                    ? {
+                                        type: "constant_quality",
+                                        value: clampQualityToRange(
+                                          action.rate_control.value,
+                                          getVideoQualityRange(best.backend, action.codec)
+                                        ),
+                                      }
+                                    : action.rate_control,
                               });
                               return;
                             }

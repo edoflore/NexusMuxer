@@ -1854,13 +1854,14 @@ impl<'a> PlanBuilder<'a> {
                             "--output-depth".into(),
                             "10".into(),
                         ]);
+                        let clamped_q = backend.quality_range().clamp(*quality);
                         match backend {
                             FelBakeEncoderBackend::NvEncC => {
                                 enc_args.extend([
                                     "--preset".into(),
                                     enc_preset,
                                     "--qvbr".into(),
-                                    format!("{quality:.1}"),
+                                    format!("{clamped_q:.1}"),
                                 ]);
                             }
                             FelBakeEncoderBackend::QsvEncC => {
@@ -1868,11 +1869,11 @@ impl<'a> PlanBuilder<'a> {
                                     "--quality".into(),
                                     enc_preset,
                                     "--icq".into(),
-                                    format!("{}", quality.round() as i32),
+                                    format!("{}", clamped_q as u32),
                                 ]);
                             }
                             FelBakeEncoderBackend::VceEncC => {
-                                let q_int = quality.round() as i32;
+                                let q_int = clamped_q as u32;
                                 enc_args.extend([
                                     "--preset".into(),
                                     enc_preset,
@@ -1940,7 +1941,7 @@ impl<'a> PlanBuilder<'a> {
                             "-preset".into(),
                             enc_preset,
                             "-crf".into(),
-                            format!("{quality:.1}"),
+                            format!("{:.1}", backend.quality_range().clamp(*quality)),
                             "-x265-params".into(),
                             "hdr10=1:repeat-headers=1:aud=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited".into(),
                             "-f".into(),
@@ -4030,10 +4031,11 @@ impl<'a> PlanBuilder<'a> {
 
                 match vspec.rate_control {
                     VideoRateControl::ConstantQuality { value } => {
-                        args.extend(["--qvbr".into(), format!("{value:.1}")]);
+                        let q = vspec.backend.quality_range(vspec.codec).clamp(value);
+                        args.extend(["--qvbr".into(), format!("{q:.1}")]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["--vbr".into(), kbps.to_string()]);
+                        args.extend(["--vbr".into(), kbps.max(1).to_string()]);
                     }
                 }
 
@@ -4109,11 +4111,11 @@ impl<'a> PlanBuilder<'a> {
                 match vspec.rate_control {
                     VideoRateControl::ConstantQuality { value } => {
                         // QSVEncC `--icq` requires an integer (std::stoi).
-                        let q = value.round().clamp(1.0, 51.0) as u32;
+                        let q = vspec.backend.quality_range(vspec.codec).clamp(value) as u32;
                         args.extend(["--icq".into(), q.to_string()]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["--vbr".into(), kbps.to_string()]);
+                        args.extend(["--vbr".into(), kbps.max(1).to_string()]);
                     }
                 }
 
@@ -4190,7 +4192,7 @@ impl<'a> PlanBuilder<'a> {
                         args.extend(["--cqp".into(), qp.to_string()]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["--vbr".into(), kbps.to_string()]);
+                        args.extend(["--vbr".into(), kbps.max(1).to_string()]);
                     }
                 }
 
@@ -4324,17 +4326,18 @@ impl<'a> PlanBuilder<'a> {
 
                 match vspec.rate_control {
                     VideoRateControl::ConstantQuality { value } => {
+                        let q = vspec.backend.quality_range(vspec.codec).clamp(value);
                         args.extend([
                             "-rc".into(),
                             "vbr".into(),
                             "-cq".into(),
-                            format!("{value:.1}"),
+                            format!("{q:.1}"),
                             "-b:v".into(),
                             "0".into(),
                         ]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["-b:v".into(), format!("{kbps}k")]);
+                        args.extend(["-b:v".into(), format!("{}k", kbps.max(1))]);
                     }
                 }
 
@@ -4458,11 +4461,11 @@ impl<'a> PlanBuilder<'a> {
 
                 match vspec.rate_control {
                     VideoRateControl::ConstantQuality { value } => {
-                        let q = value.round().clamp(1.0, 51.0) as u32;
+                        let q = vspec.backend.quality_range(vspec.codec).clamp(value) as u32;
                         args.extend(["-global_quality".into(), q.to_string()]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["-b:v".into(), format!("{kbps}k")]);
+                        args.extend(["-b:v".into(), format!("{}k", kbps.max(1))]);
                     }
                 }
 
@@ -4607,7 +4610,7 @@ impl<'a> PlanBuilder<'a> {
                             "-rc".into(),
                             "vbr_peak".into(),
                             "-b:v".into(),
-                            format!("{kbps}k"),
+                            format!("{}k", kbps.max(1)),
                         ]);
                     }
                 }
@@ -4734,13 +4737,11 @@ impl<'a> PlanBuilder<'a> {
 
                 match vspec.rate_control {
                     VideoRateControl::ConstantQuality { value } => {
-                        args.extend([
-                            "-crf".into(),
-                            format!("{:.1}", value.clamp(0.0, 51.0)),
-                        ]);
+                        let q = vspec.backend.quality_range(vspec.codec).clamp(value);
+                        args.extend(["-crf".into(), format!("{q:.1}")]);
                     }
                     VideoRateControl::AverageBitrate { kbps } => {
-                        args.extend(["-b:v".into(), format!("{kbps}k")]);
+                        args.extend(["-b:v".into(), format!("{}k", kbps.max(1))]);
                     }
                 }
 
@@ -7435,15 +7436,16 @@ fn normalize_x26x_preset(raw: Option<&str>) -> String {
 }
 
 fn scale_amf_cqp(codec: TargetVideoCodec, value: f32) -> u32 {
+    let clamped = VideoEncoderBackend::VceEncC.quality_range(codec).clamp(value);
     match codec {
         TargetVideoCodec::Av1 => {
-            if value <= 51.0 {
-                (value * 5.0).round().clamp(1.0, 255.0) as u32
+            if clamped <= 51.0 {
+                (clamped * 5.0).round().clamp(1.0, 255.0) as u32
             } else {
-                value.round().clamp(1.0, 255.0) as u32
+                clamped.round().clamp(1.0, 255.0) as u32
             }
         }
-        TargetVideoCodec::Hevc | TargetVideoCodec::H264 => value.round().clamp(1.0, 51.0) as u32,
+        TargetVideoCodec::Hevc | TargetVideoCodec::H264 => clamped as u32,
     }
 }
 
@@ -10978,5 +10980,138 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.id.contains("x265_inject")));
+    }
+
+    #[test]
+    fn clamps_video_quality_and_bitrate_defensively_across_encoders() {
+        let g = sample_graph();
+        let make_plan = |backend: VideoEncoderBackend,
+                         codec: TargetVideoCodec,
+                         rate_control: VideoRateControl| {
+            let spec = JobSpec {
+                job_id: "j_clamp".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: PathBuf::from(r"D:\Video\clamp_out.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: Some(std::env::temp_dir()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::TranscodeVideo(VideoTranscodeSpec {
+                        backend,
+                        codec,
+                        gpu_device_id: Some(0),
+                        rate_control,
+                        preset: None,
+                        bit_depth: 10,
+                        hdr_mode: VideoHdrEncodeMode::Hdr10Only,
+                        crop: VideoCropMode::None,
+                        resize: None,
+                        target_fps: None,
+                        fps_mode: VideoFpsChangeMode::KeepDuration,
+                        preserve_audio_pitch: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+                verify_output: false,
+            };
+            JobPlanner::plan(&spec, std::slice::from_ref(&g), &all_tools(), &PlannerOptions::default())
+                .expect("plan should succeed")
+        };
+
+        let flag_value = |plan: &PlannedJob, node_id: &str, flag: &str| -> String {
+            let node = plan.dag.nodes.iter().find(|n| n.id == node_id).unwrap();
+            node.args
+                .windows(2)
+                .find(|w| w[0] == flag)
+                .unwrap_or_else(|| panic!("missing flag {flag} in {:?}", node.args))[1]
+                .clone()
+        };
+
+        // NVEncC
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::NvEncC, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 151.0 }), "nvencc_encode_op0", "--qvbr"), "51.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::NvEncC, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 60.0 }), "nvencc_encode_op0", "--qvbr"), "60.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::NvEncC, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 151.0 }), "nvencc_encode_op0", "--qvbr"), "63.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::NvEncC, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 0 }), "nvencc_encode_op0", "--vbr"), "1");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::NvEncC, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 85000 }), "nvencc_encode_op0", "--vbr"), "85000");
+
+        // FFmpeg NVENC
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegNvenc, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 151.0 }), "ffmpeg_nvenc_op0", "-cq"), "51.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegNvenc, TargetVideoCodec::Av1, VideoRateControl::ConstantQuality { value: 151.0 }), "ffmpeg_nvenc_op0", "-cq"), "63.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegNvenc, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 0 }), "ffmpeg_nvenc_op0", "-b:v"), "1k");
+
+        // QSVEncC & FFmpeg QSV
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::QsvEncC, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 0.0 }), "qsvencc_encode_op0", "--icq"), "1");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::QsvEncC, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 151.0 }), "qsvencc_encode_op0", "--icq"), "51");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegQsv, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 0.0 }), "ffmpeg_qsv_op0", "-global_quality"), "1");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegQsv, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 151.0 }), "ffmpeg_qsv_op0", "-global_quality"), "51");
+
+        // FfmpegCpu
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: -5.0 }), "ffmpeg_cpu_op0", "-crf"), "0.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: 151.0 }), "ffmpeg_cpu_op0", "-crf"), "51.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::ConstantQuality { value: f32::NAN }), "ffmpeg_cpu_op0", "-crf"), "20.0");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 0 }), "ffmpeg_cpu_op0", "-b:v"), "1k");
+        assert_eq!(flag_value(&make_plan(VideoEncoderBackend::FfmpegCpu, TargetVideoCodec::Hevc, VideoRateControl::AverageBitrate { kbps: 85000 }), "ffmpeg_cpu_op0", "-b:v"), "85000k");
+
+        // FEL bake backends
+        let make_fel_plan = |backend: FelBakeEncoderBackend, quality: f32| {
+            let spec = JobSpec {
+                job_id: "j_fel_clamp".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: PathBuf::from(r"D:\Video\fel_clamp_out.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: Some(std::env::temp_dir()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 0,
+                    action: TrackAction::ProcessHdr(HdrProcessingOp::BakeDv7FelTo81 {
+                        backend,
+                        gpu_device_id: None,
+                        quality,
+                        preset: None,
+                        crop: VideoCropMode::None,
+                        use_vs_resizer: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+                verify_output: false,
+            };
+            JobPlanner::plan(&spec, std::slice::from_ref(&g), &all_tools(), &PlannerOptions::default())
+                .expect("FEL plan should succeed")
+        };
+
+        assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::QsvEncC, 0.0), "fel_bake_encode_op0", "--icq"), "1");
+        assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::NvEncC, 151.0), "fel_bake_encode_op0", "--qvbr"), "51.0");
+        assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::X265, 151.0), "fel_bake_x265_op0", "-crf"), "51.0");
     }
 }

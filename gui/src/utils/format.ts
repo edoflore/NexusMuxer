@@ -853,3 +853,117 @@ export function hasExtractableAudioCore(track: Track): boolean {
 
   return false;
 }
+
+export interface VideoQualityRange {
+  min: number;
+  max: number;
+  step: number;
+  integerOnly: boolean;
+  defaultValue: number;
+}
+
+/**
+ * Valid constant-quality range for a given video encoder backend and codec.
+ * Mirrors Rust's `VideoEncoderBackend::quality_range` / `VideoQualityRange::auto_for_codec`.
+ */
+export function getVideoQualityRange(
+  backend: VideoEncoderBackend | null | undefined,
+  codec: TargetVideoCodec
+): VideoQualityRange {
+  switch (backend) {
+    case "nv_enc_c":
+    case "ffmpeg_nvenc":
+      return {
+        min: 0,
+        max: codec === "av1" ? 63 : 51,
+        step: 0.5,
+        integerOnly: false,
+        defaultValue: 20,
+      };
+    case "ffmpeg_cpu":
+      return {
+        min: 0,
+        max: 51,
+        step: 0.5,
+        integerOnly: false,
+        defaultValue: 20,
+      };
+    case "qsv_enc_c":
+    case "ffmpeg_qsv":
+      return {
+        min: 1,
+        max: 51,
+        step: 1,
+        integerOnly: true,
+        defaultValue: 20,
+      };
+    case "vce_enc_c":
+    case "ffmpeg_amf":
+      return {
+        min: 1,
+        max: codec === "av1" ? 255 : 51,
+        step: 1,
+        integerOnly: true,
+        defaultValue: 20,
+      };
+    case null:
+    case undefined:
+      return {
+        min: 0,
+        max: codec === "av1" ? 63 : 51,
+        step: 0.5,
+        integerOnly: false,
+        defaultValue: 20,
+      };
+  }
+}
+
+/**
+ * Valid constant-quality range for DV Profile 7 FEL baking (always 10-bit HEVC).
+ * Mirrors Rust's `FelBakeEncoderBackend::quality_range` / `VideoQualityRange::auto_for_fel_bake`.
+ */
+export function getFelQualityRange(
+  backend: FelBakeEncoderBackend | null | undefined
+): VideoQualityRange {
+  if (backend === "qsv_enc_c" || backend === "vce_enc_c") {
+    return {
+      min: 1,
+      max: 51,
+      step: 1,
+      integerOnly: true,
+      defaultValue: 18,
+    };
+  }
+  return {
+    min: 0,
+    max: 51,
+    step: 0.5,
+    integerOnly: false,
+    defaultValue: 18,
+  };
+}
+
+export function clampQualityToRange(value: number, range: VideoQualityRange): number {
+  if (!Number.isFinite(value)) {
+    return range.defaultValue;
+  }
+  const clamped = Math.min(range.max, Math.max(range.min, value));
+  if (range.integerOnly) {
+    return Math.min(range.max, Math.max(range.min, Math.round(clamped)));
+  }
+  return clamped;
+}
+
+/**
+ * Inserts ` (min–max)` before a trailing colon (` :`, `:`, or `：`), or appends it otherwise.
+ */
+export function withRangeLabel(label: string, min: number, max: number): string {
+  const trimmed = label.trimEnd();
+  const suffix = `(${min}–${max})`;
+  const match = /(\s*[:：])$/.exec(trimmed);
+  if (match) {
+    const base = trimmed.slice(0, match.index).trimEnd();
+    return `${base} ${suffix}${match[1]}`;
+  }
+  return `${trimmed} ${suffix}`;
+}

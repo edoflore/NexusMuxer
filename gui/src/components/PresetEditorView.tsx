@@ -2,10 +2,16 @@ import React, { useState } from "react";
 import { Plus, Save, Trash2 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
+import { ClampedNumberInput } from "./ClampedNumberInput";
 import {
+  clampQualityToRange,
+  extractErrorMessage,
   getAvailableFelBakeBackends,
   getAvailableVideoBackendGroups,
+  getFelQualityRange,
+  getVideoQualityRange,
   isFfmpegNvencAvailable,
+  withRangeLabel,
 } from "../utils/format";
 import type {
   ContainerFormat,
@@ -78,7 +84,6 @@ function normalizeCustomVideoRule(rule: CustomVideoRule): CustomVideoRule {
       return rule;
   }
 }
-import { extractErrorMessage } from "../utils/format";
 
 interface PresetEditorViewProps {
   presets: PresetInfo[];
@@ -588,105 +593,112 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                               </label>
                             )}
 
-                            {dvRule.dv_rule === "bake_dv7_fel_to81" && (
-                              <>
-                                <div className="prop-grid-2">
-                                  <div className="prop-row">
-                                    <label className="prop-label">{t("prop.fel.backend")}</label>
-                                    <select
-                                      value={dvRule.backend ?? ""}
-                                      onChange={(e) =>
-                                        setAdv(
-                                          {
-                                            ...dvRule,
-                                            backend:
-                                              e.target.value === ""
-                                                ? null
-                                                : (e.target.value as FelBakeEncoderBackend),
-                                            preset: null,
-                                          },
-                                          h10pRule
-                                        )
-                                      }
-                                    >
-                                      {(() => {
-                                        const avail = getAvailableFelBakeBackends(
-                                          hardware,
-                                          dvRule.backend
-                                        );
-                                        return (
-                                          <>
-                                            <option value="">
-                                              {t("presetEditor.gpuBackendAuto")}
-                                            </option>
-                                            {avail.nvidia && (
-                                              <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
-                                            )}
-                                            {avail.intel && (
-                                              <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
-                                            )}
-                                            {avail.amd && (
-                                              <option value="vce_enc_c">VCEEncC64 (AMD)</option>
-                                            )}
-                                            <option value="x265">libx265 (CPU)</option>
-                                          </>
-                                        );
-                                      })()}
-                                    </select>
+                            {dvRule.dv_rule === "bake_dv7_fel_to81" && (() => {
+                              const felRange = getFelQualityRange(dvRule.backend ?? null);
+                              return (
+                                <>
+                                  <div className="prop-grid-2">
+                                    <div className="prop-row">
+                                      <label className="prop-label">{t("prop.fel.backend")}</label>
+                                      <select
+                                        value={dvRule.backend ?? ""}
+                                        onChange={(e) => {
+                                          const nextBe =
+                                            e.target.value === ""
+                                              ? null
+                                              : (e.target.value as FelBakeEncoderBackend);
+                                          const nextRange = getFelQualityRange(nextBe);
+                                          setAdv(
+                                            {
+                                              ...dvRule,
+                                              backend: nextBe,
+                                              preset: null,
+                                              quality: clampQualityToRange(
+                                                dvRule.quality ?? nextRange.defaultValue,
+                                                nextRange
+                                              ),
+                                            },
+                                            h10pRule
+                                          );
+                                        }}
+                                      >
+                                        {(() => {
+                                          const avail = getAvailableFelBakeBackends(
+                                            hardware,
+                                            dvRule.backend
+                                          );
+                                          return (
+                                            <>
+                                              <option value="">
+                                                {t("presetEditor.gpuBackendAuto")}
+                                              </option>
+                                              {avail.nvidia && (
+                                                <option value="nv_enc_c">NVEncC64 (NVIDIA)</option>
+                                              )}
+                                              {avail.intel && (
+                                                <option value="qsv_enc_c">QSVEncC64 (Intel)</option>
+                                              )}
+                                              {avail.amd && (
+                                                <option value="vce_enc_c">VCEEncC64 (AMD)</option>
+                                              )}
+                                              <option value="x265">libx265 (CPU)</option>
+                                            </>
+                                          );
+                                        })()}
+                                      </select>
+                                    </div>
+                                    <div className="prop-row">
+                                      <label className="prop-label">
+                                        {withRangeLabel(
+                                          t("prop.fel.quality"),
+                                          felRange.min,
+                                          felRange.max
+                                        )}
+                                      </label>
+                                      <ClampedNumberInput
+                                        value={dvRule.quality ?? felRange.defaultValue}
+                                        min={felRange.min}
+                                        max={felRange.max}
+                                        step={felRange.step}
+                                        integer={felRange.integerOnly}
+                                        fallback={felRange.defaultValue}
+                                        onCommit={(next) =>
+                                          setAdv({ ...dvRule, quality: next }, h10pRule)
+                                        }
+                                      />
+                                    </div>
                                   </div>
-                                  <div className="prop-row">
-                                    <label className="prop-label">{t("prop.fel.quality")}</label>
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      max={51}
-                                      step={0.5}
-                                      value={dvRule.quality ?? 18}
-                                      onChange={(e) =>
-                                        setAdv(
-                                          {
-                                            ...dvRule,
-                                            quality: Math.max(
-                                              0,
-                                              Math.min(51, Number.parseFloat(e.target.value) || 18)
-                                            ),
-                                          },
-                                          h10pRule
-                                        )
-                                      }
-                                    />
+                                  <div className="prop-inline" style={{ gap: 16 }}>
+                                    <label className="prop-inline">
+                                      <input
+                                        type="checkbox"
+                                        checked={dvRule.auto_crop ?? true}
+                                        onChange={(e) =>
+                                          setAdv(
+                                            { ...dvRule, auto_crop: e.target.checked },
+                                            h10pRule
+                                          )
+                                        }
+                                      />
+                                      <span>{t("prop.crop.autoHw")}</span>
+                                    </label>
+                                    <label className="prop-inline">
+                                      <input
+                                        type="checkbox"
+                                        checked={dvRule.use_vs_resizer ?? true}
+                                        onChange={(e) =>
+                                          setAdv(
+                                            { ...dvRule, use_vs_resizer: e.target.checked },
+                                            h10pRule
+                                          )
+                                        }
+                                      />
+                                      <span>{t("prop.fel.useVsResizer")}</span>
+                                    </label>
                                   </div>
-                                </div>
-                                <div className="prop-inline" style={{ gap: 16 }}>
-                                  <label className="prop-inline">
-                                    <input
-                                      type="checkbox"
-                                      checked={dvRule.auto_crop ?? true}
-                                      onChange={(e) =>
-                                        setAdv(
-                                          { ...dvRule, auto_crop: e.target.checked },
-                                          h10pRule
-                                        )
-                                      }
-                                    />
-                                    <span>{t("prop.crop.autoHw")}</span>
-                                  </label>
-                                  <label className="prop-inline">
-                                    <input
-                                      type="checkbox"
-                                      checked={dvRule.use_vs_resizer ?? true}
-                                      onChange={(e) =>
-                                        setAdv(
-                                          { ...dvRule, use_vs_resizer: e.target.checked },
-                                          h10pRule
-                                        )
-                                      }
-                                    />
-                                    <span>{t("prop.fel.useVsResizer")}</span>
-                                  </label>
-                                </div>
-                              </>
-                            )}
+                                </>
+                              );
+                            })()}
                           </>
                         )}
                       </div>
@@ -782,6 +794,7 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                             nextBe === "ffmpeg_cpu" && draft.video_rule.codec === "av1"
                               ? "hevc"
                               : draft.video_rule.codec;
+                          const nextRange = getVideoQualityRange(nextBe, nextCodec);
                           setDraft({
                             ...draft,
                             video_rule: {
@@ -789,6 +802,10 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                               backend: nextBe,
                               codec: nextCodec,
                               preset: null,
+                              quality: clampQualityToRange(
+                                draft.video_rule.quality ?? nextRange.defaultValue,
+                                nextRange
+                              ),
                             },
                           });
                         }}
@@ -848,8 +865,12 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                               <button
                                 type="button"
                                 className="btn btn-sm"
-                                onClick={() =>
-                                  draft.video_rule.rule === "transcode_gpu" &&
+                                onClick={() => {
+                                  if (draft.video_rule.rule !== "transcode_gpu") return;
+                                  const nextRange = getVideoQualityRange(
+                                    "nv_enc_c",
+                                    draft.video_rule.codec
+                                  );
                                   setDraft({
                                     ...draft,
                                     video_rule: {
@@ -860,9 +881,13 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                                         /^p[1-7]$/i.test(draft.video_rule.preset)
                                           ? draft.video_rule.preset.toUpperCase()
                                           : null,
+                                      quality: clampQualityToRange(
+                                        draft.video_rule.quality ?? nextRange.defaultValue,
+                                        nextRange
+                                      ),
                                     },
-                                  })
-                                }
+                                  });
+                                }}
                               >
                                 {t("prop.switchToNvencc")}
                               </button>
@@ -870,52 +895,73 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                           )}
                         </div>
                       )}
-                    <div className="prop-grid-2">
-                      <div className="prop-row">
-                        <label className="prop-label">{t("presetEditor.gpuCodec")}</label>
-                        <select
-                          value={draft.video_rule.codec}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "transcode_gpu" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                codec: e.target.value as TargetVideoCodec,
-                              },
-                            })
-                          }
-                        >
-                          <option value="hevc">
-                            {draft.video_rule.backend === "ffmpeg_cpu" ? "HEVC (x265)" : "HEVC"}
-                          </option>
-                          {(draft.video_rule.backend !== "ffmpeg_cpu" ||
-                            draft.video_rule.codec === "av1") && (
-                            <option value="av1">AV1</option>
-                          )}
-                          <option value="h264">
-                            {draft.video_rule.backend === "ffmpeg_cpu" ? "H.264 (x264)" : "H.264"}
-                          </option>
-                        </select>
-                      </div>
-                      <div className="prop-row">
-                        <label className="prop-label">{t("presetEditor.quality")}</label>
-                        <input
-                          type="number"
-                          value={draft.video_rule.quality ?? 20}
-                          onChange={(e) =>
-                            draft.video_rule.rule === "transcode_gpu" &&
-                            setDraft({
-                              ...draft,
-                              video_rule: {
-                                ...draft.video_rule,
-                                quality: Number.parseFloat(e.target.value) || 20,
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
+                    {(() => {
+                      const vRule = draft.video_rule;
+                      if (vRule.rule !== "transcode_gpu") return null;
+                      const qRange = getVideoQualityRange(vRule.backend ?? null, vRule.codec);
+                      return (
+                        <div className="prop-grid-2">
+                          <div className="prop-row">
+                            <label className="prop-label">{t("presetEditor.gpuCodec")}</label>
+                            <select
+                              value={vRule.codec}
+                              onChange={(e) => {
+                                if (draft.video_rule.rule !== "transcode_gpu") return;
+                                const nextCodec = e.target.value as TargetVideoCodec;
+                                const nextRange = getVideoQualityRange(
+                                  draft.video_rule.backend ?? null,
+                                  nextCodec
+                                );
+                                setDraft({
+                                  ...draft,
+                                  video_rule: {
+                                    ...draft.video_rule,
+                                    codec: nextCodec,
+                                    quality: clampQualityToRange(
+                                      draft.video_rule.quality ?? nextRange.defaultValue,
+                                      nextRange
+                                    ),
+                                  },
+                                });
+                              }}
+                            >
+                              <option value="hevc">
+                                {vRule.backend === "ffmpeg_cpu" ? "HEVC (x265)" : "HEVC"}
+                              </option>
+                              {(vRule.backend !== "ffmpeg_cpu" || vRule.codec === "av1") && (
+                                <option value="av1">AV1</option>
+                              )}
+                              <option value="h264">
+                                {vRule.backend === "ffmpeg_cpu" ? "H.264 (x264)" : "H.264"}
+                              </option>
+                            </select>
+                          </div>
+                          <div className="prop-row">
+                            <label className="prop-label">
+                              {withRangeLabel(t("presetEditor.quality"), qRange.min, qRange.max)}
+                            </label>
+                            <ClampedNumberInput
+                              value={vRule.quality ?? qRange.defaultValue}
+                              min={qRange.min}
+                              max={qRange.max}
+                              step={qRange.step}
+                              integer={qRange.integerOnly}
+                              fallback={qRange.defaultValue}
+                              onCommit={(next) =>
+                                draft.video_rule.rule === "transcode_gpu" &&
+                                setDraft({
+                                  ...draft,
+                                  video_rule: {
+                                    ...draft.video_rule,
+                                    quality: next,
+                                  },
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="prop-inline" style={{ gap: 16 }}>
                       <label className="prop-inline">
                         <input
@@ -955,47 +1001,63 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                   </>
                 )}
 
-                {draft.video_rule.rule === "transcode_nv_enc_c" && (
-                  <div className="prop-grid-2">
-                    <div className="prop-row">
-                      <label className="prop-label">{t("presetEditor.gpuCodec")}</label>
-                      <select
-                        value={draft.video_rule.codec}
-                        onChange={(e) =>
-                          draft.video_rule.rule === "transcode_nv_enc_c" &&
-                          setDraft({
-                            ...draft,
-                            video_rule: {
-                              ...draft.video_rule,
-                              codec: e.target.value as TargetVideoCodec,
-                            },
-                          })
-                        }
-                      >
-                        <option value="hevc">HEVC</option>
-                        <option value="av1">AV1</option>
-                        <option value="h264">H.264</option>
-                      </select>
+                {draft.video_rule.rule === "transcode_nv_enc_c" && (() => {
+                  const vRule = draft.video_rule;
+                  const qRange = getVideoQualityRange("nv_enc_c", vRule.codec);
+                  return (
+                    <div className="prop-grid-2">
+                      <div className="prop-row">
+                        <label className="prop-label">{t("presetEditor.gpuCodec")}</label>
+                        <select
+                          value={vRule.codec}
+                          onChange={(e) => {
+                            if (draft.video_rule.rule !== "transcode_nv_enc_c") return;
+                            const nextCodec = e.target.value as TargetVideoCodec;
+                            const nextRange = getVideoQualityRange("nv_enc_c", nextCodec);
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                codec: nextCodec,
+                                qvbr: clampQualityToRange(
+                                  draft.video_rule.qvbr ?? nextRange.defaultValue,
+                                  nextRange
+                                ),
+                              },
+                            });
+                          }}
+                        >
+                          <option value="hevc">HEVC</option>
+                          <option value="av1">AV1</option>
+                          <option value="h264">H.264</option>
+                        </select>
+                      </div>
+                      <div className="prop-row">
+                        <label className="prop-label">
+                          {withRangeLabel("QVBR:", qRange.min, qRange.max)}
+                        </label>
+                        <ClampedNumberInput
+                          value={vRule.qvbr ?? qRange.defaultValue}
+                          min={qRange.min}
+                          max={qRange.max}
+                          step={qRange.step}
+                          integer={qRange.integerOnly}
+                          fallback={qRange.defaultValue}
+                          onCommit={(next) =>
+                            draft.video_rule.rule === "transcode_nv_enc_c" &&
+                            setDraft({
+                              ...draft,
+                              video_rule: {
+                                ...draft.video_rule,
+                                qvbr: next,
+                              },
+                            })
+                          }
+                        />
+                      </div>
                     </div>
-                    <div className="prop-row">
-                      <label className="prop-label">QVBR:</label>
-                      <input
-                        type="number"
-                        value={draft.video_rule.qvbr ?? 20}
-                        onChange={(e) =>
-                          draft.video_rule.rule === "transcode_nv_enc_c" &&
-                          setDraft({
-                            ...draft,
-                            video_rule: {
-                              ...draft.video_rule,
-                              qvbr: Number.parseFloat(e.target.value) || 20,
-                            },
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
 

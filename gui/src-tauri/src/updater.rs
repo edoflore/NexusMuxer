@@ -16,10 +16,11 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use url::Url;
@@ -48,7 +49,13 @@ const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024; // 64 KiB
 const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MIN_FREE_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const MAX_REDIRECTS: usize = 5;
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const DOWNLOAD_READ_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB reader chunks
+const DOWNLOAD_FILE_BUF_BYTES: usize = 2 * 1024 * 1024; // 2 MiB BufWriter buffer
+const DOWNLOAD_POOL_BUFFERS: usize = 16; // 4 MiB bounded in-flight memory pool
+const SPEED_WINDOW: Duration = Duration::from_millis(1500);
+const SPEED_WARMUP_SECS: f64 = 0.25;
+const SPEED_EMA_ALPHA: f64 = 0.35;
 const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
 const RELEASE_CACHE_FILENAME: &str = "latest-release-cache.json";
 const MAX_ETAG_LEN: usize = 256;
@@ -614,6 +621,236 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(bytes_to_lower_hex(&hasher.finalize()))
 }
 
+struct SpeedMeter {
+    samples: VecDeque<(Duration, u64)>,
+    smoothed_mib_s: Option<f64>,
+}
+
+impl SpeedMeter {
+    fn new() -> Self {
+        let mut samples = VecDeque::with_capacity(32);
+        samples.push_back((Duration::ZERO, 0));
+        Self {
+            samples,
+            smoothed_mib_s: None,
+        }
+    }
+
+    fn record(&mut self, elapsed: Duration, total_bytes: u64) -> Option<f64> {
+        if let Some(last) = self.samples.back_mut() {
+            if last.0 == elapsed {
+                last.1 = total_bytes;
+            } else if elapsed > last.0 {
+                self.samples.push_back((elapsed, total_bytes));
+            }
+        } else {
+            self.samples.push_back((elapsed, total_bytes));
+        }
+
+        while self.samples.len() > 2
+            && elapsed.saturating_sub(self.samples[1].0) >= SPEED_WINDOW
+        {
+            self.samples.pop_front();
+        }
+
+        let &(oldest_t, oldest_bytes) = self.samples.front()?;
+        let dt = elapsed.saturating_sub(oldest_t).as_secs_f64();
+        if dt < SPEED_WARMUP_SECS {
+            return self.smoothed_mib_s;
+        }
+
+        let window_mib_s =
+            (total_bytes.saturating_sub(oldest_bytes) as f64 / (1024.0 * 1024.0)) / dt;
+        let next = match self.smoothed_mib_s {
+            Some(prev) => prev * (1.0 - SPEED_EMA_ALPHA) + window_mib_s * SPEED_EMA_ALPHA,
+            None => window_mib_s,
+        };
+        self.smoothed_mib_s = Some(next);
+        Some(next)
+    }
+}
+
+struct AsyncFileHashWriter {
+    data_tx: Option<mpsc::SyncSender<(Vec<u8>, usize)>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+    writer_handle: Option<std::thread::JoinHandle<Result<(u64, String), String>>>,
+    part_path: PathBuf,
+}
+
+impl AsyncFileHashWriter {
+    fn spawn(
+        dest_part_path: &Path,
+        preallocate_len: Option<u64>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        if let Some(parent) = dest_part_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create updates directory: {e}"))?;
+        }
+
+        let file = std::fs::File::create(dest_part_path)
+            .map_err(|e| format!("Failed to create temporary download file: {e}"))?;
+        if let Some(len) = preallocate_len.filter(|&l| l > 0) {
+            let _ = file.set_len(len);
+        }
+
+        let (data_tx, data_rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(DOWNLOAD_POOL_BUFFERS);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DOWNLOAD_POOL_BUFFERS);
+        for _ in 0..DOWNLOAD_POOL_BUFFERS {
+            let _ = recycle_tx.send(vec![0u8; DOWNLOAD_READ_CHUNK_BYTES]);
+        }
+
+        let handle = std::thread::Builder::new()
+            .name("nexmux-update-writer".to_string())
+            .spawn(move || -> Result<(u64, String), String> {
+                let mut writer = BufWriter::with_capacity(DOWNLOAD_FILE_BUF_BYTES, file);
+                let mut hasher = Sha256::new();
+                let mut written_bytes: u64 = 0;
+
+                while let Ok((buf, len)) = data_rx.recv() {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        drop(writer);
+                        return Err("Update download cancelled by user.".to_string());
+                    }
+                    if len > 0 {
+                        let slice = &buf[..len];
+                        if let Err(e) = writer.write_all(slice) {
+                            drop(writer);
+                            return Err(format!("Failed to write temporary update file: {e}"));
+                        }
+                        hasher.update(slice);
+                        written_bytes = written_bytes.saturating_add(len as u64);
+                    }
+                    let _ = recycle_tx.send(buf);
+                }
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(writer);
+                    return Err("Update download cancelled by user.".to_string());
+                }
+
+                if let Err(e) = writer.flush() {
+                    drop(writer);
+                    return Err(format!("Failed to flush downloaded update file: {e}"));
+                }
+                let file = match writer.into_inner() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return Err(format!("Failed to finalize buffered update writer: {e}"));
+                    }
+                };
+                if preallocate_len.is_some_and(|expected| expected != written_bytes) {
+                    let _ = file.set_len(written_bytes);
+                }
+                if let Err(e) = file.sync_all() {
+                    drop(file);
+                    return Err(format!("Failed to flush downloaded update file: {e}"));
+                }
+                drop(file);
+
+                Ok((written_bytes, bytes_to_lower_hex(&hasher.finalize())))
+            });
+
+        let writer_handle = match handle {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = std::fs::remove_file(dest_part_path);
+                return Err(format!("Failed to spawn update writer thread: {e}"));
+            }
+        };
+
+        Ok(Self {
+            data_tx: Some(data_tx),
+            recycle_rx,
+            writer_handle: Some(writer_handle),
+            part_path: dest_part_path.to_path_buf(),
+        })
+    }
+
+    fn acquire_buffer(&self, cancel_flag: &AtomicBool) -> Result<Vec<u8>, String> {
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err("Update download cancelled by user.".to_string());
+            }
+            match self.recycle_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(buf) => return Ok(buf),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Update writer thread stopped unexpectedly.".to_string());
+                }
+            }
+        }
+    }
+
+    fn submit_buffer(&self, buf: Vec<u8>, len: usize) -> Result<(), String> {
+        let tx = self
+            .data_tx
+            .as_ref()
+            .ok_or_else(|| "Update writer channel is closed.".to_string())?;
+        tx.send((buf, len))
+            .map_err(|_| "Update writer thread stopped unexpectedly.".to_string())
+    }
+
+    fn abort_and_cleanup(mut self, err: String, cancel_flag: &AtomicBool) -> String {
+        drop(self.data_tx.take());
+        let writer_res = self.writer_handle.take().map(|h| h.join());
+        let _ = std::fs::remove_file(&self.part_path);
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            return "Update download cancelled by user.".to_string();
+        }
+        if err == "Update writer thread stopped unexpectedly."
+            || err == "Update writer channel is closed."
+        {
+            if let Some(Ok(Err(writer_err))) = writer_res {
+                return writer_err;
+            }
+        }
+        err
+    }
+
+    fn finish(mut self, expected_len: Option<u64>) -> Result<(u64, String), String> {
+        drop(self.data_tx.take());
+        let handle = self
+            .writer_handle
+            .take()
+            .ok_or_else(|| "Update writer handle is missing.".to_string())?;
+        let res = match handle.join() {
+            Ok(inner) => inner,
+            Err(_) => {
+                let _ = std::fs::remove_file(&self.part_path);
+                return Err("Update writer thread panicked unexpectedly.".to_string());
+            }
+        };
+        let (written_bytes, digest_hex) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&self.part_path);
+                return Err(e);
+            }
+        };
+        if let Some(exp) = expected_len {
+            if written_bytes < exp {
+                let _ = std::fs::remove_file(&self.part_path);
+                return Err(format!(
+                    "Incomplete update download: received {written_bytes} of {exp} bytes."
+                ));
+            }
+        }
+        Ok((written_bytes, digest_hex))
+    }
+}
+
+impl Drop for AsyncFileHashWriter {
+    fn drop(&mut self) {
+        drop(self.data_tx.take());
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+}
+
 fn emit_progress(app: &AppHandle, event: UpdateProgressEvent) {
     let _ = app.emit(UPDATE_PROGRESS_EVENT, event);
 }
@@ -633,9 +870,11 @@ mod win_imp {
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
         WINHTTP_DISABLE_REDIRECTS, WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_FLAG_SECURE,
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_FEATURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
+        WINHTTP_HTTP2_RECEIVE_WINDOW, WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_OPTION_ENABLE_FEATURE, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+        WINHTTP_OPTION_HTTP2_RECEIVE_WINDOW, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
+        WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
         WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
         WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
     };
@@ -720,6 +959,24 @@ mod win_imp {
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 (&redirect_never as *const u32).cast::<c_void>(),
                 std::mem::size_of::<u32>() as u32,
+            );
+            // Best-effort HTTP/2 with a larger stream receive window; older OS builds fall back to HTTP/1.1.
+            let enable_http2: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            let _ = WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                (&enable_http2 as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let h2_win = WINHTTP_HTTP2_RECEIVE_WINDOW {
+                ulStreamWindow: 4 * 1024 * 1024,
+                ulStreamWindowUpdateDelta: 2 * 1024 * 1024,
+            };
+            let _ = WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_HTTP2_RECEIVE_WINDOW,
+                (&h2_win as *const WINHTTP_HTTP2_RECEIVE_WINDOW).cast::<c_void>(),
+                std::mem::size_of::<WINHTTP_HTTP2_RECEIVE_WINDOW>() as u32,
             );
             WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, receive_timeout_ms);
         }
@@ -1294,7 +1551,7 @@ mod win_imp {
         initial_required_prefix: Option<&str>,
         dest_part_path: &Path,
         max_bytes: u64,
-        cancel_flag: &AtomicBool,
+        cancel_flag: &Arc<AtomicBool>,
         mut on_progress: F,
     ) -> Result<(u64, String), String>
     where
@@ -1308,81 +1565,88 @@ mod win_imp {
             }
         }
 
-        if let Some(parent) = dest_part_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create updates directory: {e}"))?;
-        }
+        let preallocate_len = content_len.filter(|&len| len > 0 && len <= max_bytes);
+        let writer =
+            AsyncFileHashWriter::spawn(dest_part_path, preallocate_len, Arc::clone(cancel_flag))?;
 
-        let mut file = std::fs::File::create(dest_part_path)
-            .map_err(|e| format!("Failed to create temporary download file: {e}"))?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut buf = match writer.acquire_buffer(cancel_flag.as_ref()) {
+            Ok(b) => b,
+            Err(e) => return Err(writer.abort_and_cleanup(e, cancel_flag.as_ref())),
+        };
+        let mut filled: usize = 0;
         let mut total_downloaded: u64 = 0;
         let started = Instant::now();
-        let mut last_emit = Instant::now();
+        let mut last_emit = started;
+        let mut last_flush = started;
+        let mut speed_meter = SpeedMeter::new();
 
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
-                drop(file);
-                let _ = std::fs::remove_file(dest_part_path);
-                return Err("Update download cancelled by user.".to_string());
+                return Err(writer.abort_and_cleanup(
+                    "Update download cancelled by user.".to_string(),
+                    cancel_flag.as_ref(),
+                ));
             }
 
             let mut bytes_read: u32 = 0;
+            let avail = buf.len() - filled;
             let ok = unsafe {
                 WinHttpReadData(
                     req.0,
-                    buf.as_mut_ptr().cast::<c_void>(),
-                    buf.len() as u32,
+                    buf[filled..].as_mut_ptr().cast::<c_void>(),
+                    avail as u32,
                     &mut bytes_read,
                 )
             };
             if ok == 0 {
                 let err = unsafe { GetLastError() };
-                drop(file);
-                let _ = std::fs::remove_file(dest_part_path);
-                return Err(format!("Failed while downloading update asset (error {err})."));
+                return Err(writer.abort_and_cleanup(
+                    format!("Failed while downloading update asset (error {err})."),
+                    cancel_flag.as_ref(),
+                ));
             }
             if bytes_read == 0 {
                 break;
             }
 
-            total_downloaded = total_downloaded.saturating_add(bytes_read as u64);
+            let n = bytes_read as usize;
+            filled += n;
+            total_downloaded = total_downloaded.saturating_add(n as u64);
             if total_downloaded > max_bytes {
-                drop(file);
-                let _ = std::fs::remove_file(dest_part_path);
-                return Err("Update asset exceeded maximum allowed download size.".to_string());
+                return Err(writer.abort_and_cleanup(
+                    "Update asset exceeded maximum allowed download size.".to_string(),
+                    cancel_flag.as_ref(),
+                ));
             }
 
-            let slice = &buf[..bytes_read as usize];
-            if let Err(e) = file.write_all(slice) {
-                drop(file);
-                let _ = std::fs::remove_file(dest_part_path);
-                return Err(format!("Failed to write temporary update file: {e}"));
+            if filled >= buf.len()
+                || (filled > 0 && last_flush.elapsed() >= Duration::from_millis(100))
+            {
+                if let Err(e) = writer.submit_buffer(buf, filled) {
+                    return Err(writer.abort_and_cleanup(e, cancel_flag.as_ref()));
+                }
+                buf = match writer.acquire_buffer(cancel_flag.as_ref()) {
+                    Ok(b) => b,
+                    Err(e) => return Err(writer.abort_and_cleanup(e, cancel_flag.as_ref())),
+                };
+                filled = 0;
+                last_flush = Instant::now();
             }
-            hasher.update(slice);
 
             if last_emit.elapsed() >= Duration::from_millis(100) {
-                let elapsed_s = started.elapsed().as_secs_f64();
-                let speed = if elapsed_s > 0.05 {
-                    Some((total_downloaded as f64 / (1024.0 * 1024.0)) / elapsed_s)
-                } else {
-                    None
-                };
+                let speed = speed_meter.record(started.elapsed(), total_downloaded);
                 on_progress(total_downloaded, content_len, speed);
                 last_emit = Instant::now();
             }
         }
 
-        if let Err(e) = file.flush().and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(dest_part_path);
-            return Err(format!("Failed to flush downloaded update file: {e}"));
+        if filled > 0 {
+            if let Err(e) = writer.submit_buffer(buf, filled) {
+                return Err(writer.abort_and_cleanup(e, cancel_flag.as_ref()));
+            }
         }
-        drop(file);
 
-        let digest_hex = bytes_to_lower_hex(&hasher.finalize());
-        Ok((total_downloaded, digest_hex))
+        writer.finish(content_len)
     }
 
     pub fn verify_authenticode(path: &Path) -> Result<AuthenticodeStatus, String> {
@@ -1498,7 +1762,7 @@ mod win_imp {
         _initial_required_prefix: Option<&str>,
         _dest_part_path: &Path,
         _max_bytes: u64,
-        _cancel_flag: &AtomicBool,
+        _cancel_flag: &Arc<AtomicBool>,
         _on_progress: F,
     ) -> Result<(u64, String), String>
     where
@@ -2321,5 +2585,147 @@ mod tests {
         assert!(!msg_plain.contains("rate limit"));
         assert!(msg_plain.contains("HTTP status 403"));
         assert!(msg_plain.contains("offline"));
+    }
+
+    #[test]
+    fn speed_meter_uses_sliding_window_and_drops_initial_burst() {
+        let mib = 1024u64 * 1024u64;
+        let mut meter = SpeedMeter::new();
+
+        // Warmup window suppresses premature spikes.
+        assert!(meter.record(Duration::from_millis(100), 10 * mib).is_none());
+
+        // Simulated initial burst (20 MiB in 0.5 s) followed by steady 5 MiB/s.
+        let mut total = 20 * mib;
+        let burst = meter
+            .record(Duration::from_millis(500), total)
+            .expect("after warmup speed should be reported");
+        assert!(burst > 20.0, "expected initial burst > 20 MiB/s, got {burst}");
+
+        let mut last = burst;
+        for step in 1..=20 {
+            let t = Duration::from_millis(500 + step * 250);
+            total += (5 * mib) / 4; // 1.25 MiB per 0.25 s = 5 MiB/s
+            last = meter.record(t, total).expect("speed should remain Some");
+        }
+        assert!(
+            (last - 5.0).abs() < 0.3,
+            "expected convergence near 5.0 MiB/s, got {last}"
+        );
+
+        // Drop to 2 MiB/s.
+        for step in 1..=20 {
+            let t = Duration::from_millis(5500 + step * 250);
+            total += (2 * mib) / 4;
+            last = meter.record(t, total).expect("speed should remain Some");
+        }
+        assert!(
+            (last - 2.0).abs() < 0.3,
+            "expected convergence near 2.0 MiB/s, got {last}"
+        );
+
+        // Rise to 10 MiB/s.
+        for step in 1..=20 {
+            let t = Duration::from_millis(10500 + step * 250);
+            total += (10 * mib) / 4;
+            last = meter.record(t, total).expect("speed should remain Some");
+        }
+        assert!(
+            (last - 10.0).abs() < 0.3,
+            "expected convergence near 10.0 MiB/s, got {last}"
+        );
+    }
+
+    #[test]
+    fn async_file_hash_writer_streams_preallocates_and_hashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexmux-updater-test-{}-{}",
+            std::process::id(),
+            current_unix_seconds()
+        ));
+        let path = dir.join("stream.part");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total_expected: u64 = 600 * 1024;
+        let writer = AsyncFileHashWriter::spawn(&path, Some(total_expected), cancel)
+            .expect("spawn should succeed");
+
+        let chunk_sizes = [200 * 1024usize, 250 * 1024usize, 150 * 1024usize];
+        let mut seed: u8 = 0x3A;
+        for sz in chunk_sizes {
+            let mut buf = writer
+                .acquire_buffer(&AtomicBool::new(false))
+                .expect("acquire buffer");
+            for b in buf[..sz].iter_mut() {
+                *b = seed;
+                seed = seed.wrapping_add(17);
+            }
+            writer.submit_buffer(buf, sz).expect("submit buffer");
+        }
+
+        let (written, digest) = writer
+            .finish(Some(total_expected))
+            .expect("finish should succeed");
+        assert_eq!(written, total_expected);
+        let meta = std::fs::metadata(&path).expect("output file should exist");
+        assert_eq!(meta.len(), total_expected);
+        let verify_digest = compute_file_sha256(&path).expect("re-hash should succeed");
+        assert_eq!(digest, verify_digest);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_file_hash_writer_rejects_truncated_download_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexmux-updater-trunc-{}-{}",
+            std::process::id(),
+            current_unix_seconds()
+        ));
+        let path = dir.join("truncated.part");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let writer =
+            AsyncFileHashWriter::spawn(&path, Some(100_000), Arc::clone(&cancel))
+                .expect("spawn should succeed");
+
+        let mut buf = writer
+            .acquire_buffer(cancel.as_ref())
+            .expect("acquire buffer");
+        buf[..10_000].fill(0x55);
+        writer.submit_buffer(buf, 10_000).expect("submit buffer");
+
+        let err = writer
+            .finish(Some(100_000))
+            .expect_err("truncated download must fail");
+        assert!(
+            err.contains("Incomplete update download"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "truncated .part file must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_file_hash_writer_cleans_up_on_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexmux-updater-cancel-{}-{}",
+            std::process::id(),
+            current_unix_seconds()
+        ));
+        let path = dir.join("cancelled.part");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let writer =
+            AsyncFileHashWriter::spawn(&path, Some(64_000), Arc::clone(&cancel))
+                .expect("spawn should succeed");
+
+        cancel.store(true, Ordering::SeqCst);
+        let msg = writer.abort_and_cleanup(
+            "Update download cancelled by user.".to_string(),
+            cancel.as_ref(),
+        );
+        assert!(msg.contains("cancelled"), "unexpected message: {msg}");
+        assert!(!path.exists(), "cancelled .part file must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

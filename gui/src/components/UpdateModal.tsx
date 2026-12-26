@@ -236,7 +236,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     </span>
                   )}
                   {progress?.speed_mb_s != null && progress.speed_mb_s > 0 && (
-                    <span>{progress.speed_mb_s.toFixed(1)} MB/s</span>
+                    <span>{progress.speed_mb_s.toFixed(1)} MiB/s</span>
                   )}
                 </div>
               </div>

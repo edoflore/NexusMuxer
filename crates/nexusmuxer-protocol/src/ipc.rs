@@ -657,7 +657,7 @@ mod tests {
             id: "req-1".into(),
             result: IpcResult::Pong {
                 protocol_version: "1.11.0".into(),
-                daemon_version: "1.5.2".into(),
+                daemon_version: "1.5.3".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };

@@ -3322,6 +3322,16 @@
               "type": "number",
               "format": "float"
             },
+            "telemetry": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NodeTelemetry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "throughput_mb_s": {
               "type": [
                 "number",
@@ -3641,6 +3651,13 @@
         "total_nodes"
       ],
       "properties": {
+        "active_node_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
         "completed_nodes": {
           "type": "integer",
           "format": "uint",
@@ -3720,6 +3737,16 @@
         },
         "status": {
           "$ref": "#/definitions/JobQueueStatus"
+        },
+        "telemetry": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NodeTelemetry"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "throughput_mb_s": {
           "default": null,
@@ -4058,6 +4085,90 @@
         "cpu_io",
         "gpu"
       ]
+    },
+    "NodeTelemetry": {
+      "description": "Optional detailed live metrics emitted alongside `JobEvent::NodeProgress` (populated primarily by video encoders such as FFmpeg, NVEncC64, QSVEncC64, VCEEncC64, and vspipe).",
+      "type": "object",
+      "properties": {
+        "bitrate_kbps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "current_frame": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "est_output_size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "fps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "output_size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "processed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "quality": {
+          "description": "Quantizer / quality readout reported by the encoder (e.g. FFmpeg `q=28.0`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "speed": {
+          "description": "Realtime speed multiplier (e.g. `0.59` for `0.59x`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "total_frames": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "total_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
     },
     "PresetApplyResult": {
       "description": "Result of applying a Smart Preset to actual media files.",
@@ -4441,11 +4552,29 @@
       ]
     },
     "TargetSubtitleFormat": {
-      "type": "string",
-      "enum": [
-        "srt",
-        "ass",
-        "web_vtt"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "srt",
+            "ass",
+            "web_vtt"
+          ]
+        },
+        {
+          "description": "Blu-ray PGS picture-based subtitle (`.sup`).",
+          "type": "string",
+          "enum": [
+            "sup"
+          ]
+        },
+        {
+          "description": "DVD VobSub picture-based subtitle (`.sub` + `.idx`).",
+          "type": "string",
+          "enum": [
+            "vob_sub"
+          ]
+        }
       ]
     },
     "TargetVideoCodec": {

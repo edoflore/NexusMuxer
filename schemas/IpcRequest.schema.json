@@ -420,6 +420,17 @@
             "preset_id"
           ],
           "properties": {
+            "cleanup_policy": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CleanupPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "inputs": {
               "type": "array",
               "items": {
@@ -524,6 +535,17 @@
             "preset_id"
           ],
           "properties": {
+            "cleanup_policy": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CleanupPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "enable_streaming_pipe": {
               "default": null,
               "type": [
@@ -2551,11 +2573,29 @@
       ]
     },
     "TargetSubtitleFormat": {
-      "type": "string",
-      "enum": [
-        "srt",
-        "ass",
-        "web_vtt"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "srt",
+            "ass",
+            "web_vtt"
+          ]
+        },
+        {
+          "description": "Blu-ray PGS picture-based subtitle (`.sup`).",
+          "type": "string",
+          "enum": [
+            "sup"
+          ]
+        },
+        {
+          "description": "DVD VobSub picture-based subtitle (`.sub` + `.idx`).",
+          "type": "string",
+          "enum": [
+            "vob_sub"
+          ]
+        }
       ]
     },
     "TargetVideoCodec": {

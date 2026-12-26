@@ -1669,9 +1669,10 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
-/* Queue table: Output column dictates collapsed row height; long errors collapse to 1 line */
+/* Queue table: flush header to right edge; Output column dictates collapsed row height */
 .queue-table-scroll {
-  scrollbar-gutter: stable;
+  overflow-x: auto;
+  overflow-y: auto;
 }
 
 .queue-table {
@@ -1769,6 +1770,202 @@ textarea:disabled {
   background: rgba(220, 68, 68, 0.08);
   border: 1px solid rgba(220, 68, 68, 0.28);
   margin-top: 2px;
+}
+
+.queue-detail-row > td {
+  padding: 8px 12px 10px 12px !important;
+  background: var(--bg-detail-row);
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: none;
+}
+
+.queue-detail-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-blue);
+  border-radius: 3px;
+}
+
+.queue-detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.queue-detail-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.queue-detail-node-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.queue-detail-elapsed {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.queue-adv-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.queue-adv-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.queue-adv-progress-label {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.queue-detail-timecode {
+  color: var(--text-secondary);
+}
+
+.queue-adv-pct {
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.queue-adv-progress-track {
+  width: 100%;
+  height: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.queue-adv-progress-fill {
+  height: 100%;
+  transition: width 220ms ease;
+  position: relative;
+}
+
+.queue-adv-progress-fill.is-running {
+  background-image: linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.16) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.16) 50%,
+    rgba(255, 255, 255, 0.16) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 24px 24px;
+  animation: nexus-queue-stripes 1.1s linear infinite;
+}
+
+@keyframes nexus-queue-stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 24px 0;
+  }
+}
+
+.queue-overall-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.queue-overall-mini-track {
+  flex: 1;
+  max-width: 240px;
+  height: 5px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.queue-overall-mini-fill {
+  height: 100%;
+  background: var(--accent-green);
+  transition: width 220ms ease;
+}
+
+.queue-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.queue-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+}
+
+.queue-kpi-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.queue-kpi-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.queue-sparklines-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.queue-sparkline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+}
+
+.queue-sparkline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.queue-sparkline-svg {
+  width: 100%;
+  height: 42px;
+  display: block;
 }
 
 .mi-section-title {

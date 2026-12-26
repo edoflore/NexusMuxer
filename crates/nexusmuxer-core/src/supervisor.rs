@@ -1,4 +1,4 @@
-use nexusmuxer_protocol::{JobEvent, LogLevel, ToolKind};
+use nexusmuxer_protocol::{JobEvent, LogLevel, NodeTelemetry, ToolKind};
 use nexusmuxer_win32::{
     disable_process_power_throttling, set_process_priority, ProcessPriority, Win32JobObject,
 };
@@ -220,6 +220,7 @@ pub async fn run_supervised(
         percent: 100.0,
         throughput_mb_s: None,
         eta_seconds: Some(0),
+        telemetry: None,
     });
 
     Ok(SupervisedResult {
@@ -461,6 +462,7 @@ pub async fn run_supervised_pipe(
             percent: 100.0,
             throughput_mb_s: None,
             eta_seconds: Some(0),
+            telemetry: None,
         });
 
         return Ok(SupervisedResult {
@@ -711,6 +713,7 @@ pub async fn run_supervised_pipe(
         percent: 100.0,
         throughput_mb_s: None,
         eta_seconds: Some(0),
+        telemetry: None,
     });
 
     Ok(SupervisedResult {
@@ -787,7 +790,12 @@ impl ProgressThrottle {
     }
 
     /// Returns `Some((throughput_mb_s, eta_seconds))` if the update should be emitted over IPC.
-    fn should_emit(&mut self, percent: f32) -> Option<(Option<f32>, Option<u64>)> {
+    fn should_emit(
+        &mut self,
+        percent: f32,
+        has_telemetry: bool,
+        parsed_eta_seconds: Option<u64>,
+    ) -> Option<(Option<f32>, Option<u64>)> {
         let clamped = percent.clamp(0.0, 100.0);
         if self.last_percent >= 0.0 && clamped < self.last_percent {
             return None;
@@ -796,11 +804,13 @@ impl ProgressThrottle {
         let elapsed_since_emit = now.duration_since(self.last_emit);
         let enough_time = elapsed_since_emit.as_millis() >= 250;
         let enough_delta = (clamped - self.last_percent) >= 1.0;
+        let enough_telemetry_time = has_telemetry && elapsed_since_emit.as_millis() >= 1000;
 
         if self.last_percent < 0.0
             || clamped >= 100.0
             || (enough_time && clamped > self.last_percent)
             || enough_delta
+            || enough_telemetry_time
         {
             let throughput_mb_s = self.pipe_bytes.as_ref().and_then(|counter| {
                 let cur_bytes = counter.load(Ordering::Relaxed);
@@ -816,12 +826,14 @@ impl ProgressThrottle {
 
             self.last_emit = now;
             self.last_percent = clamped;
-            let eta = if clamped > 0.5 && clamped < 100.0 {
+            let eta = if clamped >= 100.0 {
+                Some(0)
+            } else if parsed_eta_seconds.is_some() {
+                parsed_eta_seconds
+            } else if clamped > 0.5 {
                 let elapsed = now.duration_since(self.start).as_secs_f64();
                 let remaining = elapsed * ((100.0 - clamped as f64) / clamped as f64);
                 Some(remaining.round() as u64)
-            } else if clamped >= 100.0 {
-                Some(0)
             } else {
                 None
             };
@@ -936,18 +948,21 @@ fn handle_line(
     tail_buf: &Arc<Mutex<VecDeque<String>>>,
     progress_state: &Arc<Mutex<ProgressThrottle>>,
 ) {
-    if let Some(pct) = parse_progress_percent(tool, line, duration_hint_ms) {
+    if let Some(parsed) = parse_progress_metrics(tool, line, duration_hint_ms) {
+        let has_telemetry = !parsed.telemetry.is_empty();
         let emit = {
             let mut guard = progress_state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.should_emit(pct)
+            guard.should_emit(parsed.percent, has_telemetry, parsed.parsed_eta_seconds)
         };
         if let Some((throughput_mb_s, eta_seconds)) = emit {
+            let telemetry = has_telemetry.then_some(parsed.telemetry);
             let _ = event_tx.send(JobEvent::NodeProgress {
                 job_id: job_id.to_string(),
                 node_id: node_id.to_string(),
-                percent: pct.clamp(0.0, 100.0),
+                percent: parsed.percent.clamp(0.0, 100.0),
                 throughput_mb_s,
                 eta_seconds,
+                telemetry,
             });
         }
         return;
@@ -988,65 +1003,93 @@ fn handle_line(
     });
 }
 
+/// Structured progress and live telemetry parsed from a tool's stdout/stderr line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedProgress {
+    pub percent: f32,
+    pub telemetry: NodeTelemetry,
+    pub parsed_eta_seconds: Option<u64>,
+}
+
 /// Extracts progress percentage (0.0..=100.0) from individual tool text output.
 pub fn parse_progress_percent(
     tool: ToolKind,
     line: &str,
     duration_hint_ms: Option<u64>,
 ) -> Option<f32> {
+    parse_progress_metrics(tool, line, duration_hint_ms).map(|p| p.percent)
+}
+
+/// Extracts progress percentage and rich live metrics (FPS, speed, frames, bitrate,
+/// output size, estimated size, timecode, quality, ETA) from individual tool text output.
+pub fn parse_progress_metrics(
+    tool: ToolKind,
+    line: &str,
+    duration_hint_ms: Option<u64>,
+) -> Option<ParsedProgress> {
     match tool {
         ToolKind::MkvMerge | ToolKind::MkvExtract => {
             let idx = line.find("Progress:")?;
             let after = line[idx + "Progress:".len()..].trim();
             let pct_str = after.strip_suffix('%')?.trim();
-            pct_str.parse::<f32>().ok()
+            let percent = pct_str.parse::<f32>().ok()?;
+            Some(ParsedProgress {
+                percent,
+                telemetry: NodeTelemetry::default(),
+                parsed_eta_seconds: None,
+            })
         }
-        ToolKind::Ffmpeg => {
-            let total_ms = duration_hint_ms? as f64;
-            if total_ms <= 0.0 {
-                return None;
-            }
-            if let Some(rest) = line.strip_prefix("out_time_us=") {
-                let us = rest.trim().parse::<f64>().ok()?;
-                return Some(((us / 1000.0) / total_ms * 100.0) as f32);
-            }
-            let idx = line.find("time=")?;
-            let after = &line[idx + 5..];
-            let token = after.split_whitespace().next()?;
-            let current_ms = parse_hms_to_ms(token)?;
-            Some((current_ms / total_ms * 100.0) as f32)
-        }
+        ToolKind::Ffmpeg => parse_ffmpeg_progress(line, duration_hint_ms),
         ToolKind::Mp4Box => {
             let start = line.rfind('(')?;
             let end = line[start..].find("/100)")?;
             let num_str = line[start + 1..start + end].trim();
-            num_str.parse::<f32>().ok()
+            let percent = num_str.parse::<f32>().ok()?;
+            Some(ParsedProgress {
+                percent,
+                telemetry: NodeTelemetry::default(),
+                parsed_eta_seconds: None,
+            })
         }
         ToolKind::TsMuxer => {
             let idx = line.find("% complete")?;
             let before = line[..idx].trim();
             let token = before.split_whitespace().last()?;
-            token.parse::<f32>().ok()
+            let percent = token.parse::<f32>().ok()?;
+            Some(ParsedProgress {
+                percent,
+                telemetry: NodeTelemetry::default(),
+                parsed_eta_seconds: None,
+            })
         }
-        ToolKind::NvEncC | ToolKind::QsvEncC | ToolKind::VceEncC => {
-            let open = line.find('[')?;
-            let close = line[open..].find("%]")?;
-            let num_str = line[open + 1..open + close].trim();
-            num_str.parse::<f32>().ok()
-        }
+        ToolKind::NvEncC | ToolKind::QsvEncC | ToolKind::VceEncC => parse_rigaya_progress(line),
         ToolKind::VsPipe => {
             // Format: "Frame: 1234/172800 (42.50 fps)"
             let idx = line.find("Frame:")?;
             let after = line[idx + "Frame:".len()..].trim();
             let ratio = after.split_whitespace().next()?;
             let (cur, tot) = ratio.split_once('/')?;
-            let cur_f = cur.trim().parse::<f64>().ok()?;
-            let tot_f = tot.trim().parse::<f64>().ok()?;
-            if tot_f > 0.0 {
-                Some(((cur_f / tot_f) * 100.0).clamp(0.0, 100.0) as f32)
-            } else {
-                None
+            let cur_u = cur.trim().parse::<u64>().ok()?;
+            let tot_u = tot.trim().parse::<u64>().ok()?;
+            if tot_u == 0 {
+                return None;
             }
+            let percent = ((cur_u as f64 / tot_u as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            let fps = line
+                .find('(')
+                .and_then(|o| line[o + 1..].find("fps").map(|c| &line[o + 1..o + 1 + c]))
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            Some(ParsedProgress {
+                percent,
+                telemetry: NodeTelemetry {
+                    fps,
+                    current_frame: Some(cur_u),
+                    total_frames: Some(tot_u),
+                    ..Default::default()
+                },
+                parsed_eta_seconds: None,
+            })
         }
         ToolKind::DoviTool | ToolKind::Hdr10PlusTool | ToolKind::SubtitleEdit => {
             let pct_idx = line.find('%')?;
@@ -1058,11 +1101,206 @@ pub fn parse_progress_percent(
                 None
             } else {
                 let v = token.parse::<f32>().ok()?;
-                (0.0..=100.0).contains(&v).then_some(v)
+                (0.0..=100.0).contains(&v).then_some(ParsedProgress {
+                    percent: v,
+                    telemetry: NodeTelemetry::default(),
+                    parsed_eta_seconds: None,
+                })
             }
         }
         _ => None,
     }
+}
+
+fn extract_kv_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let idx = line.find(key)?;
+    if idx > 0 {
+        let prev = line.as_bytes()[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let after = line[idx + key.len()..].trim_start();
+    after.split_whitespace().next()
+}
+
+fn parse_ffmpeg_size_bytes(token: &str) -> Option<u64> {
+    let lower = token.to_ascii_lowercase();
+    let (num_str, mult): (&str, f64) = if let Some(s) = lower.strip_suffix("gib") {
+        (s, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(s) = lower.strip_suffix("gb") {
+        (s, 1000.0 * 1000.0 * 1000.0)
+    } else if let Some(s) = lower.strip_suffix("mib") {
+        (s, 1024.0 * 1024.0)
+    } else if let Some(s) = lower.strip_suffix("mb") {
+        (s, 1000.0 * 1000.0)
+    } else if let Some(s) = lower.strip_suffix("kib") {
+        (s, 1024.0)
+    } else if let Some(s) = lower.strip_suffix("kb") {
+        (s, 1000.0)
+    } else if let Some(s) = lower.strip_suffix('b') {
+        (s, 1.0)
+    } else {
+        return None;
+    };
+    let val = num_str.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some((val * mult).round() as u64)
+}
+
+fn parse_ffmpeg_bitrate_kbps(token: &str) -> Option<f32> {
+    let lower = token.to_ascii_lowercase();
+    let (num_str, mult): (&str, f64) = if let Some(s) = lower.strip_suffix("mbits/s") {
+        (s, 1000.0)
+    } else if let Some(s) = lower.strip_suffix("kbits/s") {
+        (s, 1.0)
+    } else if let Some(s) = lower.strip_suffix("bits/s") {
+        (s, 0.001)
+    } else {
+        return None;
+    };
+    let val = num_str.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val > 0.0).then_some((val * mult) as f32)
+}
+
+fn parse_ffmpeg_progress(line: &str, duration_hint_ms: Option<u64>) -> Option<ParsedProgress> {
+    let total_ms = duration_hint_ms.filter(|&d| d > 0)?;
+
+    if let Some(rest) = line.strip_prefix("out_time_us=") {
+        let us = rest.trim().parse::<f64>().ok()?;
+        let cur_ms = (us / 1000.0).max(0.0);
+        let percent = (cur_ms / total_ms as f64 * 100.0).clamp(0.0, 100.0) as f32;
+        return Some(ParsedProgress {
+            percent,
+            telemetry: NodeTelemetry {
+                processed_ms: Some(cur_ms.round() as u64),
+                total_ms: Some(total_ms),
+                ..Default::default()
+            },
+            parsed_eta_seconds: None,
+        });
+    }
+
+    let time_tok = extract_kv_token(line, "time=")?;
+    let current_ms = parse_hms_to_ms(time_tok)?;
+    let percent = (current_ms / total_ms as f64 * 100.0) as f32;
+    let clamped_pct = percent.clamp(0.0, 100.0);
+
+    let current_frame = extract_kv_token(line, "frame=").and_then(|s| s.parse::<u64>().ok());
+    let fps = extract_kv_token(line, "fps=")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let quality = extract_kv_token(line, "q=")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let output_size_bytes = extract_kv_token(line, "size=")
+        .or_else(|| extract_kv_token(line, "Lsize="))
+        .and_then(parse_ffmpeg_size_bytes);
+    let bitrate_kbps = extract_kv_token(line, "bitrate=").and_then(parse_ffmpeg_bitrate_kbps);
+    let speed = extract_kv_token(line, "speed=")
+        .and_then(|s| s.strip_suffix('x'))
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let est_output_size_bytes = match output_size_bytes {
+        Some(bytes) if bytes > 0 && clamped_pct > 0.5 => {
+            Some((bytes as f64 / (clamped_pct as f64 / 100.0)).round() as u64)
+        }
+        _ => None,
+    };
+    let total_frames = match current_frame {
+        Some(frames) if frames > 0 && clamped_pct > 0.5 => {
+            Some((frames as f64 / (clamped_pct as f64 / 100.0)).round() as u64)
+        }
+        _ => None,
+    };
+
+    Some(ParsedProgress {
+        percent,
+        telemetry: NodeTelemetry {
+            fps,
+            speed,
+            current_frame,
+            total_frames,
+            bitrate_kbps,
+            output_size_bytes,
+            est_output_size_bytes,
+            processed_ms: Some(current_ms.round() as u64),
+            total_ms: Some(total_ms),
+            quality,
+        },
+        parsed_eta_seconds: None,
+    })
+}
+
+fn parse_rigaya_progress(line: &str) -> Option<ParsedProgress> {
+    let open = line.find('[')?;
+    let close = line[open..].find("%]")?;
+    let percent = line[open + 1..open + close].trim().parse::<f32>().ok()?;
+    let rest = &line[open + close + 2..];
+
+    let current_frame = rest.find(" frames:").and_then(|idx| {
+        rest[..idx]
+            .split_whitespace()
+            .last()
+            .and_then(|tok| tok.parse::<u64>().ok())
+    });
+    let total_frames = match current_frame {
+        Some(frames) if frames > 0 && percent > 0.5 => {
+            Some((frames as f64 / (percent as f64 / 100.0)).round() as u64)
+        }
+        _ => None,
+    };
+
+    let fps = rest.find(" fps").and_then(|idx| {
+        rest[..idx]
+            .split_whitespace()
+            .last()
+            .and_then(|tok| tok.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    });
+
+    let bitrate_kbps = rest.find(" kb/s").and_then(|idx| {
+        rest[..idx]
+            .split_whitespace()
+            .last()
+            .and_then(|tok| tok.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    });
+
+    let parsed_eta_seconds = rest.find("remain ").and_then(|idx| {
+        let tok = rest[idx + 7..].split([',', ' ']).next()?.trim();
+        let ms = parse_hms_to_ms(tok)?;
+        Some((ms / 1000.0).round() as u64)
+    });
+
+    let est_output_size_bytes = rest.find("est out size ").and_then(|idx| {
+        let tok = rest[idx + 13..].split([',', ' ']).next()?.trim();
+        let lower = tok.to_ascii_lowercase();
+        let (num_str, mult): (&str, f64) = if let Some(s) = lower.strip_suffix("gb") {
+            (s, 1024.0 * 1024.0 * 1024.0)
+        } else if let Some(s) = lower.strip_suffix("mb") {
+            (s, 1024.0 * 1024.0)
+        } else if let Some(s) = lower.strip_suffix("kb") {
+            (s, 1024.0)
+        } else {
+            return None;
+        };
+        let val = num_str.trim().parse::<f64>().ok()?;
+        (val.is_finite() && val > 0.0).then_some((val * mult).round() as u64)
+    });
+
+    Some(ParsedProgress {
+        percent,
+        telemetry: NodeTelemetry {
+            fps,
+            current_frame,
+            total_frames,
+            bitrate_kbps,
+            est_output_size_bytes,
+            ..Default::default()
+        },
+        parsed_eta_seconds,
+    })
 }
 
 fn parse_hms_to_ms(token: &str) -> Option<f64> {
@@ -1167,5 +1405,50 @@ mod tests {
         assert!(enriched.contains(&raw));
         assert!(enriched.contains("NVEncC64"));
         assert_eq!(enrich_failure_tail(ToolKind::NvEncC, raw.clone()), raw);
+    }
+
+    #[test]
+    fn parses_rich_ffmpeg_rigaya_and_vspipe_telemetry() {
+        let ff = parse_progress_metrics(
+            ToolKind::Ffmpeg,
+            "frame= 12450 fps= 14.2 q=28.0 size=  145920kB time=00:08:39.20 bitrate=2302.1kbits/s speed=0.59x",
+            Some(6_130_000),
+        )
+        .expect("ffmpeg metrics");
+        assert!((ff.percent - 8.4698).abs() < 0.05);
+        assert_eq!(ff.telemetry.current_frame, Some(12450));
+        assert_eq!(ff.telemetry.fps, Some(14.2));
+        assert_eq!(ff.telemetry.quality, Some(28.0));
+        assert_eq!(ff.telemetry.speed, Some(0.59));
+        assert_eq!(ff.telemetry.bitrate_kbps, Some(2302.1));
+        assert_eq!(ff.telemetry.output_size_bytes, Some(145_920_000));
+        assert!(ff.telemetry.est_output_size_bytes.unwrap_or(0) > 1_000_000_000);
+        assert!(ff.telemetry.total_frames.unwrap_or(0) > 100_000);
+        assert_eq!(ff.telemetry.processed_ms, Some(519_200));
+        assert_eq!(ff.telemetry.total_ms, Some(6_130_000));
+
+        let nv = parse_progress_metrics(
+            ToolKind::NvEncC,
+            "[63.4%] 45120 frames: 210.45 fps, 14820 kb/s, remain 0:04:12, est out size 4120.5MB",
+            None,
+        )
+        .expect("nvencc metrics");
+        assert_eq!(nv.percent, 63.4);
+        assert_eq!(nv.telemetry.current_frame, Some(45120));
+        assert_eq!(nv.telemetry.fps, Some(210.45));
+        assert_eq!(nv.telemetry.bitrate_kbps, Some(14820.0));
+        assert_eq!(nv.parsed_eta_seconds, Some(252));
+        assert!(nv.telemetry.est_output_size_bytes.unwrap_or(0) > 4_000_000_000);
+
+        let vs = parse_progress_metrics(
+            ToolKind::VsPipe,
+            "Frame: 500/2000 (42.50 fps)",
+            None,
+        )
+        .expect("vspipe metrics");
+        assert_eq!(vs.percent, 25.0);
+        assert_eq!(vs.telemetry.current_frame, Some(500));
+        assert_eq!(vs.telemetry.total_frames, Some(2000));
+        assert_eq!(vs.telemetry.fps, Some(42.5));
     }
 }

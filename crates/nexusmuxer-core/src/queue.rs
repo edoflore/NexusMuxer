@@ -332,6 +332,8 @@ impl JobManager {
             elapsed_ms: None,
             eta_seconds: None,
             throughput_mb_s: None,
+            active_node_percent: None,
+            telemetry: None,
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -497,6 +499,7 @@ impl JobManager {
         extensions: Option<&[String]>,
         preferred_languages: Vec<String>,
         scratch_dir: Option<PathBuf>,
+        cleanup_policy: Option<nexusmuxer_protocol::CleanupPolicy>,
         max_parallel_cpu: Option<usize>,
         max_parallel_gpu: Option<usize>,
         enable_streaming_pipe: Option<bool>,
@@ -554,6 +557,7 @@ impl JobManager {
                     output_path: item.suggested_output_path,
                     preferred_languages: preferred_languages.clone(),
                     scratch_dir: scratch_dir.clone(),
+                    cleanup_policy,
                     preferred_gpu_backend,
                     hardware: hardware_opt.clone(),
                 },
@@ -636,6 +640,8 @@ async fn update_summary_from_event(
             entry.summary.progress_percent = 0.0;
             entry.summary.eta_seconds = None;
             entry.summary.throughput_mb_s = None;
+            entry.summary.active_node_percent = Some(0.0);
+            entry.summary.telemetry = None;
             entry.node_percents.clear();
             entry.active_node_etas.clear();
             entry.completed_node_ids.clear();
@@ -649,6 +655,8 @@ async fn update_summary_from_event(
         }
         JobEvent::NodeStarted { node_id, label, .. } => {
             entry.summary.current_node = Some(label.clone());
+            entry.summary.active_node_percent = Some(0.0);
+            entry.summary.telemetry = None;
             entry.node_percents.entry(node_id.clone()).or_insert(0.0);
         }
         JobEvent::NodeProgress {
@@ -656,17 +664,22 @@ async fn update_summary_from_event(
             percent,
             throughput_mb_s,
             eta_seconds,
+            telemetry,
             ..
         } => {
             if !entry.completed_node_ids.contains(node_id) {
                 let clamped = percent.clamp(0.0, 100.0);
                 let slot = entry.node_percents.entry(node_id.clone()).or_insert(0.0);
                 *slot = (*slot).max(clamped);
+                entry.summary.active_node_percent = Some(clamped);
                 if let Some(eta) = eta_seconds {
                     entry.active_node_etas.insert(node_id.clone(), *eta);
                 }
                 if throughput_mb_s.is_some() {
                     entry.summary.throughput_mb_s = *throughput_mb_s;
+                }
+                if telemetry.is_some() {
+                    entry.summary.telemetry = telemetry.clone();
                 }
                 recompute_overall_progress(entry);
             }
@@ -701,6 +714,8 @@ async fn update_summary_from_event(
             entry.summary.current_node = None;
             entry.summary.eta_seconds = None;
             entry.summary.throughput_mb_s = None;
+            entry.summary.active_node_percent = None;
+            entry.summary.telemetry = None;
             entry.active_node_etas.clear();
             let finished_ms = now_unix_ms();
             entry.summary.finished_at_unix_ms = Some(finished_ms);
@@ -855,6 +870,8 @@ mod tests {
                 elapsed_ms: None,
                 eta_seconds: None,
                 throughput_mb_s: None,
+                active_node_percent: None,
+                telemetry: None,
             },
             node_percents: HashMap::new(),
             active_node_etas: HashMap::new(),
@@ -883,6 +900,7 @@ mod tests {
                 percent: 75.0,
                 throughput_mb_s: None,
                 eta_seconds: Some(10),
+                telemetry: None,
             },
             JobEvent::NodeProgress {
                 job_id: "j_mono".into(),
@@ -890,6 +908,7 @@ mod tests {
                 percent: 10.0,
                 throughput_mb_s: None,
                 eta_seconds: Some(30),
+                telemetry: None,
             },
             // Regression on n1 must not decrease overall progress or n1's progress
             JobEvent::NodeProgress {
@@ -898,6 +917,7 @@ mod tests {
                 percent: 60.0,
                 throughput_mb_s: None,
                 eta_seconds: Some(12),
+                telemetry: None,
             },
             JobEvent::NodeCompleted {
                 job_id: "j_mono".into(),
@@ -915,6 +935,7 @@ mod tests {
                 percent: 50.0,
                 throughput_mb_s: None,
                 eta_seconds: Some(5),
+                telemetry: None,
             },
         ];
 

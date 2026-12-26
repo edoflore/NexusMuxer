@@ -1,6 +1,7 @@
 use crate::dag::{DagExecutionPlan, ExecutableNode, PipeProducerSpec};
 use crate::scratch::{
-    normalize_path_key, resolve_unique_dir_path, resolve_unique_file_path, ScratchManager,
+    normalize_path_key, resolve_effective_scratch_root, resolve_unique_dir_path,
+    resolve_unique_file_path, ScratchManager,
 };
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, DemuxSidecarKind,
@@ -434,10 +435,7 @@ impl JobPlanner {
         tool_paths: &HashMap<ToolKind, PathBuf>,
         options: &PlannerOptions,
     ) -> Result<PlannedJob, PlanError> {
-        let scratch_root = spec
-            .scratch_dir
-            .clone()
-            .unwrap_or_else(|| options.default_scratch_root.clone());
+        let scratch_root = resolve_effective_scratch_root(spec, &options.default_scratch_root);
         let job_id = if spec.job_id.trim().is_empty() {
             ScratchManager::generate_job_id()
         } else {
@@ -644,10 +642,21 @@ impl JobPlanner {
 
         builder.coalesce_demux_nodes();
 
+        let demux_output_dir = match &spec.output {
+            JobOutputMode::Demux { output_dir, .. } => Some(output_dir.clone()),
+            _ => None,
+        };
+        let bluray_folder_output = match &spec.output {
+            JobOutputMode::Bluray { as_iso: false, .. } => final_output_path.clone(),
+            _ => None,
+        };
+
         let dag = DagExecutionPlan {
             job_id,
             scratch_root,
             final_output_path,
+            demux_output_dir,
+            bluray_folder_output,
             cleanup_policy: spec.cleanup_policy,
             max_parallel_cpu: options.max_parallel_cpu.max(1),
             max_parallel_gpu: options.max_parallel_gpu.max(1),
@@ -5227,10 +5236,14 @@ impl<'a> PlanBuilder<'a> {
             TargetSubtitleFormat::Srt => ("srt", "SubRip", "S_TEXT/UTF8".to_string()),
             TargetSubtitleFormat::Ass => ("ass", "AdvancedSubStationAlpha", "S_TEXT/ASS".to_string()),
             TargetSubtitleFormat::WebVtt => ("vtt", "WebVTT", "S_TEXT/WEBVTT".to_string()),
+            TargetSubtitleFormat::Sup => ("sup", "bluraysup", "S_HDMV/PGS".to_string()),
+            TargetSubtitleFormat::VobSub => ("sub", "vobsub", "S_VOBSUB".to_string()),
         };
 
-        // Extract into a dedicated scratch subfolder so seconv produces a deterministic filename
+        // Extract into a dedicated scratch subfolder and write outputs into `out/`
+        // so same-extension conversions never clobber the staged input file.
         let ocr_stage_dir = self.workspace.join(format!("ocr_op{op_idx}"));
+        let out_stage_dir = ocr_stage_dir.join("out");
         let src_ext = elementary_extension_for_track(track);
         let staged_input = ocr_stage_dir.join(format!("sub_op{op_idx}.{src_ext}"));
 
@@ -5240,7 +5253,7 @@ impl<'a> PlanBuilder<'a> {
             Some(staged_input),
         )?;
 
-        let is_vobsub = matches!(
+        let is_vobsub_src = matches!(
             &track.details,
             TrackDetails::Subtitle(s) if s.format == SubtitleFormat::VobSub
         );
@@ -5248,8 +5261,11 @@ impl<'a> PlanBuilder<'a> {
             &track.details,
             TrackDetails::Subtitle(s) if s.is_graphical
         );
+        let target_is_graphical = ocr.target_format.is_graphical();
+        let needs_ocr = is_graphical && !target_is_graphical;
+
         // SubtitleEdit CLI requires the .idx index file to decode VobSub streams (.sub + .idx)
-        let seconv_input = if is_vobsub {
+        let seconv_input = if is_vobsub_src {
             extracted_path.with_extension("idx")
         } else {
             extracted_path
@@ -5262,22 +5278,22 @@ impl<'a> PlanBuilder<'a> {
             .or(track.language.as_deref())
             .and_then(normalize_ocr_language_code);
 
-        let seconv_produced = ocr_stage_dir.join(format!("sub_op{op_idx}.{ext}"));
-        let final_out = if is_demux_mode {
+        let seconv_produced = out_stage_dir.join(format!("sub_op{op_idx}.{ext}"));
+        let final_primary = if is_demux_mode {
             self.demux_target_path(op, track, ext)
         } else {
-            self.workspace.join(format!("sub_ocr_op{op_idx}.{ext}"))
+            self.workspace.join(format!("sub_conv_op{op_idx}.{ext}"))
         };
 
         let mut args = vec![
             seconv_input.display().to_string(),
             se_fmt.into(),
-            format!("--output-folder:{}", ocr_stage_dir.display()),
+            format!("--output-folder:{}", out_stage_dir.display()),
             "--overwrite".into(),
             "--no-language-suffix".into(),
         ];
 
-        if is_graphical {
+        if needs_ocr {
             if is_tesseract_in_path() {
                 args.push("--ocr-engine:tesseract".into());
                 if let Some(lang) = &resolved_lang {
@@ -5307,9 +5323,56 @@ impl<'a> PlanBuilder<'a> {
                     track.index
                 ));
             }
+        } else if !is_graphical && target_is_graphical {
+            // Text -> bitmap rendering requires an explicit canvas resolution.
+            let ref_video = self
+                .graphs
+                .get(op.source_input_index)
+                .and_then(|g| {
+                    g.tracks.iter().find_map(|t| match &t.details {
+                        TrackDetails::Video(v) => Some(v),
+                        _ => None,
+                    })
+                })
+                .or_else(|| {
+                    self.graphs.iter().find_map(|g| {
+                        g.tracks.iter().find_map(|t| match &t.details {
+                            TrackDetails::Video(v) => Some(v),
+                            _ => None,
+                        })
+                    })
+                });
+            let (rw, rh) = match ocr.target_format {
+                TargetSubtitleFormat::Sup => match ref_video {
+                    Some(v) if v.width > 0 && v.height > 0 => {
+                        if v.width >= 1920 || v.height >= 1080 {
+                            (1920, 1080)
+                        } else {
+                            (v.width, v.height)
+                        }
+                    }
+                    _ => (1920, 1080),
+                },
+                TargetSubtitleFormat::VobSub => {
+                    let is_ntsc = ref_video
+                        .and_then(|v| v.frame_rate)
+                        .is_some_and(|r| {
+                            if r.den == 0 {
+                                return false;
+                            }
+                            let fps = r.num as f64 / r.den as f64;
+                            (fps - 23.976).abs() < 0.05
+                                || (fps - 29.97).abs() < 0.05
+                                || (fps - 59.94).abs() < 0.05
+                        });
+                    if is_ntsc { (720, 480) } else { (720, 576) }
+                }
+                _ => (1920, 1080),
+            };
+            args.push(format!("--resolution:{rw}x{rh}"));
         }
 
-        if ocr.fix_common_errors {
+        if ocr.fix_common_errors && !target_is_graphical {
             args.push("--fix-common-errors".into());
             if let Some(lang) = &resolved_lang {
                 args.push(format!("--fce-language:{lang}"));
@@ -5319,13 +5382,46 @@ impl<'a> PlanBuilder<'a> {
             args.push(format!("--change-speed:{:.6}", recal.speed_factor * 100.0));
         }
 
+        let (expected_outputs, atomic_commits, mux_input_path) =
+            if ocr.target_format == TargetSubtitleFormat::VobSub {
+                let seconv_idx = seconv_produced.with_extension("idx");
+                let final_idx = final_primary.with_extension("idx");
+                (
+                    vec![final_primary.clone(), final_idx.clone()],
+                    vec![
+                        (seconv_produced, final_primary.clone()),
+                        (seconv_idx, final_idx.clone()),
+                    ],
+                    // mkvmerge imports VobSub tracks via the `.idx` index file (loading sibling `.sub`).
+                    if is_demux_mode {
+                        final_primary
+                    } else {
+                        final_idx
+                    },
+                )
+            } else {
+                (
+                    vec![final_primary.clone()],
+                    vec![(seconv_produced, final_primary.clone())],
+                    final_primary,
+                )
+            };
+
         let n_ocr = format!("subtitle_ocr_op{op_idx}");
+        let label = if needs_ocr {
+            format!(
+                "OCR & convert subtitle track #{} -> {:?} (seconv)",
+                track.index, ocr.target_format
+            )
+        } else {
+            format!(
+                "Convert subtitle track #{} -> {:?} (seconv)",
+                track.index, ocr.target_format
+            )
+        };
         self.nodes.push(ExecutableNode {
             id: n_ocr.clone(),
-            label: format!(
-                "Convert/OCR subtitle track #{} -> {:?} (seconv)",
-                track.index, ocr.target_format
-            ),
+            label,
             tool: ToolKind::SubtitleEdit,
             resource: NodeResource::CpuIo,
             program: seconv_bin,
@@ -5333,12 +5429,12 @@ impl<'a> PlanBuilder<'a> {
             working_dir: None,
             pipe_producer: None,
             depends_on: demux_dep.into_iter().collect(),
-            expected_outputs: vec![final_out.clone()],
-            atomic_commits: vec![(seconv_produced, final_out.clone())],
+            expected_outputs,
+            atomic_commits,
             duration_hint_ms: None,
         });
 
-        Ok((final_out, vec![n_ocr], codec_hint))
+        Ok((mux_input_path, vec![n_ocr], codec_hint))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11113,5 +11209,87 @@ mod tests {
         assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::QsvEncC, 0.0), "fel_bake_encode_op0", "--icq"), "1");
         assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::NvEncC, 151.0), "fel_bake_encode_op0", "--qvbr"), "51.0");
         assert_eq!(flag_value(&make_fel_plan(FelBakeEncoderBackend::X265, 151.0), "fel_bake_x265_op0", "-crf"), "51.0");
+    }
+
+    #[test]
+    fn plans_subtitle_conversions_for_all_five_formats_and_scratch_fallback() {
+        let make_sub_plan = |is_graphical: bool, fmt: SubtitleFormat, target: TargetSubtitleFormat, policy: CleanupPolicy| {
+            let mut g = sample_graph();
+            g.tracks[2].codec_id = if is_graphical { "S_HDMV/PGS" } else { "S_TEXT/UTF8" }.into();
+            g.tracks[2].codec_name = if is_graphical { "HDMV PGS" } else { "SubRip" }.into();
+            g.tracks[2].details = TrackDetails::Subtitle(SubtitleTrackDetails {
+                is_graphical,
+                format: fmt,
+            });
+
+            let spec = JobSpec {
+                job_id: "sub_conv_ut".into(),
+                inputs: vec![g.path.clone()],
+                output: JobOutputMode::Mux {
+                    output_path: PathBuf::from(r"D:\Out\movie_muxed.mkv"),
+                    target_container: ContainerFormat::Matroska,
+                    title: None,
+                    keep_chapters: false,
+                    keep_attachments: false,
+                    external_chapters_input: None,
+                    mp4_faststart: false,
+                    mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+                },
+                scratch_dir: None,
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::OcrSubtitle(SubtitleOcrSpec {
+                        target_format: target,
+                        language: Some("eng".into()),
+                        fix_common_errors: true,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: policy,
+                verify_output: false,
+            };
+            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default())
+                .expect("subtitle conversion plan should succeed")
+        };
+
+        // SRT -> SUP (bluraysup, capped to 1920x1080, no OCR engine, no FCE)
+        let srt_sup = make_sub_plan(false, SubtitleFormat::Srt, TargetSubtitleFormat::Sup, CleanupPolicy::AlwaysDelete);
+        let sup_node = srt_sup.dag.nodes.iter().find(|n| n.id == "subtitle_ocr_op0").unwrap();
+        assert_eq!(sup_node.args[1], "bluraysup");
+        assert!(sup_node.args.iter().any(|a| a == "--resolution:1920x1080"));
+        assert!(!sup_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
+        assert!(!sup_node.args.iter().any(|a| a == "--fix-common-errors"));
+        assert!(sup_node.args.iter().any(|a| a.contains(r"ocr_op0\out")));
+
+        // SRT -> VobSub (vobsub, commits both .sub and .idx, passes .idx to mkvmerge)
+        let srt_vob = make_sub_plan(false, SubtitleFormat::Srt, TargetSubtitleFormat::VobSub, CleanupPolicy::DeleteOnSuccessKeepOnError);
+        assert_eq!(srt_vob.dag.scratch_root, PathBuf::from(r"D:\Out"));
+        let vob_node = srt_vob.dag.nodes.iter().find(|n| n.id == "subtitle_ocr_op0").unwrap();
+        assert_eq!(vob_node.args[1], "vobsub");
+        assert_eq!(vob_node.atomic_commits.len(), 2);
+        let mux_node = srt_vob.dag.nodes.iter().find(|n| n.id == "mux_mkv_final").unwrap();
+        assert!(mux_node.args.iter().any(|a| a.ends_with(".idx")));
+        assert!(!vob_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
+
+        // PGS -> VobSub (bitmap-to-bitmap, no OCR engine, no FCE)
+        let pgs_vob = make_sub_plan(true, SubtitleFormat::Pgs, TargetSubtitleFormat::VobSub, CleanupPolicy::AlwaysDelete);
+        let pgs_vob_node = pgs_vob.dag.nodes.iter().find(|n| n.id == "subtitle_ocr_op0").unwrap();
+        assert_eq!(pgs_vob_node.args[1], "vobsub");
+        assert!(!pgs_vob_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
+        assert!(!pgs_vob_node.args.iter().any(|a| a == "--fix-common-errors"));
+
+        // PGS -> SRT (picture -> text uses OCR)
+        let pgs_srt = make_sub_plan(true, SubtitleFormat::Pgs, TargetSubtitleFormat::Srt, CleanupPolicy::AlwaysDelete);
+        let pgs_srt_node = pgs_srt.dag.nodes.iter().find(|n| n.id == "subtitle_ocr_op0").unwrap();
+        assert_eq!(pgs_srt_node.args[1], "SubRip");
+        assert!(pgs_srt_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
+        assert!(pgs_srt_node.args.iter().any(|a| a == "--fix-common-errors"));
     }
 }

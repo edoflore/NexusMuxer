@@ -27,6 +27,31 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${value.toFixed(value >= 100 ? 1 : 2)} ${units[unitIdx]}`;
 }
 
+export function formatFps(fps: number | null | undefined): string {
+  if (fps == null || !Number.isFinite(fps) || fps <= 0) return "-";
+  return fps >= 100 ? `${fps.toFixed(0)} fps` : `${fps.toFixed(1)} fps`;
+}
+
+export function formatSpeed(speed: number | null | undefined): string {
+  if (speed == null || !Number.isFinite(speed) || speed <= 0) return "-";
+  return speed >= 10 ? `${speed.toFixed(1)}x` : `${speed.toFixed(2)}x`;
+}
+
+export function formatBitrateKbps(kbps: number | null | undefined): string {
+  if (kbps == null || !Number.isFinite(kbps) || kbps <= 0) return "-";
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(2)} Mbps`;
+  return `${Math.round(kbps)} kbps`;
+}
+
+export function formatFinishClockTime(etaSeconds: number | null | undefined): string {
+  if (etaSeconds == null || !Number.isFinite(etaSeconds) || etaSeconds <= 0) return "";
+  const finish = new Date(Date.now() + etaSeconds * 1000);
+  const hh = String(finish.getHours()).padStart(2, "0");
+  const mm = String(finish.getMinutes()).padStart(2, "0");
+  const sameDay = finish.toDateString() === new Date().toDateString();
+  return sameDay ? `~${hh}:${mm}` : `~${hh}:${mm} (+1d)`;
+}
+
 export function formatDurationMs(ms: number | null | undefined): string {
   if (ms == null || ms <= 0) return "-";
   const totalSec = Math.floor(ms / 1000);
@@ -296,7 +321,28 @@ export function getTrackBadges(track: Track, t?: TranslateFn): TrackBadge[] {
   return badges;
 }
 
-export function formatActionSummary(action: NormalizedTrackAction, t?: TranslateFn): string {
+export function formatSubtitleTargetLabel(fmt: string): string {
+  switch (fmt) {
+    case "srt":
+      return "SRT";
+    case "ass":
+      return "ASS";
+    case "vob_sub":
+      return "SUB/IDX";
+    case "sup":
+      return "SUP";
+    case "web_vtt":
+      return "VTT";
+    default:
+      return fmt.toUpperCase();
+  }
+}
+
+export function formatActionSummary(
+  action: NormalizedTrackAction,
+  t?: TranslateFn,
+  track?: Track
+): string {
   switch (action.op) {
     case "copy":
       return t ? t("action.copy") : "Copy";
@@ -304,8 +350,16 @@ export function formatActionSummary(action: NormalizedTrackAction, t?: Translate
       return t ? t("action.drop") : "Drop";
     case "extract_audio_core":
       return t ? t("action.extractAudioCore") : "Extract Core";
-    case "ocr_subtitle":
-      return `OCR -> ${action.target_format.toUpperCase()}`;
+    case "ocr_subtitle": {
+      const targetLabel = formatSubtitleTargetLabel(action.target_format);
+      const srcGraphical =
+        track?.details.type === "subtitle" && track.details.is_graphical;
+      const dstGraphical =
+        action.target_format === "sup" || action.target_format === "vob_sub";
+      return srcGraphical && !dstGraphical
+        ? `OCR → ${targetLabel}`
+        : `Convert → ${targetLabel}`;
+    }
     case "transcode_audio": {
       const codec = action.target_codec.toUpperCase();
       const br = action.bitrate_kbps ? ` ${action.bitrate_kbps}k` : "";

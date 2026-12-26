@@ -655,6 +655,7 @@ async fn dispatch_request(
             output_path,
             preferred_languages,
             scratch_dir,
+            cleanup_policy,
         } => {
             let paths = state.tool_paths.read().await.clone();
             let inspector = MediaInspector::new(paths.clone());
@@ -679,6 +680,7 @@ async fn dispatch_request(
                 preferred_languages: preferred_languages
                     .unwrap_or_else(|| vec!["eng".into()]),
                 scratch_dir,
+                cleanup_policy,
                 preferred_gpu_backend,
                 hardware: hardware_opt,
             };
@@ -733,6 +735,7 @@ async fn dispatch_request(
             extensions,
             preferred_languages,
             scratch_dir,
+            cleanup_policy,
             max_parallel_cpu,
             max_parallel_gpu,
             enable_streaming_pipe,
@@ -746,6 +749,7 @@ async fn dispatch_request(
                 extensions.as_deref(),
                 preferred_languages.unwrap_or_else(|| vec!["eng".into()]),
                 scratch_dir,
+                cleanup_policy,
                 max_parallel_cpu,
                 max_parallel_gpu,
                 enable_streaming_pipe,

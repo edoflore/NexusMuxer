@@ -572,6 +572,7 @@ pub async fn run() -> Result<()> {
                     output_path: out,
                     preferred_languages,
                     scratch_dir,
+                    cleanup_policy: None,
                     preferred_gpu_backend,
                     hardware: hardware_opt,
                 },
@@ -697,6 +698,7 @@ pub async fn run() -> Result<()> {
                         output_path: item.suggested_output_path,
                         preferred_languages: preferred_languages.clone(),
                         scratch_dir: scratch_dir.clone(),
+                        cleanup_policy: None,
                         preferred_gpu_backend,
                         hardware: hardware_opt.clone(),
                     },
@@ -878,7 +880,7 @@ pub async fn run() -> Result<()> {
                 cleanup_policy: if keep_scratch {
                     CleanupPolicy::KeepAllIntermediates
                 } else {
-                    CleanupPolicy::DeleteOnSuccessKeepOnError
+                    CleanupPolicy::AlwaysDelete
                 },
                 verify_output: false,
             };
@@ -1346,10 +1348,12 @@ async fn run_dag_test(
         job_id: job_id.clone(),
         scratch_root: scratch_root.clone(),
         final_output_path: Some(output.clone()),
+        demux_output_dir: None,
+        bluray_folder_output: None,
         cleanup_policy: if keep_scratch {
             CleanupPolicy::KeepAllIntermediates
         } else {
-            CleanupPolicy::DeleteOnSuccessKeepOnError
+            CleanupPolicy::AlwaysDelete
         },
         max_parallel_cpu,
         max_parallel_gpu: gpu_slots,

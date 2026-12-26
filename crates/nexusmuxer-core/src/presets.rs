@@ -43,6 +43,8 @@ pub struct PresetApplyOptions {
     /// Preferred languages in priority order (e.g. `["eng", "ita"]`).
     pub preferred_languages: Vec<String>,
     pub scratch_dir: Option<PathBuf>,
+    /// Optional cleanup policy override (`None` defaults to `CleanupPolicy::AlwaysDelete`).
+    pub cleanup_policy: Option<CleanupPolicy>,
     /// Optional preferred GPU encoder backend used when applying vendor-agnostic `TranscodeGpu` rules.
     pub preferred_gpu_backend: Option<VideoEncoderBackend>,
     /// Optional detected GPU capabilities used for workload-aware GPU selection (codec/bit depth/HDR).
@@ -55,6 +57,7 @@ impl Default for PresetApplyOptions {
             output_path: PathBuf::from("output.mkv"),
             preferred_languages: vec!["eng".into()],
             scratch_dir: None,
+            cleanup_policy: None,
             preferred_gpu_backend: None,
             hardware: None,
         }
@@ -978,7 +981,7 @@ impl RuleEngine {
             output,
             scratch_dir: options.scratch_dir.clone(),
             track_ops,
-            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            cleanup_policy: options.cleanup_policy.unwrap_or(CleanupPolicy::AlwaysDelete),
             verify_output: custom.verify_output && !custom.is_demux,
         };
 
@@ -1171,7 +1174,7 @@ fn build_universal_mp4(
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
-        cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+        cleanup_policy: options.cleanup_policy.unwrap_or(CleanupPolicy::AlwaysDelete),
         verify_output: true,
     };
 
@@ -1254,7 +1257,7 @@ fn build_audio_only(
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
-        cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+        cleanup_policy: options.cleanup_policy.unwrap_or(CleanupPolicy::AlwaysDelete),
         verify_output: false,
     };
 
@@ -1332,7 +1335,7 @@ fn build_pure_demux(graphs: &[MediaGraph], options: &PresetApplyOptions) -> Pres
         },
         scratch_dir: options.scratch_dir.clone(),
         track_ops,
-        cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+        cleanup_policy: options.cleanup_policy.unwrap_or(CleanupPolicy::AlwaysDelete),
         verify_output: false,
     };
 

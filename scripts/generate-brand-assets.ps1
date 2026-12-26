@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Generates all NexusMuxer brand icons (super-square / squircle), multi-resolution
     Windows .ico, Tauri icon bundle, GUI logo/favicon, and black-and-silver Inno Setup
@@ -7,9 +7,10 @@
 [CmdletBinding()]
 param(
     [string]$SourceImage = "",
-    [string]$AppVersion = "1.0",
+    [string]$BannerHeroImage = "",
     [switch]$WizardBackOnly,
-    [switch]$WizardSmallOnly
+    [switch]$WizardSmallOnly,
+    [switch]$WizardsOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,8 +24,14 @@ $RootDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 if ([string]::IsNullOrWhiteSpace($SourceImage)) {
     $SourceImage = Join-Path $RootDir "assets\source-logo.jpg"
 }
+if ([string]::IsNullOrWhiteSpace($BannerHeroImage)) {
+    $BannerHeroImage = Join-Path $RootDir "assets\readme\banner-hero.png"
+}
 if (-not (Test-Path $SourceImage)) {
     throw "Source logo image not found: $SourceImage"
+}
+if (-not (Test-Path $BannerHeroImage)) {
+    throw "Banner hero image not found: $BannerHeroImage"
 }
 
 $AssetsDir = Join-Path $RootDir "assets"
@@ -505,59 +512,185 @@ public static class NexusBrandRenderer
         }
     }
 
-    public static Bitmap RenderWizardLarge(Bitmap logoSquircle, int width, int height, string versionLabel)
+    // Extracts the chrome NEXUSMUXER wordmark from assets\readme\banner-hero.png
+    // with clean alpha transparency derived from the distance to the banner background.
+    public static Bitmap ExtractBannerWordmark(string bannerPath)
+    {
+        using (var raw = new Bitmap(bannerPath))
+        {
+            // Expected wordmark region in 1920x525 banner-hero.png (scaled proportionally if resized).
+            double sx = raw.Width / 1920.0;
+            double sy = raw.Height / 525.0;
+            int rx = Math.Max(0, (int)Math.Floor(475 * sx));
+            int ry = Math.Max(0, (int)Math.Floor(116 * sy));
+            int rw = Math.Min(raw.Width - rx, (int)Math.Ceiling(980 * sx));
+            int rh = Math.Min(raw.Height - ry, (int)Math.Ceiling(126 * sy));
+
+            var crop = new Bitmap(rw, rh, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImage(raw, new Rectangle(0, 0, rw, rh), new Rectangle(rx, ry, rw, rh), GraphicsUnit.Pixel);
+            }
+
+            var rect = new Rectangle(0, 0, rw, rh);
+            var data = crop.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int stride = data.Stride;
+            byte[] buf = new byte[Math.Abs(stride) * rh];
+            Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+
+            // Sample exact corner background color from the top-left of the wordmark crop.
+            double bgB = buf[0];
+            double bgG = buf[1];
+            double bgR = buf[2];
+
+            int minX = rw, minY = rh, maxX = -1, maxY = -1;
+            for (int y = 0; y < rh; y++)
+            {
+                int row = y * stride;
+                for (int x = 0; x < rw; x++)
+                {
+                    int idx = row + x * 4;
+                    double b = buf[idx];
+                    double gC = buf[idx + 1];
+                    double r = buf[idx + 2];
+
+                    double db = b - bgB;
+                    double dg = gC - bgG;
+                    double dr = r - bgR;
+                    double dist = Math.Sqrt(dr * dr + dg * dg + db * db);
+
+                    // Lift near-background pixels smoothly to transparent while keeping crisp chrome edges.
+                    double a;
+                    if (dist <= 16.0)
+                    {
+                        a = 0.0;
+                    }
+                    else if (dist < 44.0)
+                    {
+                        a = (dist - 16.0) / 28.0;
+                    }
+                    else
+                    {
+                        a = 1.0;
+                    }
+
+                    if (a > 0.12)
+                    {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+
+                    if (a > 0.0 && a < 1.0)
+                    {
+                        // Un-blend dark background tint from anti-aliased edge pixels.
+                        double denom = Math.Max(a, 0.15);
+                        buf[idx] = ClampByte(bgB + (b - bgB) / denom);
+                        buf[idx + 1] = ClampByte(bgG + (gC - bgG) / denom);
+                        buf[idx + 2] = ClampByte(bgR + (r - bgR) / denom);
+                    }
+                    buf[idx + 3] = ClampByte(a * 255.0);
+                }
+            }
+
+            Marshal.Copy(buf, 0, data.Scan0, buf.Length);
+            crop.UnlockBits(data);
+
+            if (maxX <= minX || maxY <= minY)
+            {
+                return crop;
+            }
+
+            int pad = 2;
+            int x0 = Math.Max(0, minX - pad);
+            int y0 = Math.Max(0, minY - pad);
+            int x1 = Math.Min(rw - 1, maxX + pad);
+            int y1 = Math.Min(rh - 1, maxY + pad);
+            int cw = x1 - x0 + 1;
+            int ch = y1 - y0 + 1;
+
+            var tight = new Bitmap(cw, ch, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(tight))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImage(crop, new Rectangle(0, 0, cw, ch), new Rectangle(x0, y0, cw, ch), GraphicsUnit.Pixel);
+            }
+            crop.Dispose();
+            return tight;
+        }
+    }
+
+    public static Bitmap RenderWizardLarge(Bitmap logoSquircle, Bitmap wordmark, int width, int height)
     {
         var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.HighQuality;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             var fullRect = new Rectangle(0, 0, width, height);
             using (var bgBrush = new LinearGradientBrush(
                 fullRect,
-                Color.FromArgb(6, 7, 10),
+                Color.FromArgb(8, 10, 14),
                 Color.FromArgb(14, 17, 23),
                 LinearGradientMode.Vertical))
             {
                 var cb = new ColorBlend(4);
                 cb.Colors = new[]
                 {
-                    Color.FromArgb(5, 6, 8),
-                    Color.FromArgb(13, 16, 22),
-                    Color.FromArgb(10, 12, 17),
-                    Color.FromArgb(5, 6, 9)
+                    Color.FromArgb(7, 9, 13),
+                    Color.FromArgb(15, 19, 25),
+                    Color.FromArgb(11, 14, 19),
+                    Color.FromArgb(7, 8, 12)
                 };
-                cb.Positions = new[] { 0.0f, 0.36f, 0.72f, 1.0f };
+                cb.Positions = new[] { 0.0f, 0.36f, 0.70f, 1.0f };
                 bgBrush.InterpolationColors = cb;
                 g.FillRectangle(bgBrush, fullRect);
             }
 
-            // Subtle geometric silver facets echoing the origami silhouette.
-            using (var facetPen = new Pen(Color.FromArgb(30, 195, 205, 222), 1.0f))
+            // Subtle geometric silver facets echoing the banner-hero.png background.
+            using (var facetPen = new Pen(Color.FromArgb(28, 195, 205, 222), 1.0f))
             {
-                g.DrawLine(facetPen, -20, height * 0.14f, width * 0.82f, height * 0.42f);
-                g.DrawLine(facetPen, width * 0.82f, height * 0.42f, width * 0.25f, height * 0.76f);
-                g.DrawLine(facetPen, width + 10, height * 0.28f, width * 0.35f, height * 0.62f);
+                g.DrawLine(facetPen, -20, height * 0.14f, width * 0.86f, height * 0.42f);
+                g.DrawLine(facetPen, width * 0.86f, height * 0.42f, width * 0.22f, height * 0.78f);
+                g.DrawLine(facetPen, width + 10, height * 0.26f, width * 0.32f, height * 0.62f);
             }
-            using (var facetFill = new SolidBrush(Color.FromArgb(10, 210, 220, 235)))
+            using (var facetFill = new SolidBrush(Color.FromArgb(11, 210, 220, 235)))
             {
                 var poly = new[]
                 {
                     new PointF(0, height * 0.56f),
-                    new PointF(width * 0.92f, height * 0.32f),
-                    new PointF(width, height * 0.34f),
-                    new PointF(width, height * 0.52f),
-                    new PointF(0, height * 0.74f)
+                    new PointF(width * 0.94f, height * 0.31f),
+                    new PointF(width, height * 0.33f),
+                    new PointF(width, height * 0.51f),
+                    new PointF(0, height * 0.75f)
                 };
                 g.FillPolygon(facetFill, poly);
             }
 
+            // Minimalist corner brackets matching banner-hero.png.
+            float bPad = width * 0.055f;
+            float bLen = width * 0.06f;
+            using (var bracketPen = new Pen(Color.FromArgb(52, 190, 200, 218), Math.Max(1.0f, width * 0.004f)))
+            {
+                g.DrawLine(bracketPen, bPad, bPad, bPad + bLen, bPad);
+                g.DrawLine(bracketPen, bPad, bPad, bPad, bPad + bLen);
+                g.DrawLine(bracketPen, width - bPad, bPad, width - bPad - bLen, bPad);
+                g.DrawLine(bracketPen, width - bPad, bPad, width - bPad, bPad + bLen);
+                g.DrawLine(bracketPen, bPad, height - bPad, bPad + bLen, height - bPad);
+                g.DrawLine(bracketPen, bPad, height - bPad, bPad, height - bPad - bLen);
+                g.DrawLine(bracketPen, width - bPad, height - bPad, width - bPad - bLen, height - bPad);
+                g.DrawLine(bracketPen, width - bPad, height - bPad, width - bPad, height - bPad - bLen);
+            }
+
             // Soft radial metallic glow behind the centered logo.
-            float logoSize = width * 0.62f;
+            float logoSize = width * 0.58f;
             float logoX = (width - logoSize) * 0.5f;
-            float logoY = height * 0.20f;
+            float logoY = height * 0.19f;
             using (var path = new GraphicsPath())
             {
                 float glowR = logoSize * 1.15f;
@@ -568,7 +701,7 @@ public static class NexusBrandRenderer
                     glowR * 2f);
                 using (var pgb = new PathGradientBrush(path))
                 {
-                    pgb.CenterColor = Color.FromArgb(46, 200, 212, 230);
+                    pgb.CenterColor = Color.FromArgb(44, 200, 212, 230);
                     pgb.SurroundColors = new[] { Color.FromArgb(0, 10, 12, 16) };
                     g.FillPath(pgb, path);
                 }
@@ -576,58 +709,78 @@ public static class NexusBrandRenderer
 
             g.DrawImage(logoSquircle, logoX, logoY, logoSize, logoSize);
 
-            // Title and subtitle in brushed silver.
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center })
+            // Chrome NEXUSMUXER wordmark extracted from banner-hero.png (zero version text).
+            float wmMaxW = width * 0.86f;
+            float wmScale = wmMaxW / wordmark.Width;
+            float wmW = wordmark.Width * wmScale;
+            float wmH = wordmark.Height * wmScale;
+            float wmX = (width - wmW) * 0.5f;
+            float wmY = logoY + logoSize + height * 0.068f;
+            g.DrawImage(wordmark, new RectangleF(wmX, wmY, wmW, wmH));
+
+            float lineY = wmY + wmH + height * 0.036f;
+            float lineHalfW = width * 0.34f;
+            using (var divBrush = new LinearGradientBrush(
+                new RectangleF(width * 0.5f - lineHalfW, lineY, lineHalfW * 2f, 2f),
+                Color.FromArgb(30, 180, 190, 205),
+                Color.FromArgb(200, 210, 225, 240),
+                LinearGradientMode.Horizontal))
             {
-                float titleY = logoY + logoSize + height * 0.065f;
-                float fontSizeTitle = width * 0.088f;
-                using (var titleFont = new Font("Segoe UI", fontSizeTitle, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (var titleBrush = new LinearGradientBrush(
-                    new RectangleF(0, titleY, width, fontSizeTitle * 1.4f),
-                    Color.FromArgb(245, 248, 252),
-                    Color.FromArgb(165, 174, 190),
-                    LinearGradientMode.Vertical))
+                var blend = new ColorBlend(3);
+                blend.Colors = new[]
                 {
-                    g.DrawString("NEXUSMUXER", titleFont, titleBrush, width * 0.5f, titleY, sf);
+                    Color.FromArgb(0, 180, 190, 205),
+                    Color.FromArgb(210, 210, 220, 235),
+                    Color.FromArgb(0, 180, 190, 205)
+                };
+                blend.Positions = new[] { 0.0f, 0.5f, 1.0f };
+                divBrush.InterpolationColors = blend;
+                g.FillRectangle(divBrush, width * 0.5f - lineHalfW, lineY, lineHalfW * 2f, Math.Max(1.0f, height * 0.0022f));
+            }
+
+            // Styled pill/badge mirroring banner-hero.png (no version number).
+            float pillW = width * 0.78f;
+            float pillH = height * 0.044f;
+            float pillX = (width - pillW) * 0.5f;
+            float pillY = lineY + height * 0.034f;
+            float slant = pillH * 0.24f;
+            var pillPoly = new[]
+            {
+                new PointF(pillX + slant, pillY),
+                new PointF(pillX + pillW, pillY),
+                new PointF(pillX + pillW - slant, pillY + pillH),
+                new PointF(pillX, pillY + pillH)
+            };
+            using (var pillFill = new SolidBrush(Color.FromArgb(22, 200, 212, 230)))
+            using (var pillPen = new Pen(Color.FromArgb(90, 185, 196, 214), Math.Max(0.8f, width * 0.0032f)))
+            {
+                g.FillPolygon(pillFill, pillPoly);
+                g.DrawPolygon(pillPen, pillPoly);
+            }
+
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                float fontSizeBadge = width * 0.034f;
+                using (var badgeFont = new Font("Segoe UI", fontSizeBadge, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var badgeBrush = new SolidBrush(Color.FromArgb(218, 224, 234)))
+                {
+                    g.DrawString(
+                        "OPEN-SOURCE  •  WINDOWS x64",
+                        badgeFont,
+                        badgeBrush,
+                        new RectangleF(pillX, pillY, pillW, pillH),
+                        sf);
                 }
 
-                float lineY = titleY + fontSizeTitle * 1.55f;
-                float lineHalfW = width * 0.22f;
-                using (var divBrush = new LinearGradientBrush(
-                    new RectangleF(width * 0.5f - lineHalfW, lineY, lineHalfW * 2f, 2f),
-                    Color.FromArgb(30, 180, 190, 205),
-                    Color.FromArgb(200, 210, 225, 240),
-                    LinearGradientMode.Horizontal))
-                {
-                    var blend = new ColorBlend(3);
-                    blend.Colors = new[]
-                    {
-                        Color.FromArgb(0, 180, 190, 205),
-                        Color.FromArgb(210, 210, 220, 235),
-                        Color.FromArgb(0, 180, 190, 205)
-                    };
-                    blend.Positions = new[] { 0.0f, 0.5f, 1.0f };
-                    divBrush.InterpolationColors = blend;
-                    g.FillRectangle(divBrush, width * 0.5f - lineHalfW, lineY, lineHalfW * 2f, Math.Max(1.0f, height * 0.0025f));
-                }
-
-                float subY = lineY + height * 0.025f;
-                float fontSizeSub = width * 0.044f;
-                using (var subFont = new Font("Segoe UI", fontSizeSub, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var subBrush = new SolidBrush(Color.FromArgb(172, 182, 198)))
-                {
-                    g.DrawString("v" + versionLabel + "  |  WINDOWS x64", subFont, subBrush, width * 0.5f, subY, sf);
-                }
-
-                float footerY = height * 0.875f;
-                float fontSizeFoot = width * 0.036f;
+                float footerY = height * 0.855f;
+                float fontSizeFoot = width * 0.034f;
                 using (var footFont = new Font("Segoe UI", fontSizeFoot, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var footBrush = new SolidBrush(Color.FromArgb(128, 138, 154)))
+                using (var footBrush = new SolidBrush(Color.FromArgb(132, 142, 158)))
                 {
                     g.DrawString("MEDIA MUXING ENGINE", footFont, footBrush, width * 0.5f, footerY, sf);
                 }
                 using (var authorFont = new Font("Segoe UI", fontSizeFoot * 0.92f, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var authorBrush = new SolidBrush(Color.FromArgb(96, 105, 120)))
+                using (var authorBrush = new SolidBrush(Color.FromArgb(98, 108, 124)))
                 {
                     g.DrawString("Edoardo Flore", authorFont, authorBrush, width * 0.5f, footerY + fontSizeFoot * 1.65f, sf);
                 }
@@ -652,6 +805,12 @@ public static class NexusBrandRenderer
                 g.FillRectangle(edgeBrush, width - 2, 0, 2, height);
             }
         }
+        if (width <= 180)
+        {
+            var sharp = ApplyUnsharpMask(bmp, 0.35);
+            bmp.Dispose();
+            return sharp;
+        }
         return bmp;
     }
 
@@ -675,7 +834,7 @@ public static class NexusBrandRenderer
         return bmp;
     }
 
-    public static Bitmap RenderWizardBack(Bitmap metallicLogo, int width, int height)
+    public static Bitmap RenderWizardBack(Bitmap metallicLogo, Bitmap wordmark, int width, int height)
     {
         var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
@@ -686,15 +845,15 @@ public static class NexusBrandRenderer
             var rect = new Rectangle(0, 0, width, height);
             using (var bgBrush = new LinearGradientBrush(
                 rect,
-                Color.FromArgb(10, 11, 14),
-                Color.FromArgb(15, 17, 22),
+                Color.FromArgb(9, 11, 15),
+                Color.FromArgb(14, 17, 23),
                 LinearGradientMode.BackwardDiagonal))
             {
                 g.FillRectangle(bgBrush, rect);
             }
 
             // Ultra-subtle diagonal silver lines + watermarked origami mark on the bottom-left
-            // so wizard text and right-aligned action buttons remain 100% unobstructed.
+            // and subtle chrome wordmark watermark on the bottom-right so wizard text stays legible.
             using (var linePen = new Pen(Color.FromArgb(18, 195, 206, 224), 1.0f))
             {
                 g.DrawLine(linePen, 0, height * 0.34f, width * 0.48f, height);
@@ -709,7 +868,7 @@ public static class NexusBrandRenderer
             float dy = height - dh * 0.80f;
 
             var cm = new ColorMatrix();
-            cm.Matrix33 = 0.065f; // ultra-subtle silver watermark
+            cm.Matrix33 = 0.065f;
             using (var ia = new ImageAttributes())
             {
                 ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
@@ -717,6 +876,23 @@ public static class NexusBrandRenderer
                     metallicLogo,
                     new Rectangle((int)dx, (int)dy, (int)dw, (int)dh),
                     0, 0, metallicLogo.Width, metallicLogo.Height,
+                    GraphicsUnit.Pixel,
+                    ia);
+            }
+
+            float textWmW = width * 0.42f;
+            float textWmH = wordmark.Height * (textWmW / wordmark.Width);
+            float textWmX = width - textWmW - width * 0.045f;
+            float textWmY = height - textWmH - height * 0.055f;
+            var wmCm = new ColorMatrix();
+            wmCm.Matrix33 = 0.055f;
+            using (var ia = new ImageAttributes())
+            {
+                ia.SetColorMatrix(wmCm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                g.DrawImage(
+                    wordmark,
+                    new Rectangle((int)textWmX, (int)textWmY, (int)textWmW, (int)textWmH),
+                    0, 0, wordmark.Width, wordmark.Height,
                     GraphicsUnit.Pixel,
                     ia);
             }
@@ -730,12 +906,15 @@ Add-Type -TypeDefinition $CSharpSource -ReferencedAssemblies "System.Drawing"
 
 Write-Host "==> Extracting metallic origami mark from $SourceImage" -ForegroundColor Cyan
 $MetallicLogo = [NexusBrandRenderer]::ExtractMetallicLogo($SourceImage)
+Write-Host "==> Extracting chrome wordmark from $BannerHeroImage" -ForegroundColor Cyan
+$BannerWordmark = [NexusBrandRenderer]::ExtractBannerWordmark($BannerHeroImage)
 
 if ($WizardBackOnly) {
     Write-Host "==> Generating installer background watermark (assets\wizard-back.png)" -ForegroundColor Cyan
-    $WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, 1000, 700)
+    $WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, $BannerWordmark, 1000, 700)
     [NexusBrandRenderer]::SavePng($WizBack, (Join-Path $AssetsDir "wizard-back.png"))
     $WizBack.Dispose()
+    $BannerWordmark.Dispose()
     $MetallicLogo.Dispose()
     Write-Host "`nInstaller background assets\wizard-back.png generated successfully!" -ForegroundColor Green
     return
@@ -756,8 +935,44 @@ if ($WizardSmallOnly) {
     $WizSmall1x.Dispose()
     $Icon256.Dispose()
     $Icon128.Dispose()
+    $BannerWordmark.Dispose()
     $MetallicLogo.Dispose()
     Write-Host "`nSmall wizard logo assets\wizard-small.* generated successfully!" -ForegroundColor Green
+    return
+}
+
+if ($WizardsOnly) {
+    Write-Host "==> Regenerating all version-free Inno Setup wizard graphics (assets\wizard-*)" -ForegroundColor Cyan
+    $Icon256 = [NexusBrandRenderer]::RenderSquircleIcon($MetallicLogo, 256, $false)
+    $Icon128 = [NexusBrandRenderer]::RenderSquircleIcon($MetallicLogo, 128, $false)
+
+    $WizLarge2x = [NexusBrandRenderer]::RenderWizardLarge($Icon256, $BannerWordmark, 328, 628)
+    $WizLarge1x = [NexusBrandRenderer]::RenderWizardLarge($Icon256, $BannerWordmark, 164, 314)
+    [NexusBrandRenderer]::SavePng($WizLarge2x, (Join-Path $AssetsDir "wizard-large.png"))
+    [NexusBrandRenderer]::SaveBmp24($WizLarge2x, (Join-Path $AssetsDir "wizard-large@2x.bmp"))
+    [NexusBrandRenderer]::SaveBmp24($WizLarge1x, (Join-Path $AssetsDir "wizard-large.bmp"))
+
+    $WizSmallPng = [NexusBrandRenderer]::RenderWizardSmall($Icon256, 116, 116)
+    $WizSmall2x = [NexusBrandRenderer]::RenderWizardSmall($Icon256, 110, 116)
+    $WizSmall1x = [NexusBrandRenderer]::RenderWizardSmall($Icon128, 55, 58)
+    [NexusBrandRenderer]::SavePng($WizSmallPng, (Join-Path $AssetsDir "wizard-small.png"))
+    [NexusBrandRenderer]::SaveBmp24($WizSmall2x, (Join-Path $AssetsDir "wizard-small@2x.bmp"))
+    [NexusBrandRenderer]::SaveBmp24($WizSmall1x, (Join-Path $AssetsDir "wizard-small.bmp"))
+
+    $WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, $BannerWordmark, 1000, 700)
+    [NexusBrandRenderer]::SavePng($WizBack, (Join-Path $AssetsDir "wizard-back.png"))
+
+    $WizLarge2x.Dispose()
+    $WizLarge1x.Dispose()
+    $WizSmallPng.Dispose()
+    $WizSmall2x.Dispose()
+    $WizSmall1x.Dispose()
+    $WizBack.Dispose()
+    $Icon256.Dispose()
+    $Icon128.Dispose()
+    $BannerWordmark.Dispose()
+    $MetallicLogo.Dispose()
+    Write-Host "`nAll version-free wizard assets regenerated successfully!" -ForegroundColor Green
     return
 }
 
@@ -806,8 +1021,8 @@ foreach ($destDir in @($TauriIconsAssetsDir, $TauriIconsGuiDir)) {
 [NexusBrandRenderer]::SavePng($Icons[32], (Join-Path $GuiPublicDir "favicon.png"))
 
 Write-Host "==> Generating black-and-silver Inno Setup installer graphics" -ForegroundColor Cyan
-$WizLarge2x = [NexusBrandRenderer]::RenderWizardLarge($Icons[256], 328, 628, $AppVersion)
-$WizLarge1x = [NexusBrandRenderer]::RenderWizardLarge($Icons[256], 164, 314, $AppVersion)
+$WizLarge2x = [NexusBrandRenderer]::RenderWizardLarge($Icons[256], $BannerWordmark, 328, 628)
+$WizLarge1x = [NexusBrandRenderer]::RenderWizardLarge($Icons[256], $BannerWordmark, 164, 314)
 [NexusBrandRenderer]::SavePng($WizLarge2x, (Join-Path $AssetsDir "wizard-large.png"))
 [NexusBrandRenderer]::SaveBmp24($WizLarge2x, (Join-Path $AssetsDir "wizard-large@2x.bmp"))
 [NexusBrandRenderer]::SaveBmp24($WizLarge1x, (Join-Path $AssetsDir "wizard-large.bmp"))
@@ -819,7 +1034,7 @@ $WizSmall1x = [NexusBrandRenderer]::RenderWizardSmall($Icons[128], 55, 58)
 [NexusBrandRenderer]::SaveBmp24($WizSmall2x, (Join-Path $AssetsDir "wizard-small@2x.bmp"))
 [NexusBrandRenderer]::SaveBmp24($WizSmall1x, (Join-Path $AssetsDir "wizard-small.bmp"))
 
-$WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, 1000, 700)
+$WizBack = [NexusBrandRenderer]::RenderWizardBack($MetallicLogo, $BannerWordmark, 1000, 700)
 [NexusBrandRenderer]::SavePng($WizBack, (Join-Path $AssetsDir "wizard-back.png"))
 
 $WizLarge2x.Dispose()
@@ -829,6 +1044,7 @@ $WizSmall2x.Dispose()
 $WizSmall1x.Dispose()
 $WizBack.Dispose()
 foreach ($k in $Icons.Keys) { $Icons[$k].Dispose() }
+$BannerWordmark.Dispose()
 $MetallicLogo.Dispose()
 
-Write-Host "`nAll NexusMuxer v$AppVersion brand and installer assets generated successfully!" -ForegroundColor Green
+Write-Host "`nAll NexusMuxer brand and installer assets generated successfully!" -ForegroundColor Green

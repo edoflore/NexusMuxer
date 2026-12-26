@@ -2,7 +2,7 @@ use crate::dag::{DagError, DagExecutor};
 use crate::hardware::HardwareProber;
 use crate::inspector::{InspectError, MediaGraphCache, MediaInspector};
 use crate::planner::{JobPlanner, PlanError, PlannedJob, PlannerOptions};
-use crate::scratch::{resolve_unique_job_output, ScratchManager};
+use crate::scratch::{remove_dir_all_with_retry, resolve_unique_job_output, ScratchManager};
 use crate::validator::JobValidator;
 use nexusmuxer_adapters::crop;
 use nexusmuxer_adapters::ffprobe::{self, FfprobeOutput};
@@ -236,47 +236,58 @@ impl JobRunner {
 
         // Create scratch directory and helper files (.meta / dovi_tool JSON)
         let scratch = ScratchManager::new(&planned.dag.scratch_root, &planned.dag.job_id);
-        tokio::fs::create_dir_all(scratch.workspace_dir()).await?;
+        let prep_res: std::io::Result<()> = async {
+            tokio::fs::create_dir_all(scratch.workspace_dir()).await?;
 
-        for pf in &planned.prep_files {
-            if let Some(parent) = pf.path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+            for pf in &planned.prep_files {
+                if let Some(parent) = pf.path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&pf.path, &pf.content).await?;
             }
-            tokio::fs::write(&pf.path, &pf.content).await?;
+
+            // In Demux mode, pre-create the destination directory
+            if let JobOutputMode::Demux { output_dir, .. } = &resolved_spec.output {
+                tokio::fs::create_dir_all(output_dir).await?;
+            } else if let JobOutputMode::Bluray {
+                output_path,
+                as_iso: false,
+            } = &resolved_spec.output
+            {
+                tokio::fs::create_dir_all(output_path).await?;
+            }
+
+            // Ensure staging subdirectories (e.g. ocr_op*, _attachments) exist before starting
+            for node in &planned.dag.nodes {
+                for (part, final_p) in &node.atomic_commits {
+                    if let Some(parent) = part.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                    }
+                    if let Some(parent) = final_p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                    }
+                }
+                for out_p in &node.expected_outputs {
+                    if let Some(parent) = out_p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
+        .await;
 
-        // In Demux mode, pre-create the destination directory
-        if let JobOutputMode::Demux { output_dir, .. } = &resolved_spec.output {
-            tokio::fs::create_dir_all(output_dir).await?;
-        } else if let JobOutputMode::Bluray {
-            output_path,
-            as_iso: false,
-        } = &resolved_spec.output
-        {
-            tokio::fs::create_dir_all(output_path).await?;
-        }
-
-        // Ensure staging subdirectories (e.g. ocr_op*, _attachments) exist before starting
-        for node in &planned.dag.nodes {
-            for (part, final_p) in &node.atomic_commits {
-                if let Some(parent) = part.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                }
-                if let Some(parent) = final_p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                }
+        if let Err(err) = prep_res {
+            if planned.dag.cleanup_policy == nexusmuxer_protocol::CleanupPolicy::AlwaysDelete {
+                let _ = remove_dir_all_with_retry(scratch.workspace_dir()).await;
             }
-            for out_p in &node.expected_outputs {
-                if let Some(parent) = out_p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                }
-            }
+            return Err(JobRunError::PrepIo(err));
         }
 
         let mp4_decision =

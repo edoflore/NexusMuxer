@@ -812,11 +812,29 @@
       ]
     },
     "TargetSubtitleFormat": {
-      "type": "string",
-      "enum": [
-        "srt",
-        "ass",
-        "web_vtt"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "srt",
+            "ass",
+            "web_vtt"
+          ]
+        },
+        {
+          "description": "Blu-ray PGS picture-based subtitle (`.sup`).",
+          "type": "string",
+          "enum": [
+            "sup"
+          ]
+        },
+        {
+          "description": "DVD VobSub picture-based subtitle (`.sub` + `.idx`).",
+          "type": "string",
+          "enum": [
+            "vob_sub"
+          ]
+        }
       ]
     },
     "TargetVideoCodec": {

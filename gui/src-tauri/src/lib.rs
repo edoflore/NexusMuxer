@@ -24,6 +24,7 @@ pub struct AppSettings {
     pub language: Option<String>,
     pub theme: String,
     pub auto_check_updates: bool,
+    pub clean_temp_on_failure: bool,
     pub skipped_update_version: Option<String>,
     pub settings_path: String,
 }
@@ -36,6 +37,8 @@ pub struct AppSettingsInput {
     pub theme: Option<String>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub clean_temp_on_failure: Option<bool>,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
 }
@@ -248,6 +251,11 @@ fn get_app_settings() -> AppSettings {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    let clean_temp_on_failure = map
+        .get("clean_temp_on_failure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
     let skipped_update_version = map
         .get("skipped_update_version")
         .and_then(|v| v.as_str())
@@ -259,6 +267,7 @@ fn get_app_settings() -> AppSettings {
         language,
         theme,
         auto_check_updates,
+        clean_temp_on_failure,
         skipped_update_version,
         settings_path: settings_path.display().to_string(),
     }
@@ -294,6 +303,13 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         );
     }
 
+    if let Some(clean_temp) = settings.clean_temp_on_failure {
+        obj.insert(
+            "clean_temp_on_failure".to_string(),
+            serde_json::Value::Bool(clean_temp),
+        );
+    }
+
     if let Some(raw_skipped) = &settings.skipped_update_version {
         let trimmed = raw_skipped.trim();
         if trimmed.is_empty() {
@@ -326,6 +342,10 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         .get("auto_check_updates")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let clean_temp_on_failure = obj
+        .get("clean_temp_on_failure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let skipped_update_version = obj
         .get("skipped_update_version")
         .and_then(|v| v.as_str())
@@ -337,6 +357,7 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         language,
         theme,
         auto_check_updates,
+        clean_temp_on_failure,
         skipped_update_version,
         settings_path: settings_path.display().to_string(),
     })

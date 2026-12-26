@@ -4,11 +4,11 @@
 
 <p>
   <a href="https://github.com/edoflore/nexusmuxer/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.5.3-2d6cb5?style=flat-square" alt="Release v1.5.3" />
+    <img src="https://img.shields.io/badge/Release-v1.6.0-2d6cb5?style=flat-square" alt="Release v1.6.0" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-1e293b?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20Tauri%20v2-334155?style=flat-square" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/IPC%20Protocol-v1.11.0-475569?style=flat-square" alt="IPC Protocol v1.11.0" />
+  <img src="https://img.shields.io/badge/IPC%20Protocol-v1.12.0-475569?style=flat-square" alt="IPC Protocol v1.12.0" />
   <img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-16a34a?style=flat-square" alt="License MIT OR Apache-2.0" />
 </p>
 
@@ -77,8 +77,8 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 
 | Package | File | Notes |
 | :--- | :--- | :--- |
-| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.5.3-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
-| **Portable (`.zip`)** | `NexusMuxer-v1.5.3-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.5.3.exe` directly with no installation required. |
+| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.6.0-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
+| **Portable (`.zip`)** | `NexusMuxer-v1.6.0-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.6.0.exe` directly with no installation required. |
 | **Checksums** | `SHA256SUMS.txt` | Verify download integrity via PowerShell `Get-FileHash`. |
 
 ---
@@ -96,7 +96,7 @@ NexusMuxer targets **`x86_64-pc-windows-msvc`** and separates its back-end into 
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `nexusmuxer-protocol` | Shared IPC protocol `v1.11.0` contract (`MediaGraph`, `JobSpec`, `DagPlan`, `ValidationReport`, `JobEvent`, `HardwareCapabilities`, `AutoCropResult`, `CustomPresetSpec`, `BatchScanResult`, `TrackKind::Chapters`, etc.) and automated JSON Schema export. |
+| `nexusmuxer-protocol` | Shared IPC protocol `v1.12.0` contract (`MediaGraph`, `JobSpec`, `DagPlan`, `ValidationReport`, `JobEvent`, `HardwareCapabilities`, `AutoCropResult`, `CustomPresetSpec`, `BatchScanResult`, `TrackKind::Chapters`, etc.) and automated JSON Schema export. |
 | `nexusmuxer-win32` | Native Windows primitives: `CREATE_NO_WINDOW`, `Win32JobObject` (`KILL_ON_JOB_CLOSE`), `Win32AppMutex`, `ProcessPriority::BelowNormal`, EcoQoS opt-out, free-space probing via `GetDiskFreeSpaceExW`, Named Pipe ACLs, and extended-length `\\?\` paths. |
 | `nexusmuxer-adapters` | Structured wrappers for `ffprobe`, `MediaInfo CLI`, `mkvmerge -J` container/track identification, and hardware-accelerated auto-crop detection. |
 | `nexusmuxer-core` | `ToolchainManager`, `HardwareProber`, `MediaInspector`, `ScratchManager`, process supervisor, `DagExecutor`, `JobValidator`, `JobPlanner`, `RuleEngine` (built-in + custom Smart Presets), persistent `JobManager` queue, and batch folder engine. |
@@ -176,7 +176,7 @@ nexmux serve --max-parallel-cpu 2 --max-concurrent-jobs 1
 
 ---
 
-### 6. Desktop UX, Named Pipe IPC Protocol (`v1.11.0`) &amp; Security
+### 6. Desktop UX, Named Pipe IPC Protocol (`v1.12.0`) &amp; Security
 
 - **Tauri v2 + React/TypeScript Desktop Shell:**
   - Native Windows taskbar progress bar mirroring queued/active jobs.
@@ -185,7 +185,7 @@ nexmux serve --max-parallel-cpu 2 --max-concurrent-jobs 1
   - Streamlined **Job Queue** with dynamic `Folder` column width, reserved scrollbar gutter, collapsible error rows, live throughput/ETA telemetry, and filterable engine logs.
   - Theme-aware ISO 639-2 language combobox, **8 UI languages** (`en`, `it`, `es`, `fr`, `pt`, `de`, `ru`, `zh`), and **System (default) / Dark / Light** themes using real Windows registry detection (`HKCU\...\Themes\Personalize\AppsUseLightTheme`).
 - **Instant Warm Startup:** Persistent GPU and toolchain caches stored in `%AppData%\NexusMuxer\` deliver `<30 ms` warm startup with non-blocking GUI boot.
-- **Full-Duplex Named Pipe IPC (`v1.11.0`):** Single-line NDJSON protocol over `\\.\pipe\nexusmuxer-ipc` (with `nexusmuxer.exe serve --stdio` fallback), documented in [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) and backed by **21 JSON Schemas** in `schemas/`.
+- **Full-Duplex Named Pipe IPC (`v1.12.0`):** Single-line NDJSON protocol over `\\.\pipe\nexusmuxer-ipc` (with `nexusmuxer.exe serve --stdio` fallback), documented in [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) and backed by **21 JSON Schemas** in `schemas/`.
 - **Secure Opt-Out Auto-Updater:** Built on native Windows WinHTTP (TLS 1.2/1.3) with strict release host allowlisting, manual redirect validation, mandatory `SHA256SUMS.txt` constant-time SHA-256 verification, `WinVerifyTrust` Authenticode validation, strict WebView CSP, and **zero network activity** when disabled in Settings.
 
 ---
@@ -207,14 +207,14 @@ All external binaries remain isolated inside `tools/` (with dedicated subfolders
 
 | Path | Description |
 | :--- | :--- |
-| `crates/nexusmuxer-protocol` | Shared IPC protocol `v1.11.0` structs &amp; JSON Schema export |
+| `crates/nexusmuxer-protocol` | Shared IPC protocol `v1.12.0` structs &amp; JSON Schema export |
 | `crates/nexusmuxer-win32` | Native Windows primitives (Job Objects, Mutex, Named Pipe ACL, disk space) |
 | `crates/nexusmuxer-adapters` | Wrappers for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
 | `packaging/` | Inno Setup 6 script, public signing certificate helper, and third-party license notices |
-| `schemas/` | 21 generated JSON Schemas for IPC protocol `v1.11.0` |
+| `schemas/` | 21 generated JSON Schemas for IPC protocol `v1.12.0` |
 | `scripts/` | Toolchain fetch, release build, publish, brand asset, and certificate scripts |
 
 ---
@@ -249,6 +249,7 @@ See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC integration details and [
 
 ### 10. Release History Highlights
 
+- **v1.6.0:** Zero-trace temporary file cleanup enabled by default (removes scratch workspaces, partial `.part.*` files, and incomplete external outputs on failure or cancellation, with retry backoff for Windows file handles) and configurable in Settings — when disabled, scratch files are stored in the final output folder; expanded Job Queue telemetry drawer with animated active-node progress bar, live FPS/speed/frames/bitrate/output size/timecode/ETA finish-clock KPIs, and FPS/I/O sparklines; flush Queue header alignment; 5-format subtitle conversion (`SRT`, `ASS`, `SUB/IDX`, `SUP`, `VTT`) with explicit OCR vs direct conversion notices; refreshed `Copy track` / `Convert subtitle format` labels; and redesigned version-free installer wizard graphics using the chrome wordmark from the README hero banner.
 - **v1.5.3:** Faster, smoother auto-updater downloads: best-effort HTTP/2 with a 4 MiB stream receive window (automatic HTTP/1.1 fallback), a decoupled writer/hasher thread with a 2 MiB `BufWriter` and fixed 4 MiB (16 × 256 KiB) buffer pool, `Content-Length` file pre-allocation to reduce NTFS overhead, and a sliding-window (1.5 s) + EMA throughput meter accurately labeled in `MiB/s`.
 - **v1.5.2:** Rate-limit-resilient auto-updater with `ETag` / `If-None-Match` conditional caching to avoid consuming GitHub's 60 req/hr API quota, automatic zero-API-quota fallback to `github.com/.../releases/latest` redirect on HTTP `403`/`429` (retaining mandatory `SHA256SUMS.txt` constant-time digest and Authenticode verification), and explicit rate-limit reset diagnostics.
 - **v1.5.1:** Dynamic backend- and codec-specific constant-quality bounds (`0–51` for `x264`/`x265`/HEVC/H.264, `0–63` for NVENC AV1, `1–51` for QSV ICQ and VCE/AMF HEVC/H.264 CQP, `1–255` for VCE/AMF AV1 CQP, and unconstrained `>= 1` kbps for Average Bitrate) enforced consistently across Track Properties, Preset Editor, custom preset validation, pre-flight validation, and defensive planner clamping (including FEL baking and NaN/Inf protection).

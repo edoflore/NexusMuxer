@@ -294,6 +294,7 @@ export interface AppSettings {
   language: string | null;
   theme: ThemePreference;
   auto_check_updates: boolean;
+  clean_temp_on_failure: boolean;
   skipped_update_version?: string | null;
   settings_path: string;
 }

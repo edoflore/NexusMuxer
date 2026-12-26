@@ -2295,7 +2295,7 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
           </div>
         )}
 
-        {/* Section 6: Subtitle OCR */}
+        {/* Section 6: Convert subtitle format */}
         {action.op === "ocr_subtitle" && (
           <div className="prop-section">
             <button className="prop-section-toggle" onClick={() => toggle("sub_ocr")}>
@@ -2304,6 +2304,11 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
             </button>
             {openSections.sub_ocr && (() => {
               const normalizedOcrLang = normalizeOcrLanguageCode(action.language);
+              const isSourceGraphical =
+                track.details.type === "subtitle" && track.details.is_graphical;
+              const isTargetGraphical =
+                action.target_format === "sup" || action.target_format === "vob_sub";
+              const usesOcr = isSourceGraphical && !isTargetGraphical;
               return (
                 <div className="prop-section-body">
                   <div className="prop-row">
@@ -2319,52 +2324,72 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     >
                       <option value="srt">SubRip (.srt)</option>
                       <option value="ass">Advanced SubStation Alpha (.ass)</option>
+                      <option value="vob_sub">VobSub (.sub / .idx)</option>
+                      <option value="sup">Blu-ray PGS (.sup)</option>
                       <option value="web_vtt">WebVTT (.vtt)</option>
                     </select>
                   </div>
-                  <div className="prop-row">
-                    <label className="prop-label">{t("prop.ocrLanguage")}</label>
-                    <select
-                      value={normalizedOcrLang}
-                      onChange={(e) =>
-                        updateAction({
-                          ...action,
-                          language: e.target.value ? e.target.value : null,
-                        })
-                      }
-                    >
-                      <option value="">{t("prop.ocrAutoTrackLang")}</option>
-                      {normalizedOcrLang && !isKnownOcrLanguageCode(normalizedOcrLang) && (
-                        <option value={normalizedOcrLang}>
-                          {t("prop.ocrCustomLang", { code: normalizedOcrLang })}
-                        </option>
-                      )}
-                      <optgroup label={t("prop.ocrPrimaryGroup")}>
-                        {ocrLanguages.primary.map((lang) => (
-                          <option key={lang.code} value={lang.code}>
-                            {lang.label} ({lang.code})
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label={t("prop.ocrOtherGroup")}>
-                        {ocrLanguages.other.map((lang) => (
-                          <option key={lang.code} value={lang.code}>
-                            {lang.label} ({lang.code})
-                          </option>
-                        ))}
-                      </optgroup>
-                    </select>
+                  <div
+                    className={`alert-box ${usesOcr ? "warn" : ""}`}
+                    style={{ fontSize: 11.5, padding: "6px 8px" }}
+                  >
+                    {usesOcr
+                      ? t("prop.sub.ocrNotice")
+                      : isSourceGraphical && isTargetGraphical
+                        ? t("prop.sub.imgToImgNotice")
+                        : !isSourceGraphical && isTargetGraphical
+                          ? t("prop.sub.textToImgNotice")
+                          : t("prop.sub.textToTextNotice")}
                   </div>
-                  <label className="prop-inline">
-                    <input
-                      type="checkbox"
-                      checked={action.fix_common_errors}
-                      onChange={(e) =>
-                        updateAction({ ...action, fix_common_errors: e.target.checked })
-                      }
-                    />
-                    <span>{t("prop.ocrFixErrors")}</span>
-                  </label>
+                  {usesOcr && (
+                    <div className="prop-row">
+                      <label className="prop-label">{t("prop.ocrLanguage")}</label>
+                      <select
+                        value={normalizedOcrLang}
+                        onChange={(e) =>
+                          updateAction({
+                            ...action,
+                            language: e.target.value ? e.target.value : null,
+                          })
+                        }
+                      >
+                        <option value="">{t("prop.ocrAutoTrackLang")}</option>
+                        {normalizedOcrLang && !isKnownOcrLanguageCode(normalizedOcrLang) && (
+                          <option value={normalizedOcrLang}>
+                            {t("prop.ocrCustomLang", { code: normalizedOcrLang })}
+                          </option>
+                        )}
+                        <optgroup label={t("prop.ocrPrimaryGroup")}>
+                          {ocrLanguages.primary.map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.label} ({lang.code})
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label={t("prop.ocrOtherGroup")}>
+                          {ocrLanguages.other.map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.label} ({lang.code})
+                            </option>
+                          ))}
+                        </optgroup>
+                      </select>
+                    </div>
+                  )}
+                  {!isTargetGraphical && (
+                    <label className="prop-inline">
+                      <input
+                        type="checkbox"
+                        checked={action.fix_common_errors}
+                        onChange={(e) =>
+                          updateAction({ ...action, fix_common_errors: e.target.checked })
+                        }
+                      />
+                      <span>
+                        {usesOcr ? t("prop.ocrFixErrors") : t("prop.sub.fixErrorsText")}
+                      </span>
+                    </label>
+                  )}
                 </div>
               );
             })()}

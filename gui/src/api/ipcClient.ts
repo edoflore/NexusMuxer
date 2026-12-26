@@ -59,6 +59,7 @@ export const ipcApi = {
           language?: string;
           theme?: ThemePreference;
           auto_check_updates?: boolean;
+          clean_temp_on_failure?: boolean;
           skipped_update_version?: string;
         }
       | string
@@ -186,6 +187,7 @@ export const ipcApi = {
     output_path: string;
     preferred_languages?: string[] | null;
     scratch_dir?: string | null;
+    cleanup_policy?: import("../types/ipc").CleanupPolicy | null;
   }): Promise<PresetApplyResult> =>
     ipcCall({ method: "apply_preset", params }, "preset_applied"),
 
@@ -206,6 +208,7 @@ export const ipcApi = {
     extensions?: string[] | null;
     preferred_languages?: string[] | null;
     scratch_dir?: string | null;
+    cleanup_policy?: import("../types/ipc").CleanupPolicy | null;
     max_parallel_cpu?: number | null;
     max_parallel_gpu?: number | null;
     enable_streaming_pipe?: boolean | null;

@@ -8,12 +8,14 @@ import { extractErrorMessage, formatBytes, recommendedCpuParallelism } from "../
 
 interface BatchViewProps {
   presets: PresetInfo[];
+  cleanTempOnFailure: boolean;
   onBatchSubmitted: () => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
 export const BatchView: React.FC<BatchViewProps> = ({
   presets,
+  cleanTempOnFailure,
   onBatchSubmitted,
   onNotify,
 }) => {
@@ -102,6 +104,9 @@ export const BatchView: React.FC<BatchViewProps> = ({
         recursive,
         extensions: parsedExts(),
         preferred_languages: parsedLangs(),
+        cleanup_policy: cleanTempOnFailure
+          ? "always_delete"
+          : "delete_on_success_keep_on_error",
         enable_streaming_pipe: enablePipe,
         max_parallel_cpu: maxCpu,
       });

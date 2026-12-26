@@ -757,6 +757,16 @@ pub enum TargetSubtitleFormat {
     Srt,
     Ass,
     WebVtt,
+    /// Blu-ray PGS picture-based subtitle (`.sup`).
+    Sup,
+    /// DVD VobSub picture-based subtitle (`.sub` + `.idx`).
+    VobSub,
+}
+
+impl TargetSubtitleFormat {
+    pub fn is_graphical(self) -> bool {
+        matches!(self, TargetSubtitleFormat::Sup | TargetSubtitleFormat::VobSub)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

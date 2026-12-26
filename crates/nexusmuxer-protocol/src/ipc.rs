@@ -1,13 +1,13 @@
-use crate::events::JobEvent;
+use crate::events::{JobEvent, NodeTelemetry};
 use crate::hardware::{AutoCropResult, HardwareCapabilities};
 use crate::hdr::{
     DvFelAnalysis, DynamicHdrPlotExportResult, DynamicHdrPlotKind, DynamicHdrStats, RpuEditResult,
     RpuStudioEditSpec,
 };
 use crate::job::{
-    DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource, JobSpec,
-    Mp4DvMuxerMode, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ValidationReport,
-    VideoEncoderBackend,
+    CleanupPolicy, DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource,
+    JobSpec, Mp4DvMuxerMode, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec,
+    ValidationReport, VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
 use crate::toolchain::ToolchainStatus;
@@ -99,6 +99,8 @@ pub enum IpcMethod {
         preferred_languages: Option<Vec<String>>,
         #[serde(default)]
         scratch_dir: Option<PathBuf>,
+        #[serde(default)]
+        cleanup_policy: Option<CleanupPolicy>,
     },
     /// Scans a folder (e.g. a TV series season) and previews batch files and outputs.
     ScanBatch {
@@ -123,6 +125,8 @@ pub enum IpcMethod {
         preferred_languages: Option<Vec<String>>,
         #[serde(default)]
         scratch_dir: Option<PathBuf>,
+        #[serde(default)]
+        cleanup_policy: Option<CleanupPolicy>,
         #[serde(default)]
         max_parallel_cpu: Option<usize>,
         #[serde(default)]
@@ -582,6 +586,10 @@ pub struct JobSummary {
     pub eta_seconds: Option<u64>,
     #[serde(default)]
     pub throughput_mb_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_node_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<NodeTelemetry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,8 +664,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.11.0".into(),
-                daemon_version: "1.5.3".into(),
+                protocol_version: "1.12.0".into(),
+                daemon_version: "1.6.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };
@@ -898,5 +906,54 @@ mod tests {
                 },
             }
         ));
+    }
+
+    #[test]
+    fn node_telemetry_and_graphical_subtitle_formats_roundtrip() {
+        let ev = JobEvent::NodeProgress {
+            job_id: "j1".into(),
+            node_id: "n1".into(),
+            percent: 42.5,
+            throughput_mb_s: Some(18.5),
+            eta_seconds: Some(120),
+            telemetry: Some(NodeTelemetry {
+                fps: Some(24.3),
+                speed: Some(1.01),
+                current_frame: Some(1024),
+                total_frames: Some(2400),
+                bitrate_kbps: Some(4200.5),
+                output_size_bytes: Some(10_485_760),
+                est_output_size_bytes: Some(24_672_000),
+                processed_ms: Some(42_700),
+                total_ms: Some(100_000),
+                quality: Some(24.0),
+            }),
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        let parsed_ev: JobEvent = serde_json::from_str(&ev_json).unwrap();
+        assert!(matches!(
+            parsed_ev,
+            JobEvent::NodeProgress {
+                telemetry: Some(ref t),
+                ..
+            } if t.fps == Some(24.3) && t.current_frame == Some(1024)
+        ));
+
+        for fmt in [
+            TargetSubtitleFormat::Srt,
+            TargetSubtitleFormat::Ass,
+            TargetSubtitleFormat::WebVtt,
+            TargetSubtitleFormat::Sup,
+            TargetSubtitleFormat::VobSub,
+        ] {
+            let j = serde_json::to_string(&fmt).unwrap();
+            let p: TargetSubtitleFormat = serde_json::from_str(&j).unwrap();
+            assert_eq!(p, fmt);
+        }
+        assert!(TargetSubtitleFormat::Sup.is_graphical());
+        assert!(TargetSubtitleFormat::VobSub.is_graphical());
+        assert!(!TargetSubtitleFormat::Srt.is_graphical());
+        assert!(!TargetSubtitleFormat::Ass.is_graphical());
+        assert!(!TargetSubtitleFormat::WebVtt.is_graphical());
     }
 }

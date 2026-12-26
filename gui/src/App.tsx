@@ -61,6 +61,7 @@ import {
   type JobSummary,
   type MediaGraph,
   type MuxTabState,
+  type NodeTelemetry,
   type PresetInfo,
   type SourceEntry,
   type ToolchainStatus,
@@ -139,7 +140,7 @@ function applyDemuxSidecarsFromSpec(
   });
 }
 
-function createEmptyMuxTab(): MuxTabState {
+function createEmptyMuxTab(cleanTempOnFailure = true): MuxTabState {
   return {
     id: makeUid("tab"),
     activeSubTab: "source",
@@ -164,7 +165,7 @@ function createEmptyMuxTab(): MuxTabState {
     extractChapters: true,
     extractAttachments: false,
     scratchDir: "",
-    cleanupPolicy: "delete_on_success_keep_on_error",
+    cleanupPolicy: cleanTempOnFailure ? "always_delete" : "delete_on_success_keep_on_error",
     verifyOutput: true,
     enableStreamingPipe: true,
     maxParallelCpu: recommendedCpuParallelism(),
@@ -202,7 +203,7 @@ export const App: React.FC = () => {
   const [nodeMetrics, setNodeMetrics] = useState<Record<string, NodeLiveMetrics>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab()]);
+  const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab(true)]);
   const tabsRef = useRef<MuxTabState[]>(tabs);
   tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
@@ -212,6 +213,9 @@ export const App: React.FC = () => {
 
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [cleanTempOnFailure, setCleanTempOnFailure] = useState(true);
+  const cleanTempOnFailureRef = useRef(true);
+  cleanTempOnFailureRef.current = cleanTempOnFailure;
   const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateReleaseInfo | null>(null);
@@ -297,6 +301,8 @@ export const App: React.FC = () => {
               started_at_unix_ms: remote.started_at_unix_ms ?? local.started_at_unix_ms ?? null,
               eta_seconds: remote.eta_seconds ?? local.eta_seconds ?? null,
               throughput_mb_s: remote.throughput_mb_s ?? local.throughput_mb_s ?? null,
+              active_node_percent: remote.active_node_percent ?? local.active_node_percent ?? null,
+              telemetry: remote.telemetry ?? local.telemetry ?? null,
             };
           }
           return remote;
@@ -349,7 +355,19 @@ export const App: React.FC = () => {
       .getAppSettings()
       .then((s) => {
         setAutoCheckUpdates(Boolean(s.auto_check_updates));
+        const cleanPref = s.clean_temp_on_failure !== false;
+        setCleanTempOnFailure(cleanPref);
+        cleanTempOnFailureRef.current = cleanPref;
         setSkippedUpdateVersion(s.skipped_update_version ?? null);
+        if (!cleanPref) {
+          setTabs((prev) =>
+            prev.map((tab) =>
+              tab.cleanupPolicy === "always_delete"
+                ? { ...tab, cleanupPolicy: "delete_on_success_keep_on_error" }
+                : tab
+            )
+          );
+        }
       })
       .catch(() => {
         // Default to enabled if settings cannot be read yet; backend still gates strictly.
@@ -446,6 +464,38 @@ export const App: React.FC = () => {
     [notify]
   );
 
+  const handleToggleCleanTempOnFailure = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const saved = await ipcApi.saveAppSettings({ clean_temp_on_failure: enabled });
+        const nextVal = saved.clean_temp_on_failure !== false;
+        setCleanTempOnFailure(nextVal);
+        cleanTempOnFailureRef.current = nextVal;
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.cleanupPolicy === "keep_all_intermediates"
+              ? tab
+              : {
+                  ...tab,
+                  cleanupPolicy: nextVal
+                    ? "always_delete"
+                    : "delete_on_success_keep_on_error",
+                }
+          )
+        );
+        notify(
+          nextVal ? "success" : "info",
+          nextVal
+            ? tRef.current("settings.temp.enabledNotice")
+            : tRef.current("settings.temp.disabledNotice")
+        );
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
   const handleSkipUpdateVersion = useCallback(
     async (version: string) => {
       try {
@@ -518,7 +568,11 @@ export const App: React.FC = () => {
     startedAtMs: number;
     lastNodeId?: string;
     lastLabel?: string;
+    lastNodePercent?: number | null;
     throughputMbS?: number | null;
+    telemetry?: NodeTelemetry | null;
+    fpsHistory: number[];
+    throughputHistory: number[];
   }
 
   const computeLinearJobMetrics = (
@@ -592,6 +646,8 @@ export const App: React.FC = () => {
             completed_nodes: Math.max(j.completed_nodes, tracker.completedIds.size),
             eta_seconds: etaSeconds,
             throughput_mb_s: tracker.throughputMbS ?? j.throughput_mb_s ?? null,
+            active_node_percent: tracker.lastNodePercent ?? j.active_node_percent ?? null,
+            telemetry: tracker.telemetry ?? j.telemetry ?? null,
           };
         });
 
@@ -605,8 +661,12 @@ export const App: React.FC = () => {
               ...next[jobId],
               nodeId: tracker.lastNodeId ?? next[jobId]?.nodeId ?? "",
               label: tracker.lastLabel ?? next[jobId]?.label,
+              nodePercent: tracker.lastNodePercent ?? next[jobId]?.nodePercent ?? null,
               throughputMbS: tracker.throughputMbS ?? next[jobId]?.throughputMbS ?? null,
               etaSeconds: comp ? comp.etaSeconds : next[jobId]?.etaSeconds ?? null,
+              telemetry: tracker.telemetry ?? next[jobId]?.telemetry ?? null,
+              fpsHistory: [...tracker.fpsHistory],
+              throughputHistory: [...tracker.throughputHistory],
             };
           }
           return next;
@@ -642,6 +702,8 @@ export const App: React.FC = () => {
           activeEtas: {},
           completedIds: new Set<string>(),
           startedAtMs: Date.now(),
+          fpsHistory: [],
+          throughputHistory: [],
         };
         jobProgressTrackerRef.current[jobId] = tr;
       }
@@ -659,6 +721,8 @@ export const App: React.FC = () => {
             activeEtas: {},
             completedIds: new Set<string>(),
             startedAtMs: startedNowMs,
+            fpsHistory: [],
+            throughputHistory: [],
           };
           setJobs((prev) =>
             prev.map((j) =>
@@ -673,6 +737,8 @@ export const App: React.FC = () => {
                     elapsed_ms: null,
                     eta_seconds: null,
                     throughput_mb_s: null,
+                    active_node_percent: 0,
+                    telemetry: null,
                   }
                 : j
             )
@@ -685,6 +751,10 @@ export const App: React.FC = () => {
           const tr = getOrCreateTracker(ev.job_id);
           tr.lastNodeId = ev.node_id;
           tr.lastLabel = ev.label;
+          tr.lastNodePercent = 0;
+          tr.telemetry = null;
+          tr.fpsHistory = [];
+          tr.throughputHistory = [];
           if (tr.nodePercents[ev.node_id] == null) {
             tr.nodePercents[ev.node_id] = 0;
           }
@@ -694,12 +764,22 @@ export const App: React.FC = () => {
               ...prev[ev.job_id],
               nodeId: ev.node_id,
               label: ev.label,
+              nodePercent: 0,
+              telemetry: null,
+              fpsHistory: [],
+              throughputHistory: [],
             },
           }));
           setJobs((prev) =>
             prev.map((j) =>
               j.job_id === ev.job_id
-                ? { ...j, status: "running", current_node: ev.label }
+                ? {
+                    ...j,
+                    status: "running",
+                    current_node: ev.label,
+                    active_node_percent: 0,
+                    telemetry: null,
+                  }
                 : j
             )
           );
@@ -712,11 +792,23 @@ export const App: React.FC = () => {
             const prevPct = tr.nodePercents[ev.node_id] ?? 0;
             tr.nodePercents[ev.node_id] = Math.max(prevPct, clamped);
             tr.lastNodeId = ev.node_id;
+            tr.lastNodePercent = clamped;
             if (ev.eta_seconds != null) {
               tr.activeEtas[ev.node_id] = ev.eta_seconds;
             }
             if (ev.throughput_mb_s != null) {
               tr.throughputMbS = ev.throughput_mb_s;
+              if (ev.throughput_mb_s > 0 && Number.isFinite(ev.throughput_mb_s)) {
+                tr.throughputHistory.push(ev.throughput_mb_s);
+                if (tr.throughputHistory.length > 40) tr.throughputHistory.shift();
+              }
+            }
+            if (ev.telemetry) {
+              tr.telemetry = ev.telemetry;
+              if (ev.telemetry.fps != null && ev.telemetry.fps > 0 && Number.isFinite(ev.telemetry.fps)) {
+                tr.fpsHistory.push(ev.telemetry.fps);
+                if (tr.fpsHistory.length > 40) tr.fpsHistory.shift();
+              }
             }
             dirtyJobIdsRef.current.add(ev.job_id);
             scheduleBatchedFlush();
@@ -784,6 +876,8 @@ export const App: React.FC = () => {
                     elapsed_ms: ev.elapsed_ms,
                     eta_seconds: null,
                     throughput_mb_s: null,
+                    active_node_percent: null,
+                    telemetry: null,
                   }
                 : j
             )
@@ -868,7 +962,7 @@ export const App: React.FC = () => {
   );
 
   const handleNewTab = useCallback(() => {
-    const t = createEmptyMuxTab();
+    const t = createEmptyMuxTab(cleanTempOnFailureRef.current);
     setTabs((prev) => [...prev, t]);
     setActiveTabId(t.id);
     setActiveNav("multiplexer");
@@ -880,7 +974,7 @@ export const App: React.FC = () => {
     if (idx < 0) return;
 
     if (current.length <= 1) {
-      const fresh = createEmptyMuxTab();
+      const fresh = createEmptyMuxTab(cleanTempOnFailureRef.current);
       tabsRef.current = [fresh];
       setTabs([fresh]);
       setActiveTabId(fresh.id);
@@ -1034,6 +1128,9 @@ export const App: React.FC = () => {
           output_path: targetOut,
           preferred_languages: preferredLanguages.length > 0 ? preferredLanguages : ["eng"],
           scratch_dir: current.scratchDir.trim() ? current.scratchDir.trim() : null,
+          cleanup_policy: cleanTempOnFailureRef.current
+            ? "always_delete"
+            : "delete_on_success_keep_on_error",
         });
 
         updateTab(tabId, (t) => {
@@ -1308,7 +1405,7 @@ export const App: React.FC = () => {
       });
       if (typeof picked !== "string" || !picked) return;
       const spec: JobSpec = await ipcApi.loadJobSpecFile(picked);
-      const newTab = createEmptyMuxTab();
+      const newTab = createEmptyMuxTab(cleanTempOnFailureRef.current);
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
       setActiveNav("multiplexer");
@@ -1704,6 +1801,7 @@ export const App: React.FC = () => {
             {activeNav === "batch" && (
               <BatchView
                 presets={presets}
+                cleanTempOnFailure={cleanTempOnFailure}
                 onBatchSubmitted={() => {
                   void refreshJobs();
                   setActiveNav("queue");
@@ -1745,13 +1843,15 @@ export const App: React.FC = () => {
 
             {activeNav === "settings" && (
               <SettingsView
-                currentVersion={meta?.app_version ?? "1.5.3"}
+                currentVersion={meta?.app_version ?? "1.6.0"}
                 autoCheckUpdates={autoCheckUpdates}
+                cleanTempOnFailure={cleanTempOnFailure}
                 skippedUpdateVersion={skippedUpdateVersion}
                 checkingUpdates={checkingUpdates}
                 availableUpdate={availableUpdate}
                 lastUpdateStatus={lastUpdateStatus}
                 onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+                onToggleCleanTempOnFailure={handleToggleCleanTempOnFailure}
                 onClearSkippedVersion={handleClearSkippedVersion}
                 onManualCheckUpdates={() => runUpdateCheck(true)}
                 onOpenUpdateModal={() => {
@@ -1803,7 +1903,7 @@ export const App: React.FC = () => {
 
       {updateModalOpen && availableUpdate && (
         <UpdateModal
-          currentVersion={meta?.app_version ?? "1.5.3"}
+          currentVersion={meta?.app_version ?? "1.6.0"}
           release={availableUpdate}
           hasRunningJobs={jobs.some((j) => j.status === "running")}
           onClose={() => setUpdateModalOpen(false)}

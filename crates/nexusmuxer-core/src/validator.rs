@@ -1,11 +1,13 @@
-use crate::scratch::{resolve_unique_dir_path, resolve_unique_file_path};
+use crate::scratch::{
+    resolve_effective_scratch_root, resolve_unique_dir_path, resolve_unique_file_path,
+};
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, ContainerFormat, DemuxSidecarKind, DolbyVisionProfile, DvConvertTargetProfile,
     DvProcessingMode, FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode,
     HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, Rational,
-    TargetAudioCodec, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
-    ValidationIssue, ValidationReport, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
-    VideoRateControl, VideoTranscodeSpec,
+    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction,
+    TrackDetails, TrackKind, ValidationIssue, ValidationReport, VideoEncoderBackend,
+    VideoFpsChangeMode, VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
 };
 use nexusmuxer_win32::free_disk_space_bytes;
 use std::collections::{HashMap, HashSet};
@@ -722,14 +724,74 @@ impl JobValidator {
                         add_demux_tool(graph, track, &mut required_tools);
                     }
                     required_tools.insert(ToolKind::SubtitleEdit);
+                    let target_is_graphical = ocr.target_format.is_graphical();
+                    match &spec.output {
+                        JobOutputMode::Mux {
+                            target_container: ContainerFormat::Mp4 | ContainerFormat::Mov,
+                            ..
+                        } if target_is_graphical => {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "MP4_GRAPHICAL_SUB_INCOMPATIBLE",
+                                format!(
+                                    "Target subtitle format {:?} is not supported in MP4/MOV containers.",
+                                    ocr.target_format
+                                ),
+                                Some("Choose SRT, ASS, or WebVTT, or switch the output container to Matroska (.mkv)."),
+                            );
+                        }
+                        JobOutputMode::Mux {
+                            target_container: ContainerFormat::WebM,
+                            ..
+                        } if ocr.target_format != TargetSubtitleFormat::WebVtt => {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "WEBM_SUBTITLE_INCOMPATIBLE",
+                                format!(
+                                    "Target subtitle format {:?} is not supported in WebM (WebVTT only).",
+                                    ocr.target_format
+                                ),
+                                Some("Choose WebVTT (.vtt) or switch the output container to Matroska (.mkv)."),
+                            );
+                        }
+                        JobOutputMode::Mux {
+                            target_container: ContainerFormat::MpegTs | ContainerFormat::M2ts,
+                            ..
+                        }
+                        | JobOutputMode::Bluray { .. }
+                            if ocr.target_format == TargetSubtitleFormat::VobSub =>
+                        {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Error,
+                                "TS_VOBSUB_INCOMPATIBLE",
+                                "DVD VobSub (.sub/.idx) is not supported in MPEG-TS/M2TS/Blu-ray output.".to_string(),
+                                Some("Choose Blu-ray PGS (.sup) or switch the output container to Matroska (.mkv)."),
+                            );
+                        }
+                        _ => {}
+                    }
                     if let TrackDetails::Subtitle(s) = &track.details {
-                        if !s.is_graphical {
+                        if !s.is_graphical && !target_is_graphical {
                             push_issue(
                                 &mut issues,
                                 IssueSeverity::Info,
                                 "SUBTITLE_ALREADY_TEXT",
                                 format!(
-                                    "Subtitle track #{} is already text-based ({:?}); seconv will convert it to {:?} without OCR.",
+                                    "Subtitle track #{} is text-based ({:?}); seconv will convert it directly to {:?} without OCR.",
+                                    track.index, s.format, ocr.target_format
+                                ),
+                                None,
+                            );
+                        } else if s.is_graphical && target_is_graphical {
+                            push_issue(
+                                &mut issues,
+                                IssueSeverity::Info,
+                                "SUBTITLE_IMAGE_TO_IMAGE",
+                                format!(
+                                    "Subtitle track #{} ({:?}) will be converted directly to {:?} (bitmap-to-bitmap, no OCR required).",
                                     track.index, s.format, ocr.target_format
                                 ),
                                 None,
@@ -866,7 +928,8 @@ impl JobValidator {
         );
 
         // Verify available free disk space on scratch and output volumes
-        let scratch_root = spec.scratch_dir.as_deref().unwrap_or(default_scratch_root);
+        let scratch_root_buf = resolve_effective_scratch_root(spec, default_scratch_root);
+        let scratch_root = scratch_root_buf.as_path();
         if let Ok(free_scratch) = free_disk_space_bytes(scratch_root) {
             let needed = estimated_peak_scratch_bytes.saturating_add(DISK_SAFETY_MARGIN_BYTES);
             if free_scratch < needed {
@@ -3677,5 +3740,104 @@ mod tests {
         assert!(validate_fel(FelBakeEncoderBackend::QsvEncC, 0.0).issues.iter().any(|i| i.code == "INVALID_FEL_QUALITY"));
         assert!(validate_fel(FelBakeEncoderBackend::X265, 0.0).is_valid);
         assert!(validate_fel(FelBakeEncoderBackend::NvEncC, 52.0).issues.iter().any(|i| i.code == "INVALID_FEL_QUALITY"));
+    }
+
+    #[test]
+    fn validates_graphical_and_webm_subtitle_target_formats() {
+        let g = sample_mkv_graph();
+        let tools = all_tools();
+        let hw = HardwareCapabilities::default();
+        let scratch = std::env::temp_dir();
+
+        let run_case = |output: JobOutputMode, target_format: TargetSubtitleFormat| {
+            let spec = JobSpec {
+                job_id: "sub_val_ut".into(),
+                inputs: vec![g.path.clone()],
+                output,
+                scratch_dir: Some(scratch.clone()),
+                track_ops: vec![TrackOperation {
+                    source_input_index: 0,
+                    source_track_index: 2,
+                    action: TrackAction::OcrSubtitle(nexusmuxer_protocol::SubtitleOcrSpec {
+                        target_format,
+                        language: Some("eng".into()),
+                        fix_common_errors: false,
+                    }),
+                    override_language: None,
+                    override_title: None,
+                    set_default: None,
+                    set_forced: None,
+                    delay_ms_override: None,
+                    frame_rate_override: None,
+                    demux_filename_override: None,
+                }],
+                cleanup_policy: CleanupPolicy::AlwaysDelete,
+                verify_output: false,
+            };
+            JobValidator::validate(&spec, std::slice::from_ref(&g), &tools, &hw, &scratch)
+        };
+
+        let mp4_out = JobOutputMode::Mux {
+            output_path: PathBuf::from("out.mp4"),
+            target_container: ContainerFormat::Mp4,
+            title: None,
+            keep_chapters: false,
+            keep_attachments: false,
+            external_chapters_input: None,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+        };
+        assert!(run_case(mp4_out.clone(), TargetSubtitleFormat::Sup)
+            .issues
+            .iter()
+            .any(|i| i.code == "MP4_GRAPHICAL_SUB_INCOMPATIBLE"));
+        assert!(run_case(mp4_out, TargetSubtitleFormat::VobSub)
+            .issues
+            .iter()
+            .any(|i| i.code == "MP4_GRAPHICAL_SUB_INCOMPATIBLE"));
+
+        let webm_out = JobOutputMode::Mux {
+            output_path: PathBuf::from("out.webm"),
+            target_container: ContainerFormat::WebM,
+            title: None,
+            keep_chapters: false,
+            keep_attachments: false,
+            external_chapters_input: None,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+        };
+        assert!(run_case(webm_out.clone(), TargetSubtitleFormat::Srt)
+            .issues
+            .iter()
+            .any(|i| i.code == "WEBM_SUBTITLE_INCOMPATIBLE"));
+        assert!(run_case(webm_out, TargetSubtitleFormat::WebVtt).is_valid);
+
+        let ts_out = JobOutputMode::Mux {
+            output_path: PathBuf::from("out.ts"),
+            target_container: ContainerFormat::MpegTs,
+            title: None,
+            keep_chapters: false,
+            keep_attachments: false,
+            external_chapters_input: None,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+        };
+        assert!(run_case(ts_out, TargetSubtitleFormat::VobSub)
+            .issues
+            .iter()
+            .any(|i| i.code == "TS_VOBSUB_INCOMPATIBLE"));
+
+        let mkv_out = JobOutputMode::Mux {
+            output_path: PathBuf::from("out.mkv"),
+            target_container: ContainerFormat::Matroska,
+            title: None,
+            keep_chapters: false,
+            keep_attachments: false,
+            external_chapters_input: None,
+            mp4_faststart: false,
+            mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+        };
+        assert!(run_case(mkv_out.clone(), TargetSubtitleFormat::Sup).is_valid);
+        assert!(run_case(mkv_out, TargetSubtitleFormat::VobSub).is_valid);
     }
 }

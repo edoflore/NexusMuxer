@@ -10,6 +10,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sun,
+  Trash2,
   WifiOff,
 } from "lucide-react";
 import { LOCALE_METAS, useI18n, type Locale } from "../i18n";
@@ -20,11 +21,13 @@ import { extractErrorMessage } from "../utils/format";
 interface SettingsViewProps {
   currentVersion: string;
   autoCheckUpdates: boolean;
+  cleanTempOnFailure: boolean;
   skippedUpdateVersion: string | null;
   checkingUpdates: boolean;
   availableUpdate: UpdateReleaseInfo | null;
   lastUpdateStatus: string | null;
   onToggleAutoCheckUpdates: (enabled: boolean) => Promise<void>;
+  onToggleCleanTempOnFailure: (enabled: boolean) => Promise<void>;
   onClearSkippedVersion: () => Promise<void>;
   onManualCheckUpdates: () => Promise<void>;
   onOpenUpdateModal: () => void;
@@ -34,11 +37,13 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentVersion,
   autoCheckUpdates,
+  cleanTempOnFailure,
   skippedUpdateVersion,
   checkingUpdates,
   availableUpdate,
   lastUpdateStatus,
   onToggleAutoCheckUpdates,
+  onToggleCleanTempOnFailure,
   onClearSkippedVersion,
   onManualCheckUpdates,
   onOpenUpdateModal,
@@ -204,6 +209,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </span>
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="panel-box">
+        <div className="panel-header">
+          <div className="prop-inline" style={{ gap: 6 }}>
+            <Trash2 size={14} />
+            <span>{t("settings.tempSection")}</span>
+          </div>
+          <span className={`badge ${cleanTempOnFailure ? "badge-hdr" : "badge-warn"}`}>
+            {cleanTempOnFailure
+              ? t("settings.temp.badgeAlwaysClean")
+              : t("settings.temp.badgeKeepInOutput")}
+          </span>
+        </div>
+        <div className="prop-section-body" style={{ gap: 10 }}>
+          <label className="update-toggle-card">
+            <input
+              type="checkbox"
+              checked={cleanTempOnFailure}
+              onChange={(e) => void onToggleCleanTempOnFailure(e.target.checked)}
+            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <strong style={{ fontSize: 12.5 }}>
+                {t("settings.temp.toggleLabel")}
+              </strong>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                {t("settings.temp.toggleDesc")}
+              </span>
+            </div>
+          </label>
         </div>
       </div>
 

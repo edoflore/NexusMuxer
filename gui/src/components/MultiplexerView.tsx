@@ -1260,7 +1260,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                                             : "badge-atmos"
                                       }`}
                                     >
-                                      {formatActionSummary(row.operation.action, t)}
+                                      {formatActionSummary(row.operation.action, t, row.track)}
                                     </span>
                                   </td>
                                   <td className="mono">{effLang}</td>
@@ -1752,7 +1752,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                         type="text"
                         style={{ flex: 1 }}
                         value={tab.scratchDir}
-                        placeholder={t("mux.systemDefaultPlaceholder")}
+                        placeholder={
+                          tab.cleanupPolicy === "always_delete"
+                            ? t("mux.systemDefaultPlaceholder")
+                            : t("mux.outputFolderPlaceholder")
+                        }
                         onChange={(e) =>
                           updateCurrent((prev) => ({ ...prev, scratchDir: e.target.value }))
                         }

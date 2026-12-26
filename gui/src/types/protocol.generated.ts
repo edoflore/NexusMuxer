@@ -72,7 +72,7 @@ export type CustomSubtitleRule =
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "TargetSubtitleFormat".
  */
-export type TargetSubtitleFormat = "srt" | "ass" | "web_vtt";
+export type TargetSubtitleFormat = ("srt" | "ass" | "web_vtt") | "sup" | "vob_sub";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "ContainerFormat".
@@ -888,6 +888,7 @@ export type JobEvent =
       job_id: string;
       node_id: string;
       percent: number;
+      telemetry?: NodeTelemetry | null;
       throughput_mb_s?: number | null;
     }
   | {
@@ -1014,6 +1015,7 @@ export type IpcRequest =
   | {
       method: "apply_preset";
       params: {
+        cleanup_policy?: CleanupPolicy | null;
         inputs: string[];
         output_path: string;
         preferred_languages?: string[] | null;
@@ -1034,6 +1036,7 @@ export type IpcRequest =
   | {
       method: "submit_batch";
       params: {
+        cleanup_policy?: CleanupPolicy | null;
         enable_streaming_pipe?: boolean | null;
         extensions?: string[] | null;
         input_dir: string;
@@ -1247,6 +1250,7 @@ export interface BatchSkippedFile {
  * via the `definition` "JobSummary".
  */
 export interface JobSummary {
+  active_node_percent?: number | null;
   completed_nodes: number;
   created_at_unix_ms: number;
   current_node?: string | null;
@@ -1260,8 +1264,33 @@ export interface JobSummary {
   progress_percent: number;
   started_at_unix_ms?: number | null;
   status: JobQueueStatus;
+  telemetry?: NodeTelemetry | null;
   throughput_mb_s?: number | null;
   total_nodes: number;
+}
+/**
+ * Optional detailed live metrics emitted alongside `JobEvent::NodeProgress` (populated primarily by video encoders such as FFmpeg, NVEncC64, QSVEncC64, VCEEncC64, and vspipe).
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "NodeTelemetry".
+ */
+export interface NodeTelemetry {
+  bitrate_kbps?: number | null;
+  current_frame?: number | null;
+  est_output_size_bytes?: number | null;
+  fps?: number | null;
+  output_size_bytes?: number | null;
+  processed_ms?: number | null;
+  /**
+   * Quantizer / quality readout reported by the encoder (e.g. FFmpeg `q=28.0`).
+   */
+  quality?: number | null;
+  /**
+   * Realtime speed multiplier (e.g. `0.59` for `0.59x`).
+   */
+  speed?: number | null;
+  total_frames?: number | null;
+  total_ms?: number | null;
 }
 /**
  * Declarative definition of a custom Smart Preset saved by the user in `%AppData%\NexusMuxer\presets\<id>.json`.

@@ -1,8 +1,9 @@
-use nexusmuxer_protocol::{CleanupPolicy, JobOutputMode, SCRATCH_JOB_PREFIX};
+use nexusmuxer_protocol::{CleanupPolicy, JobOutputMode, JobSpec, SCRATCH_JOB_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::{info, warn};
 
 const MANIFEST_FILENAME: &str = "manifest.json";
@@ -168,7 +169,7 @@ impl ScratchManager {
 
         if should_delete && self.workspace_dir.exists() {
             info!("Cleaning up scratch workspace: {}", self.workspace_dir.display());
-            tokio::fs::remove_dir_all(&self.workspace_dir).await?;
+            remove_dir_all_with_retry(&self.workspace_dir).await?;
         }
         Ok(())
     }
@@ -184,6 +185,90 @@ impl ScratchManager {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         tokio::fs::write(&tmp, data).await?;
         Self::commit_atomic(&tmp, &target).await
+    }
+}
+
+/// Returns the directory containing the job's final output (used as the scratch root
+/// when the user disables automatic temp cleanup so incomplete files live beside the output).
+pub fn resolve_output_parent_dir(output: &JobOutputMode) -> Option<PathBuf> {
+    match output {
+        JobOutputMode::Mux { output_path, .. } => output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        JobOutputMode::Bluray { output_path, .. } => output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        JobOutputMode::Demux { output_dir, .. } => {
+            (!output_dir.as_os_str().is_empty()).then(|| output_dir.clone())
+        }
+    }
+}
+
+/// Resolves the effective scratch root for a job:
+/// - Explicit `spec.scratch_dir` always wins.
+/// - Otherwise, when `cleanup_policy != AlwaysDelete`, temporary files are placed in the
+///   final output directory so incomplete files remain accessible to the user.
+/// - Otherwise (`AlwaysDelete`), `default_scratch_root` is used (and wiped unconditionally on exit).
+pub fn resolve_effective_scratch_root(spec: &JobSpec, default_scratch_root: &Path) -> PathBuf {
+    if let Some(dir) = spec
+        .scratch_dir
+        .as_ref()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        return dir.clone();
+    }
+    if spec.cleanup_policy != CleanupPolicy::AlwaysDelete {
+        if let Some(out_dir) = resolve_output_parent_dir(&spec.output) {
+            return out_dir;
+        }
+    }
+    default_scratch_root.to_path_buf()
+}
+
+fn is_retryable_cleanup_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Removes a file with short progressive retries to handle brief Windows sharing violations
+/// immediately after a child process bound to the Win32 Job Object is terminated.
+pub async fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    let delays_ms: [u64; 15] = [
+        30, 30, 50, 50, 100, 100, 100, 150, 150, 200, 200, 200, 200, 200, 200,
+    ];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_retryable_cleanup_error(&e) && attempt < delays_ms.len() => {
+                tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Recursively removes a directory with short progressive retries to handle brief Windows
+/// sharing violations after child process termination.
+pub async fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    let delays_ms: [u64; 15] = [
+        30, 30, 50, 50, 100, 100, 100, 150, 150, 200, 200, 200, 200, 200, 200,
+    ];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::remove_dir_all(path).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_retryable_cleanup_error(&e) && attempt < delays_ms.len() => {
+                tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 

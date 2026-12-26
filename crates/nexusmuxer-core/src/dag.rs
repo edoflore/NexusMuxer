@@ -1,4 +1,4 @@
-use crate::scratch::ScratchManager;
+use crate::scratch::{remove_dir_all_with_retry, remove_file_with_retry, ScratchManager};
 use crate::supervisor::{
     run_supervised, run_supervised_pipe, PipeStageSpec, RunCommandSpec, RunPipeSpec,
     SupervisorError,
@@ -131,6 +131,8 @@ pub struct DagExecutionPlan {
     pub job_id: String,
     pub scratch_root: PathBuf,
     pub final_output_path: Option<PathBuf>,
+    pub demux_output_dir: Option<PathBuf>,
+    pub bluray_folder_output: Option<PathBuf>,
     pub cleanup_policy: CleanupPolicy,
     pub max_parallel_cpu: usize,
     pub max_parallel_gpu: usize,
@@ -264,6 +266,7 @@ impl DagExecutor {
         let mut running_gpu = 0usize;
         let mut running_heavy_io = false;
         let mut running: JoinSet<(String, Result<u64, SupervisorError>)> = JoinSet::new();
+        let mut committed_external_outputs: Vec<PathBuf> = Vec::new();
 
         let outcome: Result<(), DagError> = async {
             while completed_count < total_nodes {
@@ -402,6 +405,9 @@ impl DagExecutor {
                         let node = &nodes_by_id[&node_id];
                         for (part_path, final_path) in &node.atomic_commits {
                             ScratchManager::commit_atomic(part_path, final_path).await?;
+                            if !final_path.starts_with(scratch.workspace_dir()) {
+                                committed_external_outputs.push(final_path.clone());
+                            }
                         }
                         scratch
                             .mark_node_completed(
@@ -462,6 +468,7 @@ impl DagExecutor {
                                 percent: 100.0,
                                 throughput_mb_s: None,
                                 eta_seconds: Some(0),
+                                telemetry: None,
                             });
                             let _ = event_tx.send(JobEvent::NodeCompleted {
                                 job_id: plan.job_id.clone(),
@@ -495,6 +502,46 @@ impl DagExecutor {
         drop(job_object);
 
         let succeeded = outcome.is_ok();
+        if !succeeded && plan.cleanup_policy == CleanupPolicy::AlwaysDelete {
+            // Remove every partial `.part.*` artifact (including ones outside the scratch workspace).
+            for node in &plan.nodes {
+                for (part_path, _) in &node.atomic_commits {
+                    if let Err(e) = remove_file_with_retry(part_path).await {
+                        warn!(
+                            "Failed to remove partial file '{}': {e}",
+                            part_path.display()
+                        );
+                    }
+                }
+            }
+            // Remove outputs committed outside the scratch workspace (e.g. partial Demux tracks).
+            for out_path in &committed_external_outputs {
+                if let Err(e) = remove_file_with_retry(out_path).await {
+                    warn!(
+                        "Failed to remove partial output '{}': {e}",
+                        out_path.display()
+                    );
+                }
+            }
+            if let Some(bd_dir) = &plan.bluray_folder_output {
+                for sub in ["BDMV", "CERTIFICATE"] {
+                    let sub_path = bd_dir.join(sub);
+                    if sub_path.exists() {
+                        if let Err(e) = remove_dir_all_with_retry(&sub_path).await {
+                            warn!(
+                                "Failed to remove Blu-ray temp directory '{}': {e}",
+                                sub_path.display()
+                            );
+                        }
+                    }
+                }
+                let _ = tokio::fs::remove_dir(bd_dir).await;
+            }
+            if let Some(demux_dir) = &plan.demux_output_dir {
+                // Only remove the directory if completely empty so existing user files are untouched.
+                let _ = tokio::fs::remove_dir(demux_dir).await;
+            }
+        }
         if let Err(e) = scratch.apply_cleanup(plan.cleanup_policy, succeeded).await {
             error!("Error while cleaning up scratch directory: {e}");
         }
@@ -759,6 +806,8 @@ mod tests {
             job_id: "test".into(),
             scratch_root: std::env::temp_dir(),
             final_output_path: None,
+            demux_output_dir: None,
+            bluray_folder_output: None,
             cleanup_policy: CleanupPolicy::AlwaysDelete,
             max_parallel_cpu: 2,
             max_parallel_gpu: 1,
@@ -855,5 +904,95 @@ mod tests {
             "chapters.part.xml".into(),
         ];
         assert!(!is_heavy_sequential_io_node(&chapters_node));
+    }
+
+    #[tokio::test]
+    async fn always_delete_removes_scratch_and_external_part_files_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "nexmux_dag_clean_{}",
+            ScratchManager::generate_job_id()
+        ));
+        let scratch_root = base.join("scratch");
+        let out_dir = base.join("out");
+        tokio::fs::create_dir_all(&scratch_root).await.unwrap();
+        tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+        let ext_part = out_dir.join("movie_muxed.part.mkv");
+        let ext_final = out_dir.join("movie_muxed.mkv");
+        tokio::fs::write(&ext_part, b"partial-data").await.unwrap();
+
+        let mut fail_node = dummy_node("fail_step", NodeResource::CpuIo, &[]);
+        fail_node.program = PathBuf::from("nonexistent_nexmux_tool_xyz.exe");
+        fail_node.atomic_commits = vec![(ext_part.clone(), ext_final)];
+
+        let plan = DagExecutionPlan {
+            job_id: "clean_always".into(),
+            scratch_root: scratch_root.clone(),
+            final_output_path: None,
+            demux_output_dir: None,
+            bluray_folder_output: None,
+            cleanup_policy: CleanupPolicy::AlwaysDelete,
+            max_parallel_cpu: 1,
+            max_parallel_gpu: 1,
+            priority: ProcessPriority::BelowNormal,
+            nodes: vec![fail_node],
+        };
+        let ws = ScratchManager::new(&scratch_root, "clean_always")
+            .workspace_dir()
+            .to_path_buf();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let res = DagExecutor::execute(plan, tx, cancel_rx).await;
+        assert!(res.is_err());
+        assert!(!ws.exists(), "scratch workspace must be removed");
+        assert!(!ext_part.exists(), "external .part file must be removed");
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn delete_on_success_keeps_scratch_and_part_files_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "nexmux_dag_keep_{}",
+            ScratchManager::generate_job_id()
+        ));
+        let scratch_root = base.join("scratch");
+        let out_dir = base.join("out");
+        tokio::fs::create_dir_all(&scratch_root).await.unwrap();
+        tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+        let ext_part = out_dir.join("movie_muxed.part.mkv");
+        let ext_final = out_dir.join("movie_muxed.mkv");
+        tokio::fs::write(&ext_part, b"partial-data").await.unwrap();
+
+        let mut fail_node = dummy_node("fail_step", NodeResource::CpuIo, &[]);
+        fail_node.program = PathBuf::from("nonexistent_nexmux_tool_xyz.exe");
+        fail_node.atomic_commits = vec![(ext_part.clone(), ext_final)];
+
+        let plan = DagExecutionPlan {
+            job_id: "keep_on_err".into(),
+            scratch_root: scratch_root.clone(),
+            final_output_path: None,
+            demux_output_dir: None,
+            bluray_folder_output: None,
+            cleanup_policy: CleanupPolicy::DeleteOnSuccessKeepOnError,
+            max_parallel_cpu: 1,
+            max_parallel_gpu: 1,
+            priority: ProcessPriority::BelowNormal,
+            nodes: vec![fail_node],
+        };
+        let ws = ScratchManager::new(&scratch_root, "keep_on_err")
+            .workspace_dir()
+            .to_path_buf();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let res = DagExecutor::execute(plan, tx, cancel_rx).await;
+        assert!(res.is_err());
+        assert!(ws.exists(), "scratch workspace must be kept when policy keeps on error");
+        assert!(ext_part.exists(), "external .part file must be kept when policy keeps on error");
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
     }
 }

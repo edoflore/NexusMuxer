@@ -28,6 +28,8 @@ pub const UPDATE_PROGRESS_EVENT: &str = "nexusmuxer://update-progress";
 
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/edoflore/nexusmuxer/releases/latest";
+pub const GITHUB_LATEST_RELEASE_WEB_URL: &str =
+    "https://github.com/edoflore/nexusmuxer/releases/latest";
 pub const GITHUB_RELEASE_PAGE_PREFIX: &str = "https://github.com/edoflore/nexusmuxer/releases";
 pub const GITHUB_ASSET_DOWNLOAD_PREFIX: &str =
     "https://github.com/edoflore/nexusmuxer/releases/download/";
@@ -48,6 +50,8 @@ const MIN_FREE_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const MAX_REDIRECTS: usize = 5;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
+const RELEASE_CACHE_FILENAME: &str = "latest-release-cache.json";
+const MAX_ETAG_LEN: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,6 +324,201 @@ pub fn parse_sha256sums(content: &str, expected_filename: &str) -> Option<String
     None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedReleaseMetadata {
+    etag: String,
+    raw_json: String,
+}
+
+enum ApiMetadataResponse {
+    Ok {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+    NotModified,
+    RateLimitedOrForbidden {
+        status: u32,
+        rate_limit_remaining: Option<u32>,
+        rate_limit_reset_unix: Option<u64>,
+        retry_after_secs: Option<u64>,
+    },
+}
+
+fn sanitize_etag(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_LEN {
+        return None;
+    }
+    if trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn load_cached_release_metadata() -> Option<CachedReleaseMetadata> {
+    let path = updates_cache_dir().ok()?.join(RELEASE_CACHE_FILENAME);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_METADATA_BYTES + 4096 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let mut cached: CachedReleaseMetadata = serde_json::from_str(&raw).ok()?;
+    cached.etag = sanitize_etag(&cached.etag)?;
+    Some(cached)
+}
+
+fn save_cached_release_metadata(etag: &str, raw_json: &str) {
+    let Some(clean_etag) = sanitize_etag(etag) else {
+        return;
+    };
+    let Ok(dir) = updates_cache_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = CachedReleaseMetadata {
+        etag: clean_etag,
+        raw_json: raw_json.to_string(),
+    };
+    let Ok(serialized) = serde_json::to_string(&entry) else {
+        return;
+    };
+    let final_path = dir.join(RELEASE_CACHE_FILENAME);
+    let part_path = dir.join("latest-release-cache.part.json");
+    if std::fs::write(&part_path, serialized).is_ok() {
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        if std::fs::rename(&part_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&part_path);
+        }
+    }
+}
+
+fn parse_tag_from_release_page_url(raw_url: &str) -> Result<(String, Version, String), String> {
+    let parsed = validate_https_url(
+        raw_url,
+        ALLOWED_RELEASE_PAGE_HOSTS,
+        Some(GITHUB_RELEASE_PAGE_PREFIX),
+    )?;
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .ok_or_else(|| "Release redirect URL has no path segments.".to_string())?
+        .collect();
+    if segments.len() != 5
+        || !segments[0].eq_ignore_ascii_case("edoflore")
+        || !segments[1].eq_ignore_ascii_case("nexusmuxer")
+        || !segments[2].eq_ignore_ascii_case("releases")
+        || !segments[3].eq_ignore_ascii_case("tag")
+    {
+        return Err("Release redirect URL does not point to a valid release tag.".to_string());
+    }
+    let tag = segments[4];
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err("Release tag contains unexpected characters.".to_string());
+    }
+    let remote_ver = parse_release_semver(tag)
+        .ok_or_else(|| format!("Release tag '{tag}' is not a valid semantic version."))?;
+    if !remote_ver.pre.is_empty() {
+        return Err(format!("Ignoring prerelease tag '{tag}'."));
+    }
+    let html_url = format!("https://github.com/{}/{}/releases/tag/{tag}", segments[0], segments[1]);
+    Ok((tag.to_string(), remote_ver, html_url))
+}
+
+fn build_fallback_release_info(
+    tag_name: &str,
+    remote_ver: &Version,
+    html_url: &str,
+    current_version: &Version,
+    install_kind: InstallKind,
+    checksums_text: Option<&str>,
+) -> Result<Option<UpdateReleaseInfo>, String> {
+    if !remote_ver.pre.is_empty() || remote_ver <= current_version {
+        return Ok(None);
+    }
+
+    let valid_html_url = validate_https_url(
+        html_url,
+        ALLOWED_RELEASE_PAGE_HOSTS,
+        Some(GITHUB_RELEASE_PAGE_PREFIX),
+    )?;
+    let asset_name = canonical_asset_filename(remote_ver, install_kind);
+    let asset_url = validate_https_url(
+        &format!("{GITHUB_ASSET_DOWNLOAD_PREFIX}{tag_name}/{asset_name}"),
+        ALLOWED_DOWNLOAD_HOSTS,
+        Some(GITHUB_ASSET_DOWNLOAD_PREFIX),
+    )?;
+    let checksums_url = validate_https_url(
+        &format!("{GITHUB_ASSET_DOWNLOAD_PREFIX}{tag_name}/{CHECKSUMS_FILENAME}"),
+        ALLOWED_DOWNLOAD_HOSTS,
+        Some(GITHUB_ASSET_DOWNLOAD_PREFIX),
+    )?;
+
+    let can_auto_install = checksums_text
+        .and_then(|txt| parse_sha256sums(txt, &asset_name))
+        .is_some();
+
+    let body = if can_auto_install {
+        "Release notes could not be loaded because the GitHub API rate limit was reached. Click 'View on GitHub' to read the full changelog; automatic SHA-256 verified installation remains available.".to_string()
+    } else {
+        "Release notes could not be loaded because the GitHub API rate limit was reached. Click 'View on GitHub' to inspect and download this release.".to_string()
+    };
+
+    Ok(Some(UpdateReleaseInfo {
+        version: remote_ver.to_string(),
+        tag_name: tag_name.to_string(),
+        release_name: format!("NexusMuxer v{remote_ver}"),
+        body,
+        published_at: None,
+        html_url: valid_html_url.to_string(),
+        install_kind,
+        asset_name: Some(asset_name),
+        asset_url: Some(asset_url.to_string()),
+        asset_size: None,
+        checksums_url: Some(checksums_url.to_string()),
+        can_auto_install,
+    }))
+}
+
+fn format_rate_limit_error(
+    status: u32,
+    rate_limit_remaining: Option<u32>,
+    rate_limit_reset_unix: Option<u64>,
+    retry_after_secs: Option<u64>,
+    now_unix: u64,
+    fallback_err: &str,
+) -> String {
+    if status == 429 || rate_limit_remaining == Some(0) {
+        let wait_secs = retry_after_secs.or_else(|| {
+            rate_limit_reset_unix.and_then(|reset| reset.checked_sub(now_unix))
+        });
+        let wait_hint = match wait_secs {
+            Some(secs) => {
+                let mins = ((secs + 59) / 60).max(1);
+                format!(", retry in ~{mins} min")
+            }
+            None => String::new(),
+        };
+        format!(
+            "GitHub API rate limit reached (HTTP {status}{wait_hint}) and web fallback failed ({fallback_err}). Please try again later."
+        )
+    } else {
+        format!(
+            "Update server returned HTTP status {status} and web fallback failed ({fallback_err})."
+        )
+    }
+}
+
 fn parse_github_release(
     raw_json: &str,
     current_version: &Version,
@@ -436,8 +635,9 @@ mod win_imp {
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
         WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_FEATURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
+        WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
     };
     use windows_sys::Win32::Security::WinTrust::{
         WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
@@ -610,6 +810,350 @@ mod win_imp {
         Ok(loc)
     }
 
+    fn query_header_string(
+        request: *mut c_void,
+        info_level: u32,
+        custom_name: Option<&str>,
+    ) -> Option<String> {
+        let name_w = custom_name.map(to_wide_z);
+        let name_ptr = name_w
+            .as_ref()
+            .map_or(std::ptr::null(), |w| w.as_ptr());
+        let mut byte_len: u32 = 0;
+        unsafe {
+            WinHttpQueryHeaders(
+                request,
+                info_level,
+                name_ptr,
+                std::ptr::null_mut(),
+                &mut byte_len,
+                std::ptr::null_mut(),
+            );
+        }
+        if byte_len == 0 || byte_len > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize + 1) / 2 + 1];
+        let mut actual_len = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request,
+                info_level,
+                name_ptr,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut actual_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || actual_len == 0 {
+            return None;
+        }
+        let u16_len = (actual_len as usize) / 2;
+        let val = String::from_utf16_lossy(&buf[..u16_len])
+            .trim()
+            .trim_end_matches('\0')
+            .to_string();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val)
+        }
+    }
+
+    fn read_response_bytes(
+        req: *mut c_void,
+        content_len: Option<u64>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(len) = content_len {
+            if len > max_bytes {
+                return Err(format!(
+                    "Server response exceeds maximum allowed size ({max_bytes} bytes)."
+                ));
+            }
+        }
+        let mut data = Vec::with_capacity(content_len.unwrap_or(8192).min(max_bytes) as usize);
+        let mut chunk = vec![0u8; 16 * 1024];
+        loop {
+            let mut bytes_read: u32 = 0;
+            let ok = unsafe {
+                WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr().cast::<c_void>(),
+                    chunk.len() as u32,
+                    &mut bytes_read,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to read HTTPS response body (error {err})."));
+            }
+            if bytes_read == 0 {
+                break;
+            }
+            if data.len() as u64 + bytes_read as u64 > max_bytes {
+                return Err(format!(
+                    "Server response exceeds maximum allowed size ({max_bytes} bytes)."
+                ));
+            }
+            data.extend_from_slice(&chunk[..bytes_read as usize]);
+        }
+        Ok(data)
+    }
+
+    pub fn winhttp_get_github_api_metadata(
+        if_none_match: Option<&str>,
+    ) -> Result<ApiMetadataResponse, String> {
+        let mut current = validate_https_url(
+            GITHUB_LATEST_RELEASE_URL,
+            ALLOWED_API_HOSTS,
+            Some(GITHUB_LATEST_RELEASE_URL),
+        )?;
+        let session = open_secure_session(15_000)?;
+        let clean_etag = if_none_match.and_then(sanitize_etag);
+
+        for hop in 0..=MAX_REDIRECTS {
+            let host = current
+                .host_str()
+                .ok_or_else(|| "URL is missing a host name.".to_string())?
+                .to_string();
+            let port = current.port_or_known_default().unwrap_or(443);
+            let object_name = match current.query() {
+                Some(q) => format!("{}?{q}", current.path()),
+                None => current.path().to_string(),
+            };
+
+            let host_w = to_wide_z(&host);
+            let raw_conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+            if raw_conn.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to connect to '{host}' (error {err})."));
+            }
+            let conn = WinHttpHandle(raw_conn);
+
+            let verb_w = to_wide_z("GET");
+            let obj_w = to_wide_z(&object_name);
+            let raw_req = unsafe {
+                WinHttpOpenRequest(
+                    conn.0,
+                    verb_w.as_ptr(),
+                    obj_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            };
+            if raw_req.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to create HTTPS request (error {err})."));
+            }
+            let req = WinHttpHandle(raw_req);
+
+            let disable_redirects: u32 = WINHTTP_DISABLE_REDIRECTS;
+            let enable_revocation: u32 = WINHTTP_ENABLE_SSL_REVOCATION;
+            unsafe {
+                WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    (&disable_redirects as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_ENABLE_FEATURE,
+                    (&enable_revocation as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            if host.eq_ignore_ascii_case("api.github.com") {
+                let mut hdrs = String::from(
+                    "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
+                );
+                if let Some(etag) = clean_etag.as_deref() {
+                    hdrs.push_str(&format!("If-None-Match: {etag}\r\n"));
+                }
+                let headers_w = to_wide_z(&hdrs);
+                unsafe {
+                    WinHttpAddRequestHeaders(
+                        req.0,
+                        headers_w.as_ptr(),
+                        u32::MAX,
+                        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                    );
+                }
+            }
+
+            let sent = unsafe {
+                WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0)
+            };
+            if sent == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("HTTPS request failed (error {err})."));
+            }
+
+            let received = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
+            if received == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to receive HTTPS response (error {err})."));
+            }
+
+            let status = query_status_code(req.0)?;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop >= MAX_REDIRECTS {
+                    return Err("Too many HTTP redirects while contacting update server.".to_string());
+                }
+                let loc = query_location_header(req.0)?;
+                let joined = current
+                    .join(&loc)
+                    .map_err(|e| format!("Invalid redirect Location URL: {e}"))?;
+                current = validate_https_url(joined.as_str(), ALLOWED_API_HOSTS, None)?;
+                continue;
+            }
+
+            if status == 304 {
+                return Ok(ApiMetadataResponse::NotModified);
+            }
+
+            if matches!(status, 403 | 429) {
+                let rate_limit_remaining =
+                    query_header_string(req.0, WINHTTP_QUERY_CUSTOM, Some("X-RateLimit-Remaining"))
+                        .and_then(|s| s.parse::<u32>().ok());
+                let rate_limit_reset_unix =
+                    query_header_string(req.0, WINHTTP_QUERY_CUSTOM, Some("X-RateLimit-Reset"))
+                        .and_then(|s| s.parse::<u64>().ok());
+                let retry_after_secs =
+                    query_header_string(req.0, WINHTTP_QUERY_RETRY_AFTER, None)
+                        .and_then(|s| s.parse::<u64>().ok());
+                return Ok(ApiMetadataResponse::RateLimitedOrForbidden {
+                    status,
+                    rate_limit_remaining,
+                    rate_limit_reset_unix,
+                    retry_after_secs,
+                });
+            }
+
+            if !(200..300).contains(&status) {
+                return Err(format!("Update server returned HTTP status {status}."));
+            }
+
+            let etag = query_header_string(req.0, WINHTTP_QUERY_ETAG, None)
+                .and_then(|s| sanitize_etag(&s));
+            let content_len = query_content_length(req.0);
+            let bytes = read_response_bytes(req.0, content_len, MAX_METADATA_BYTES)?;
+            return Ok(ApiMetadataResponse::Ok { bytes, etag });
+        }
+
+        Err("Too many HTTP redirects while contacting update server.".to_string())
+    }
+
+    pub fn winhttp_resolve_latest_release_redirect() -> Result<String, String> {
+        let mut current = validate_https_url(
+            GITHUB_LATEST_RELEASE_WEB_URL,
+            ALLOWED_RELEASE_PAGE_HOSTS,
+            Some(GITHUB_RELEASE_PAGE_PREFIX),
+        )?;
+        let session = open_secure_session(15_000)?;
+
+        for hop in 0..=MAX_REDIRECTS {
+            let host = current
+                .host_str()
+                .ok_or_else(|| "URL is missing a host name.".to_string())?
+                .to_string();
+            let port = current.port_or_known_default().unwrap_or(443);
+            let object_name = match current.query() {
+                Some(q) => format!("{}?{q}", current.path()),
+                None => current.path().to_string(),
+            };
+
+            let host_w = to_wide_z(&host);
+            let raw_conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+            if raw_conn.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to connect to '{host}' (error {err})."));
+            }
+            let conn = WinHttpHandle(raw_conn);
+
+            let verb_w = to_wide_z("GET");
+            let obj_w = to_wide_z(&object_name);
+            let raw_req = unsafe {
+                WinHttpOpenRequest(
+                    conn.0,
+                    verb_w.as_ptr(),
+                    obj_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            };
+            if raw_req.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to create HTTPS request (error {err})."));
+            }
+            let req = WinHttpHandle(raw_req);
+
+            let disable_redirects: u32 = WINHTTP_DISABLE_REDIRECTS;
+            let enable_revocation: u32 = WINHTTP_ENABLE_SSL_REVOCATION;
+            unsafe {
+                WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    (&disable_redirects as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_ENABLE_FEATURE,
+                    (&enable_revocation as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            let sent = unsafe {
+                WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0)
+            };
+            if sent == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("HTTPS request failed (error {err})."));
+            }
+
+            let received = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
+            if received == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Failed to receive HTTPS response (error {err})."));
+            }
+
+            let status = query_status_code(req.0)?;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop >= MAX_REDIRECTS {
+                    return Err("Too many HTTP redirects on release page fallback.".to_string());
+                }
+                let loc = query_location_header(req.0)?;
+                let joined = current
+                    .join(&loc)
+                    .map_err(|e| format!("Invalid redirect Location URL: {e}"))?;
+                let validated = validate_https_url(
+                    joined.as_str(),
+                    ALLOWED_RELEASE_PAGE_HOSTS,
+                    Some(GITHUB_RELEASE_PAGE_PREFIX),
+                )?;
+                if parse_tag_from_release_page_url(validated.as_str()).is_ok() {
+                    return Ok(validated.to_string());
+                }
+                current = validated;
+                continue;
+            }
+
+            return Err(format!(
+                "Expected redirect from GitHub releases/latest, got HTTP {status}."
+            ));
+        }
+
+        Err("Too many HTTP redirects on release page fallback.".to_string())
+    }
+
     /// Executes an HTTPS GET request following up to `MAX_REDIRECTS` redirects,
     /// validating every hop against `allowed_hosts` and returning the open handles.
     fn open_verified_get_stream(
@@ -741,37 +1285,7 @@ mod win_imp {
             initial_required_prefix,
             receive_timeout_ms,
         )?;
-        if let Some(len) = content_len {
-            if len > max_bytes {
-                return Err(format!("Server response exceeds maximum allowed size ({max_bytes} bytes)."));
-            }
-        }
-
-        let mut data = Vec::with_capacity(content_len.unwrap_or(8192).min(max_bytes) as usize);
-        let mut chunk = vec![0u8; 16 * 1024];
-        loop {
-            let mut bytes_read: u32 = 0;
-            let ok = unsafe {
-                WinHttpReadData(
-                    req.0,
-                    chunk.as_mut_ptr().cast::<c_void>(),
-                    chunk.len() as u32,
-                    &mut bytes_read,
-                )
-            };
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                return Err(format!("Failed to read HTTPS response body (error {err})."));
-            }
-            if bytes_read == 0 {
-                break;
-            }
-            if data.len() as u64 + bytes_read as u64 > max_bytes {
-                return Err(format!("Server response exceeds maximum allowed size ({max_bytes} bytes)."));
-            }
-            data.extend_from_slice(&chunk[..bytes_read as usize]);
-        }
-        Ok(data)
+        read_response_bytes(req.0, content_len, max_bytes)
     }
 
     pub fn winhttp_download_to_file<F>(
@@ -958,6 +1472,16 @@ mod win_imp {
 mod win_imp {
     use super::*;
 
+    pub fn winhttp_get_github_api_metadata(
+        _if_none_match: Option<&str>,
+    ) -> Result<ApiMetadataResponse, String> {
+        Err("Native HTTPS update checks are only supported on Windows.".to_string())
+    }
+
+    pub fn winhttp_resolve_latest_release_redirect() -> Result<String, String> {
+        Err("Native HTTPS update checks are only supported on Windows.".to_string())
+    }
+
     pub fn winhttp_get_bytes(
         _url: &str,
         _allowed_hosts: &[&str],
@@ -992,6 +1516,44 @@ mod win_imp {
     }
 }
 
+fn check_for_updates_via_web_fallback(
+    current: &Version,
+    install_kind: InstallKind,
+) -> Result<Option<UpdateReleaseInfo>, String> {
+    let tag_url = win_imp::winhttp_resolve_latest_release_redirect()?;
+    let (tag_name, remote_ver, html_url) = parse_tag_from_release_page_url(&tag_url)?;
+    if remote_ver <= *current {
+        return Ok(None);
+    }
+    let checksums_url = format!("{GITHUB_ASSET_DOWNLOAD_PREFIX}{tag_name}/{CHECKSUMS_FILENAME}");
+    let checksums_bytes = win_imp::winhttp_get_bytes(
+        &checksums_url,
+        ALLOWED_DOWNLOAD_HOSTS,
+        Some(GITHUB_ASSET_DOWNLOAD_PREFIX),
+        MAX_CHECKSUMS_BYTES,
+        15_000,
+    )
+    .ok();
+    let checksums_text = checksums_bytes
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok());
+    build_fallback_release_info(
+        &tag_name,
+        &remote_ver,
+        &html_url,
+        current,
+        install_kind,
+        checksums_text,
+    )
+}
+
+fn current_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub fn check_for_updates(
     manual: bool,
     auto_enabled: bool,
@@ -1011,17 +1573,107 @@ pub fn check_for_updates(
         });
     }
 
-    let bytes = win_imp::winhttp_get_bytes(
-        GITHUB_LATEST_RELEASE_URL,
-        ALLOWED_API_HOSTS,
-        Some(GITHUB_LATEST_RELEASE_URL),
-        MAX_METADATA_BYTES,
-        15_000,
-    )?;
-    let raw_json = std::str::from_utf8(&bytes)
-        .map_err(|e| format!("GitHub release metadata is not valid UTF-8: {e}"))?;
+    let cached = load_cached_release_metadata();
+    let initial_resp =
+        win_imp::winhttp_get_github_api_metadata(cached.as_ref().map(|c| c.etag.as_str()))?;
 
-    let maybe_release = parse_github_release(raw_json, &current, install_kind)?;
+    let maybe_release = match initial_resp {
+        ApiMetadataResponse::Ok { bytes, etag } => {
+            let raw_json = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("GitHub release metadata is not valid UTF-8: {e}"))?;
+            let parsed = parse_github_release(raw_json, &current, install_kind)?;
+            if let Some(tag) = etag.as_deref() {
+                save_cached_release_metadata(tag, raw_json);
+            }
+            parsed
+        }
+        ApiMetadataResponse::NotModified => {
+            if let Some(ref c) = cached {
+                match parse_github_release(&c.raw_json, &current, install_kind) {
+                    Ok(parsed) => parsed,
+                    Err(_) => match win_imp::winhttp_get_github_api_metadata(None)? {
+                        ApiMetadataResponse::Ok { bytes, etag } => {
+                            let raw_json = std::str::from_utf8(&bytes).map_err(|e| {
+                                format!("GitHub release metadata is not valid UTF-8: {e}")
+                            })?;
+                            let parsed = parse_github_release(raw_json, &current, install_kind)?;
+                            if let Some(tag) = etag.as_deref() {
+                                save_cached_release_metadata(tag, raw_json);
+                            }
+                            parsed
+                        }
+                        ApiMetadataResponse::RateLimitedOrForbidden {
+                            status,
+                            rate_limit_remaining,
+                            rate_limit_reset_unix,
+                            retry_after_secs,
+                        } => check_for_updates_via_web_fallback(&current, install_kind).map_err(
+                            |fallback_err| {
+                                format_rate_limit_error(
+                                    status,
+                                    rate_limit_remaining,
+                                    rate_limit_reset_unix,
+                                    retry_after_secs,
+                                    current_unix_seconds(),
+                                    &fallback_err,
+                                )
+                            },
+                        )?,
+                        ApiMetadataResponse::NotModified => None,
+                    },
+                }
+            } else {
+                match win_imp::winhttp_get_github_api_metadata(None)? {
+                    ApiMetadataResponse::Ok { bytes, etag } => {
+                        let raw_json = std::str::from_utf8(&bytes).map_err(|e| {
+                            format!("GitHub release metadata is not valid UTF-8: {e}")
+                        })?;
+                        let parsed = parse_github_release(raw_json, &current, install_kind)?;
+                        if let Some(tag) = etag.as_deref() {
+                            save_cached_release_metadata(tag, raw_json);
+                        }
+                        parsed
+                    }
+                    ApiMetadataResponse::RateLimitedOrForbidden {
+                        status,
+                        rate_limit_remaining,
+                        rate_limit_reset_unix,
+                        retry_after_secs,
+                    } => check_for_updates_via_web_fallback(&current, install_kind).map_err(
+                        |fallback_err| {
+                            format_rate_limit_error(
+                                status,
+                                rate_limit_remaining,
+                                rate_limit_reset_unix,
+                                retry_after_secs,
+                                current_unix_seconds(),
+                                &fallback_err,
+                            )
+                        },
+                    )?,
+                    ApiMetadataResponse::NotModified => None,
+                }
+            }
+        }
+        ApiMetadataResponse::RateLimitedOrForbidden {
+            status,
+            rate_limit_remaining,
+            rate_limit_reset_unix,
+            retry_after_secs,
+        } => check_for_updates_via_web_fallback(&current, install_kind).map_err(
+            |fallback_err| {
+                format_rate_limit_error(
+                    status,
+                    rate_limit_remaining,
+                    rate_limit_reset_unix,
+                    retry_after_secs,
+                    current_unix_seconds(),
+                    &fallback_err,
+                )
+            },
+        )?,
+    };
+
     let Some(release) = maybe_release else {
         return Ok(UpdateCheckResult {
             status: "up_to_date",
@@ -1522,5 +2174,152 @@ mod tests {
         let res = check_for_updates(false, false, None).expect("should succeed offline");
         assert_eq!(res.status, "disabled");
         assert!(res.release.is_none());
+    }
+
+    #[test]
+    fn parses_tag_from_web_release_redirect_url() {
+        let (tag, ver, url) = parse_tag_from_release_page_url(
+            "https://github.com/edoflore/nexusmuxer/releases/tag/v1.5.2",
+        )
+        .expect("lowercase repo URL should parse");
+        assert_eq!(tag, "v1.5.2");
+        assert_eq!(ver, Version::new(1, 5, 2));
+        assert_eq!(
+            url,
+            "https://github.com/edoflore/nexusmuxer/releases/tag/v1.5.2"
+        );
+
+        let (tag_mc, ver_mc, url_mc) = parse_tag_from_release_page_url(
+            "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.2",
+        )
+        .expect("mixed-case repo URL should parse");
+        assert_eq!(tag_mc, "v1.5.2");
+        assert_eq!(ver_mc, Version::new(1, 5, 2));
+        assert_eq!(
+            url_mc,
+            "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.2"
+        );
+
+        // Reject invalid/prerelease/spoofed/HTTP URLs
+        assert!(parse_tag_from_release_page_url(
+            "http://github.com/edoflore/nexusmuxer/releases/tag/v1.5.2"
+        )
+        .is_err());
+        assert!(parse_tag_from_release_page_url(
+            "https://github.com/attacker/nexusmuxer/releases/tag/v1.5.2"
+        )
+        .is_err());
+        assert!(parse_tag_from_release_page_url(
+            "https://github.com/edoflore/nexusmuxer/releases/tag/v1.5.2-rc.1"
+        )
+        .is_err());
+        assert!(parse_tag_from_release_page_url(
+            "https://github.com/edoflore/nexusmuxer/releases/tag/v1.5.2/extra"
+        )
+        .is_err());
+        assert!(parse_tag_from_release_page_url(
+            "https://github.com/edoflore/nexusmuxer/releases/tag/not-semver"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn builds_web_fallback_release_info_with_and_without_checksums() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!(
+            "{digest}  NexusMuxer-v1.5.2-Setup.exe\n{digest}  NexusMuxer-v1.5.2-Portable-x64.zip\n"
+        );
+        let remote = Version::new(1, 5, 2);
+        let current = Version::new(1, 5, 1);
+        let html_url = "https://github.com/edoflore/NexusMuxer/releases/tag/v1.5.2";
+
+        let installed = build_fallback_release_info(
+            "v1.5.2",
+            &remote,
+            html_url,
+            &current,
+            InstallKind::Installed,
+            Some(&sums),
+        )
+        .unwrap()
+        .expect("expected update for installed");
+        assert!(installed.can_auto_install);
+        assert_eq!(installed.asset_name.as_deref(), Some("NexusMuxer-v1.5.2-Setup.exe"));
+        assert_eq!(
+            installed.asset_url.as_deref(),
+            Some("https://github.com/edoflore/nexusmuxer/releases/download/v1.5.2/NexusMuxer-v1.5.2-Setup.exe")
+        );
+
+        let portable = build_fallback_release_info(
+            "v1.5.2",
+            &remote,
+            html_url,
+            &current,
+            InstallKind::Portable,
+            Some(&sums),
+        )
+        .unwrap()
+        .expect("expected update for portable");
+        assert!(portable.can_auto_install);
+        assert_eq!(
+            portable.asset_name.as_deref(),
+            Some("NexusMuxer-v1.5.2-Portable-x64.zip")
+        );
+
+        let no_sums = build_fallback_release_info(
+            "v1.5.2",
+            &remote,
+            html_url,
+            &current,
+            InstallKind::Installed,
+            None,
+        )
+        .unwrap()
+        .expect("expected update without checksums");
+        assert!(!no_sums.can_auto_install);
+
+        let up_to_date = build_fallback_release_info(
+            "v1.5.2",
+            &remote,
+            html_url,
+            &Version::new(1, 5, 2),
+            InstallKind::Installed,
+            Some(&sums),
+        )
+        .unwrap();
+        assert!(up_to_date.is_none());
+    }
+
+    #[test]
+    fn sanitizes_etag_and_rejects_header_injection() {
+        assert_eq!(
+            sanitize_etag("  W/\"abc123\"  ").as_deref(),
+            Some("W/\"abc123\"")
+        );
+        assert_eq!(sanitize_etag(""), None);
+        assert_eq!(sanitize_etag("   "), None);
+        assert_eq!(sanitize_etag("\"abc\"\r\nX-Evil: 1"), None);
+        assert_eq!(sanitize_etag("\"abc\"\n"), None);
+        let too_long = "a".repeat(MAX_ETAG_LEN + 1);
+        assert_eq!(sanitize_etag(&too_long), None);
+    }
+
+    #[test]
+    fn formats_rate_limit_error_clearly() {
+        let msg = format_rate_limit_error(403, Some(0), Some(1_000 + 900), None, 1_000, "timeout");
+        assert!(msg.contains("rate limit"));
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("retry in ~15 min"));
+        assert!(msg.contains("timeout"));
+
+        let msg_429 = format_rate_limit_error(429, None, None, Some(65), 1_000, "dns error");
+        assert!(msg_429.contains("rate limit"));
+        assert!(msg_429.contains("HTTP 429"));
+        assert!(msg_429.contains("retry in ~2 min"));
+
+        let msg_plain = format_rate_limit_error(403, Some(50), None, None, 1_000, "offline");
+        assert!(!msg_plain.contains("rate limit"));
+        assert!(msg_plain.contains("HTTP status 403"));
+        assert!(msg_plain.contains("offline"));
     }
 }

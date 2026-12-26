@@ -2,7 +2,7 @@
 
 [package]
 name = "nexusmuxer-gui"
-version = "1.5.1"
+version = "1.5.2"
 description = "NexusMuxer Desktop GUI"
 authors = ["Edoardo Flore"]
 edition = "2021"

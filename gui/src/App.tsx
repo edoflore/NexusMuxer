@@ -1745,7 +1745,7 @@ export const App: React.FC = () => {
 
             {activeNav === "settings" && (
               <SettingsView
-                currentVersion={meta?.app_version ?? "1.5.1"}
+                currentVersion={meta?.app_version ?? "1.5.2"}
                 autoCheckUpdates={autoCheckUpdates}
                 skippedUpdateVersion={skippedUpdateVersion}
                 checkingUpdates={checkingUpdates}
@@ -1803,7 +1803,7 @@ export const App: React.FC = () => {
 
       {updateModalOpen && availableUpdate && (
         <UpdateModal
-          currentVersion={meta?.app_version ?? "1.5.1"}
+          currentVersion={meta?.app_version ?? "1.5.2"}
           release={availableUpdate}
           hasRunningJobs={jobs.some((j) => j.status === "running")}
           onClose={() => setUpdateModalOpen(false)}

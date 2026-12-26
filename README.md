@@ -4,7 +4,7 @@
 
 <p>
   <a href="https://github.com/edoflore/nexusmuxer/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.5.1-2d6cb5?style=flat-square" alt="Release v1.5.1" />
+    <img src="https://img.shields.io/badge/Release-v1.5.2-2d6cb5?style=flat-square" alt="Release v1.5.2" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-1e293b?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20Tauri%20v2-334155?style=flat-square" alt="Rust + Tauri v2" />
@@ -77,8 +77,8 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 
 | Package | File | Notes |
 | :--- | :--- | :--- |
-| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.5.1-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
-| **Portable (`.zip`)** | `NexusMuxer-v1.5.1-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.5.1.exe` directly with no installation required. |
+| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.5.2-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
+| **Portable (`.zip`)** | `NexusMuxer-v1.5.2-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.5.2.exe` directly with no installation required. |
 | **Checksums** | `SHA256SUMS.txt` | Verify download integrity via PowerShell `Get-FileHash`. |
 
 ---
@@ -249,6 +249,7 @@ See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC integration details and [
 
 ### 10. Release History Highlights
 
+- **v1.5.2:** Rate-limit-resilient auto-updater with `ETag` / `If-None-Match` conditional caching to avoid consuming GitHub's 60 req/hr API quota, automatic zero-API-quota fallback to `github.com/.../releases/latest` redirect on HTTP `403`/`429` (retaining mandatory `SHA256SUMS.txt` constant-time digest and Authenticode verification), and explicit rate-limit reset diagnostics.
 - **v1.5.1:** Dynamic backend- and codec-specific constant-quality bounds (`0–51` for `x264`/`x265`/HEVC/H.264, `0–63` for NVENC AV1, `1–51` for QSV ICQ and VCE/AMF HEVC/H.264 CQP, `1–255` for VCE/AMF AV1 CQP, and unconstrained `>= 1` kbps for Average Bitrate) enforced consistently across Track Properties, Preset Editor, custom preset validation, pre-flight validation, and defensive planner clamping (including FEL baking and NaN/Inf protection).
 - **v1.5.0:** CPU `x264`/`x265` transcoding (`VideoEncoderBackend::FfmpegCpu`) with HDR10/HLG &amp; DV 8.1/HDR10+ injection; hardware-filtered encoder menus across Track Properties and Preset Editor; MP4/MKV muxing fixes (`mkvmerge -J` track matching, FFmpeg fallback extraction, `mov_text`/`tx3g` → `.srt`); true Windows OS theme detection via `AppsUseLightTheme`.
 - **v1.4.0:** Optional FFmpeg Single-Pass fast remux for DV 5/8.x MP4 with dynamic `dvh1`/`hvc1` tagging, `dvcC`/`dvvC` verification &amp; `MP4Box` fallback; opt-in `+faststart`; multi-tab Info Tool with multi-file drop and single-tab reset; streamlined Job Queue layout; transparent installer header logo; secure opt-out auto-updater.

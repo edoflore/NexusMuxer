@@ -25,7 +25,7 @@
 
 ## What Is NexusMuxer?
 
-**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, HDR10+, and dynamic HDR (DV) streams. It handles everything from quick everyday remuxes to **80+ GB** 4K/8K UHD files safely, atomically, and offline.
+**NexusMuxer** (CLI alias: **NexMux**) is a native **Windows x64** desktop suite and high-performance muxing engine for video, audio, subtitles, chapters, attachments, HDR10+, and dynamic HDR (DV) streams. It handles everything from quick remuxes and instant metadata edits to **80+ GB** 4K/8K UHD pipelines safely, atomically, and offline.
 
 ### Why It Was Built
 
@@ -33,12 +33,12 @@ Working with high-bitrate UHD media usually means juggling half a dozen command-
 
 ### At a Glance
 
-- **Unified Workflow & Instant In-Place Patching:** Remux, demux, inspect, batch-process, and selectively transcode video, audio, subtitles, chapters, and cover art attachments from one streamlined **Workflow** tab — or patch MKV headers in-place in **`<0.1s`** (`mkvpropedit`) with 1-click snapshot undo and zero remuxing.
-- **Full Matroska v4 / RFC 9559 & Auto-Naming:** Read and edit all 6 RFC 9559 accessibility flags (`Commentary`, `Hearing Impaired / SDH`, `Visual Impaired`, `Text Descriptions`, `Original`, `Enabled`), canonical regional BCP 47 `LanguageIETF` tags (`es-419`, `pt-BR`, `zh-Hans`, etc.), and apply template-based **Track Auto-Naming** in single or batch jobs.
-- **Built for 80+ GB Files:** Atomic `.part.<ext>` writes, free-space pre-flight checks, always-on in-RAM streaming pipes, hardware-derived CPU/GPU parallelism caps, and Windows Job Objects keep large jobs safe and responsive.
-- **Dynamic HDR & DV Native:** Profile 7 → 8.1 conversion, Complex FEL detection and baking, L1/L2/L8/HDR10+ charts, fake/static DV detection, and an RPU metadata editor.
-- **Smart Compatibility Tools:** Composable Smart Presets (built-in and custom), hardware-accelerated & CPU `x264`/`x265` encoding, 5-format subtitle conversion (`SRT`, `ASS`, `SUB/IDX`, `SUP`, `VTT`), and folder batch queues.
-- **Offline-First & Transparent:** Zero telemetry, an opt-out verified auto-updater that makes zero network requests when disabled, 8 UI languages, and System/Dark/Light themes.
+- **Unified Mux, Demux & In-Place Workflow:** Remux to MKV, MP4, MOV, MPEG-TS, M2TS, WebM, or Blu-ray (BDMV/ISO), demux elementary streams and HDR sidecars, manage chapters and cover art attachments, or patch MKV headers in-place (`<0.1s` via `mkvpropedit`) with 1-click undo snapshots.
+- **Engineered for 80+ GB UHD Media:** Deterministic 5-crate Rust DAG scheduler with dual CPU/GPU semaphores (capped to your host hardware), always-on in-RAM streaming pipes (`ffmpeg | dovi_tool`), atomic `.part.<ext>` writes, free-space pre-flight checks, zero-trace cleanup, and zero orphan processes.
+- **Dynamic HDR, DV & FEL Native:** Composable DV & HDR10+ workflows, lossless Profile 7 → 8.1 conversion with hardware auto-crop, Complex FEL detection and baking (`VapourSynth` + `felbaker`), interactive L1/L2/L8/HDR10+ charts, fake/static DV diagnostics, and an atomic RPU Metadata Studio.
+- **Multi-Vendor GPU & CPU Transcoding, Audio & Subtitles:** Hardware encoding (`NVEncC64`, `QSVEncC64`, `VCEEncC64`, FFmpeg hwaccel) and CPU `x264`/`x265` with target FPS conversion, lossless/lossy surround audio transcoding & core extraction, and 5-format subtitle OCR/conversion (`SRT`, `ASS`, `SUB/IDX`, `SUP`, `VTT`).
+- **Metadata Precision, Smart Presets & Batch Queues:** Full Matroska v4 / RFC 9559 accessibility flags, canonical BCP 47 `LanguageIETF` tags, template-based Track Auto-Naming, expandable per-track MediaInfo inspection, custom rule-based Smart Presets, and recursive folder batching.
+- **Offline-First & Transparent:** Zero telemetry, an opt-out verified auto-updater that makes zero network requests when disabled, live telemetry KPIs & sparklines in the Job Queue, **8 UI languages**, and **System / Dark / Light** themes.
 
 ---
 
@@ -52,30 +52,26 @@ Working with high-bitrate UHD media usually means juggling half a dozen command-
 
 ## Interface Preview
 
-The unified **Workflow** tab adapts automatically to your OS theme (Dark and Light shown below):
+The desktop interface supports **System / Dark / Light** themes (with real Windows theme detection). Below is the unified **Workflow** workspace followed by key feature views:
 
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/gui-multiplexer-light.png" />
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/gui-multiplexer-dark.png" />
-    <img src="assets/readme/gui-multiplexer-dark.png" alt="NexusMuxer v1.7.0 Unified Workflow Workspace" width="100%" />
-  </picture>
-  <sub><em>Unified Workflow workspace — sources, tracks, chapters &amp; cover art, BCP 47 language selector, RFC 9559 flag chips, Track Auto-Namer, hardware-aware CPU/GPU parallelism, and instant In-Place Patch detection.</em></sub>
+  <img src="assets/readme/gui-multiplexer-dark.png" alt="NexusMuxer v1.7.0 Unified Workflow Workspace (Dark Theme)" width="100%" />
+  <sub><em>Multiplexer — Unified Workflow (Dark Theme): sources, tracks, chapters &amp; cover art, BCP 47 language selector, RFC 9559 flags, Track Auto-Namer, hardware-aware CPU/GPU parallelism, and In-Place Patch detection.</em></sub>
 </div>
 
 <br />
 
-| In-Place MKV Header Patch (`<0.1s`) | Track Auto-Namer &amp; Live Preview | Job Queue &amp; Live Telemetry |
+| Light Theme Workspace | Info Tool &amp; MediaInfo Details | Dynamic HDR &amp; FEL Diagnostics |
 | :---: | :---: | :---: |
-| ![In-Place MKV Header Patch Modal](assets/readme/gui-inplace-patch-dark.png) | ![Track Auto-Namer Modal](assets/readme/gui-autonamer-dark.png) | ![Job Queue and Live Telemetry Drawer](assets/readme/gui-queue-dark.png) |
-| <sub>Patch EBML headers, flags, chapters &amp; attachments via `mkvpropedit` with command preview and 1-click undo snapshot.</sub> | <sub>Configurable templates with clickable tokens, scope toggles, regional BCP 47 formatting, and live per-track preview.</sub> | <sub>Expanded telemetry drawer with active-node progress, live FPS/speed/bitrate/ETA KPIs, sparklines, and real-time logs.</sub> |
+| ![Light Theme Workspace](assets/readme/gui-multiplexer-light.png) | ![Info Tool and MediaInfo Details](assets/readme/gui-infotool-mediainfo-dark.png) | ![Dynamic HDR and FEL Diagnostics](assets/readme/gui-hdr-diagnostics-dark.png) |
+| <sub>High-contrast light interface matching the Windows OS theme automatically.</sub> | <sub>Container summary, track list with chapters &amp; cover art, and expandable per-track MediaInfo inspection with 1-click copy.</sub> | <sub>Complex FEL verdict, static/fake DV detector, interactive L1/L2/L8/HDR10+ charts, and RPU Studio.</sub> |
 
 <br />
 
-| Dynamic HDR &amp; FEL Diagnostics | Smart Preset Editor | Settings: Cleanup, Scratch &amp; Limits |
+| In-Place MKV Header Patch (`<0.1s`) | Job Queue &amp; Live Telemetry | Smart Preset Editor |
 | :---: | :---: | :---: |
-| ![Dynamic HDR and FEL Diagnostics](assets/readme/gui-hdr-diagnostics-dark.png) | ![Smart Preset Editor](assets/readme/gui-presets-dark.png) | ![Settings — Cleanup, Scratch and Hardware Limits](assets/readme/gui-settings-dark.png) |
-| <sub>Complex FEL verdict, static/fake DV detector, and interactive L1/L2/L8/HDR10+ charts.</sub> | <sub>Built-in and custom rule-based presets stored in `%AppData%\NexusMuxer\presets\`.</sub> | <sub>Intermediate cleanup policy, custom scratch directory, and hardware-derived default CPU/GPU parallel node limits.</sub> |
+| ![In-Place MKV Header Patch Modal](assets/readme/gui-inplace-patch-dark.png) | ![Job Queue and Live Telemetry Drawer](assets/readme/gui-queue-dark.png) | ![Smart Preset Editor](assets/readme/gui-presets-dark.png) |
+| <sub>Patch EBML headers, flags, chapters &amp; attachments via `mkvpropedit` with command preview and 1-click undo snapshot.</sub> | <sub>Expanded telemetry drawer with active-node progress, live FPS/speed/bitrate/ETA KPIs, sparklines, and real-time logs.</sub> | <sub>Built-in and custom rule-based presets stored in `%AppData%\NexusMuxer\presets\` plus recursive folder batching.</sub> |
 
 ---
 

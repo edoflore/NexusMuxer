@@ -275,7 +275,7 @@ impl JobManager {
                         key,
                     ))
                 }
-                JobOutputMode::Demux { .. } => None,
+                JobOutputMode::Demux { .. } | JobOutputMode::PatchMkvInPlace { .. } => None,
             }
         };
 
@@ -312,6 +312,7 @@ impl JobManager {
             JobOutputMode::Mux { output_path, .. } => Some(output_path.clone()),
             JobOutputMode::Bluray { output_path, .. } => Some(output_path.clone()),
             JobOutputMode::Demux { output_dir, .. } => Some(output_dir.clone()),
+            JobOutputMode::PatchMkvInPlace { target_path, .. } => Some(target_path.clone()),
         };
 
         let display_name = compute_job_display_name(&spec);
@@ -503,6 +504,8 @@ impl JobManager {
         max_parallel_cpu: Option<usize>,
         max_parallel_gpu: Option<usize>,
         enable_streaming_pipe: Option<bool>,
+        auto_name_tracks: Option<nexusmuxer_protocol::TrackAutoNamerConfig>,
+        normalize_bcp47: bool,
         custom_store: &CustomPresetStore,
     ) -> Result<BatchSubmitResult, BatchError> {
         let scan = BatchScanner::scan(
@@ -550,9 +553,9 @@ impl JobManager {
                 }
             };
 
-            let applied = match RuleEngine::apply_preset_with_store(
+            let mut applied = match RuleEngine::apply_preset_with_store(
                 preset_id,
-                &[graph],
+                std::slice::from_ref(&graph),
                 &PresetApplyOptions {
                     output_path: item.suggested_output_path,
                     preferred_languages: preferred_languages.clone(),
@@ -572,6 +575,15 @@ impl JobManager {
                     continue;
                 }
             };
+
+            if auto_name_tracks.is_some() || normalize_bcp47 {
+                crate::autonamer::apply_autonamer_to_job_spec(
+                    &mut applied.job_spec,
+                    std::slice::from_ref(&graph),
+                    auto_name_tracks.as_ref(),
+                    normalize_bcp47,
+                );
+            }
 
             match self
                 .submit_job(

@@ -883,7 +883,7 @@ public static class NexusBrandRenderer
             float textWmW = width * 0.42f;
             float textWmH = wordmark.Height * (textWmW / wordmark.Width);
             float textWmX = width - textWmW - width * 0.045f;
-            float textWmY = height - textWmH - height * 0.055f;
+            float textWmY = height - textWmH - height * 0.17f;
             var wmCm = new ColorMatrix();
             wmCm.Matrix33 = 0.055f;
             using (var ia = new ImageAttributes())

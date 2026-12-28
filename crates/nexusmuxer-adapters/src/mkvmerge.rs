@@ -50,6 +50,18 @@ pub struct MkvTrackProperties {
     pub track_name: Option<String>,
     pub default_track: Option<bool>,
     pub forced_track: Option<bool>,
+    #[serde(default)]
+    pub flag_commentary: Option<bool>,
+    #[serde(default)]
+    pub flag_hearing_impaired: Option<bool>,
+    #[serde(default)]
+    pub flag_visual_impaired: Option<bool>,
+    #[serde(default)]
+    pub flag_text_descriptions: Option<bool>,
+    #[serde(default)]
+    pub flag_original: Option<bool>,
+    #[serde(default)]
+    pub enabled_track: Option<bool>,
     pub minimum_timestamp: Option<i64>,
 }
 
@@ -57,6 +69,12 @@ pub struct MkvTrackProperties {
 pub struct MkvAttachment {
     pub id: u64,
     pub file_name: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 pub async fn identify(mkvmerge_bin: &Path, target: &Path) -> Result<MkvIdentifyOutput, AdapterError> {

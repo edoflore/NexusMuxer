@@ -47,6 +47,7 @@ pub enum ContainerFormat {
     DolbyVisionRpu,
     Hdr10PlusJson,
     ChaptersFile,
+    AttachmentFile,
 
     Unknown,
 }
@@ -80,7 +81,43 @@ impl ContainerFormat {
                 | ContainerFormat::DolbyVisionRpu
                 | ContainerFormat::Hdr10PlusJson
                 | ContainerFormat::ChaptersFile
+                | ContainerFormat::AttachmentFile
         )
+    }
+}
+
+fn default_flag_enabled() -> bool {
+    true
+}
+
+/// Matroska v4 / RFC 9559 accessibility and track flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TrackFlagsRfc9559 {
+    #[serde(default)]
+    pub commentary: bool,
+    #[serde(default)]
+    pub hearing_impaired: bool,
+    #[serde(default)]
+    pub visual_impaired: bool,
+    #[serde(default)]
+    pub text_descriptions: bool,
+    #[serde(default)]
+    pub original: bool,
+    #[serde(default = "default_flag_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for TrackFlagsRfc9559 {
+    fn default() -> Self {
+        Self {
+            commentary: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            text_descriptions: false,
+            original: false,
+            enabled: true,
+        }
     }
 }
 
@@ -99,6 +136,8 @@ pub struct Track {
     pub title: Option<String>,
     pub is_default: bool,
     pub is_forced: bool,
+    #[serde(default)]
+    pub flags: TrackFlagsRfc9559,
     pub delay_ms: i64,
     pub bitrate_bps: Option<u64>,
     pub details: TrackDetails,
@@ -115,6 +154,7 @@ pub enum TrackKind {
     Audio,
     Subtitle,
     Chapters,
+    Attachment,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +165,7 @@ pub enum TrackDetails {
     Audio(AudioTrackDetails),
     Subtitle(SubtitleTrackDetails),
     Chapters(ChapterTrackDetails),
+    Attachment(AttachmentTrackDetails),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +273,20 @@ pub struct ChapterTrackDetails {
     pub count: u32,
     /// E.g. "Matroska XML", "OGM Text", "MP4 / QuickTime", "FFmpeg Metadata".
     pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct AttachmentTrackDetails {
+    pub file_name: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub description: Option<String>,
+    pub is_cover_art: bool,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

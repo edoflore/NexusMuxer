@@ -62,8 +62,15 @@ pub struct HardwareCapabilities {
     // Generic Windows hwaccel (used for Intel/AMD hardware crop-detect & decode)
     #[serde(default)]
     pub ffmpeg_d3d11va_hwaccel: bool,
+    /// Number of logical CPU threads detected on the host machine.
+    #[serde(default)]
+    pub cpu_logical_cores: usize,
     /// Recommended number of concurrent GPU jobs to avoid hardware encoder session / VRAM limits.
     pub recommended_max_gpu_jobs: usize,
+    /// Hardware-derived maximum concurrent GPU jobs supported across detected GPUs
+    /// (accounting for driver session limits, media engines, and VRAM).
+    #[serde(default)]
+    pub max_supported_gpu_jobs: usize,
     pub gpus: Vec<GpuDeviceInfo>,
     pub warnings: Vec<String>,
 }

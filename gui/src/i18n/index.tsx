@@ -199,6 +199,8 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return t("trackKind.subtitle");
         case "chapters":
           return t("trackKind.chapters");
+        case "attachment":
+          return t("trackKind.attachment");
         case "attachments":
           return t("trackKind.attachments");
         default:

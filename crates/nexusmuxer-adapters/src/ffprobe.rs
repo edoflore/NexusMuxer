@@ -65,6 +65,16 @@ pub struct FfprobeDisposition {
     #[serde(default)]
     pub forced: i32,
     #[serde(default)]
+    pub comment: i32,
+    #[serde(default)]
+    pub hearing_impaired: i32,
+    #[serde(default)]
+    pub visual_impaired: i32,
+    #[serde(default)]
+    pub descriptions: i32,
+    #[serde(default)]
+    pub original: i32,
+    #[serde(default)]
     pub attached_pic: i32,
 }
 

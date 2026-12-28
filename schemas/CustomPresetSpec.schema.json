@@ -132,6 +132,7 @@
         "dolby_vision_rpu",
         "hdr10_plus_json",
         "chapters_file",
+        "attachment_file",
         "unknown"
       ]
     },

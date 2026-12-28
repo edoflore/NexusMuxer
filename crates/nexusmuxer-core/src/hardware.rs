@@ -8,7 +8,7 @@ use tokio::process::Command;
 use tracing::debug;
 
 const HARDWARE_CACHE_FILENAME: &str = "hardware_cache.json";
-const HARDWARE_CACHE_VERSION: u32 = 3;
+const HARDWARE_CACHE_VERSION: u32 = 4;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 20;
 const QSV_FEATURES_TIMEOUT_SECS: u64 = 30;
 
@@ -89,7 +89,15 @@ impl HardwareProber {
         let fingerprint = build_fingerprint(&adapters, &self.tool_paths);
 
         if !force_refresh {
-            if let Some(cached) = load_hardware_cache(cache_path, &fingerprint) {
+            if let Some(mut cached) = load_hardware_cache(cache_path, &fingerprint) {
+                if cached.cpu_logical_cores == 0 {
+                    cached.cpu_logical_cores = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                }
+                if cached.max_supported_gpu_jobs == 0 && cached.has_any_gpu() {
+                    cached.max_supported_gpu_jobs = estimate_max_supported_gpu_jobs(&cached);
+                }
                 debug!("Loaded GPU hardware capabilities from persistent cache");
                 return cached;
             }
@@ -867,6 +875,10 @@ impl HardwareProber {
         let max_vram = all_gpus.iter().filter_map(|g| g.vram_mb).max().unwrap_or(0);
         caps.gpus = all_gpus;
 
+        caps.cpu_logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+
         caps.recommended_max_gpu_jobs = if !caps.has_any_gpu() {
             0
         } else if caps.gpus.len() >= 2 || max_vram >= 8192 {
@@ -875,8 +887,114 @@ impl HardwareProber {
             1
         };
 
+        caps.max_supported_gpu_jobs = estimate_max_supported_gpu_jobs(&caps);
+
         (caps, probe_complete)
     }
+}
+
+fn parse_driver_major_version(raw: Option<&str>) -> u32 {
+    let Some(s) = raw else {
+        return 0;
+    };
+    let trimmed = s.trim();
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    digits.parse::<u32>().unwrap_or(0)
+}
+
+fn is_workstation_nvidia_gpu(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("quadro")
+        || low.contains("tesla")
+        || low.contains("rtx a")
+        || low.contains("rtx 4000")
+        || low.contains("rtx 5000")
+        || low.contains("rtx 6000")
+        || low.contains("ada generation")
+        || low.contains("l40")
+        || low.contains("a100")
+        || low.contains("a40")
+        || low.contains("a10")
+        || low.contains("h100")
+}
+
+/// Estimates the maximum number of concurrent GPU encoding/processing jobs supported
+/// across detected GPUs, accounting for driver session caps, media engines, and VRAM.
+pub fn estimate_max_supported_gpu_jobs(caps: &HardwareCapabilities) -> usize {
+    if !caps.has_any_gpu() {
+        return 0;
+    }
+    if caps.gpus.is_empty() {
+        return caps.recommended_max_gpu_jobs.max(2);
+    }
+
+    let encode_capable: Vec<&GpuDeviceInfo> = caps
+        .gpus
+        .iter()
+        .filter(|g| g.supports_h264 || g.supports_hevc || g.supports_av1)
+        .collect();
+    let target_gpus: Vec<&GpuDeviceInfo> = if encode_capable.is_empty() {
+        caps.gpus.iter().collect()
+    } else {
+        encode_capable
+    };
+
+    let mut total = 0usize;
+    for gpu in target_gpus {
+        let cap = match gpu.vendor {
+            GpuVendor::Nvidia => {
+                let driver_cap = if is_workstation_nvidia_gpu(&gpu.name) {
+                    16
+                } else {
+                    let major = parse_driver_major_version(
+                        gpu.driver_version.as_deref().or(caps.driver_version.as_deref()),
+                    );
+                    if major >= 550 {
+                        8
+                    } else if major >= 528 {
+                        5
+                    } else if major > 0 {
+                        3
+                    } else {
+                        8
+                    }
+                };
+                let vram_cap = gpu
+                    .vram_mb
+                    .map(|mb| (mb / 1024).clamp(1, 16) as usize)
+                    .unwrap_or(driver_cap);
+                driver_cap.min(vram_cap).max(1)
+            }
+            GpuVendor::Intel => {
+                if !gpu.is_integrated {
+                    gpu.vram_mb
+                        .map(|mb| (mb / 1024).clamp(2, 8) as usize)
+                        .unwrap_or(4)
+                } else {
+                    4
+                }
+            }
+            GpuVendor::Amd => {
+                if !gpu.is_integrated {
+                    gpu.vram_mb
+                        .map(|mb| (mb / 1024).clamp(2, 8) as usize)
+                        .unwrap_or(4)
+                } else {
+                    3
+                }
+            }
+        };
+        total += cap;
+    }
+
+    total.clamp(1, 32)
 }
 
 fn default_hardware_cache_path() -> Option<PathBuf> {
@@ -2244,5 +2362,96 @@ acceleration:    Hardware-accelerated
         let generic_msg = format_ffmpeg_nvenc_error(&generic, None, true).unwrap();
         assert!(generic_msg.contains("nvcuda.dll"));
         assert!(generic_msg.contains("NVEncC64"));
+    }
+
+    #[test]
+    fn estimates_max_supported_gpu_jobs_by_driver_and_vram() {
+        let none = HardwareCapabilities::default();
+        assert_eq!(estimate_max_supported_gpu_jobs(&none), 0);
+
+        let rtx_2060 = GpuDeviceInfo {
+            device_id: 0,
+            vendor: GpuVendor::Nvidia,
+            name: "NVIDIA GeForce RTX 2060".into(),
+            vram_mb: Some(6144),
+            driver_version: Some("591.44".into()),
+            supports_h264: true,
+            supports_hevc: true,
+            supports_hevc_10bit: true,
+            supports_av1: false,
+            supports_dynamic_hdr_encode: true,
+            supports_h264_decode: true,
+            supports_hevc_decode: true,
+            supports_hevc_10bit_decode: true,
+            supports_av1_decode: false,
+            supports_vp9_decode: true,
+            is_integrated: false,
+        };
+        let caps_2060 = HardwareCapabilities {
+            nvenc_available: true,
+            gpus: vec![rtx_2060.clone()],
+            ..Default::default()
+        };
+        assert_eq!(estimate_max_supported_gpu_jobs(&caps_2060), 6);
+
+        let iris_xe = GpuDeviceInfo {
+            device_id: 1,
+            vendor: GpuVendor::Intel,
+            name: "Intel Iris Xe Graphics".into(),
+            vram_mb: Some(1024),
+            driver_version: Some("31.0.101.3222".into()),
+            supports_h264: true,
+            supports_hevc: true,
+            supports_hevc_10bit: true,
+            supports_av1: false,
+            supports_dynamic_hdr_encode: false,
+            supports_h264_decode: true,
+            supports_hevc_decode: true,
+            supports_hevc_10bit_decode: true,
+            supports_av1_decode: true,
+            supports_vp9_decode: true,
+            is_integrated: true,
+        };
+        let caps_hybrid = HardwareCapabilities {
+            nvenc_available: true,
+            qsv_available: true,
+            gpus: vec![rtx_2060.clone(), iris_xe],
+            ..Default::default()
+        };
+        assert_eq!(estimate_max_supported_gpu_jobs(&caps_hybrid), 10);
+
+        let mut old_driver = rtx_2060;
+        old_driver.driver_version = Some("520.00".into());
+        let caps_old = HardwareCapabilities {
+            nvenc_available: true,
+            gpus: vec![old_driver],
+            ..Default::default()
+        };
+        assert_eq!(estimate_max_supported_gpu_jobs(&caps_old), 3);
+
+        let rtx_4090 = GpuDeviceInfo {
+            device_id: 0,
+            vendor: GpuVendor::Nvidia,
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vram_mb: Some(24576),
+            driver_version: Some("560.70".into()),
+            supports_h264: true,
+            supports_hevc: true,
+            supports_hevc_10bit: true,
+            supports_av1: true,
+            supports_dynamic_hdr_encode: true,
+            supports_h264_decode: true,
+            supports_hevc_decode: true,
+            supports_hevc_10bit_decode: true,
+            supports_av1_decode: true,
+            supports_vp9_decode: true,
+            is_integrated: false,
+        };
+        let caps_4090 = HardwareCapabilities {
+            nvenc_available: true,
+            gpus: vec![rtx_4090],
+            ..Default::default()
+        };
+        assert_eq!(estimate_max_supported_gpu_jobs(&caps_4090), 8);
     }
 }

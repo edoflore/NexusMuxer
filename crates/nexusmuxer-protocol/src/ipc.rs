@@ -6,8 +6,9 @@ use crate::hdr::{
 };
 use crate::job::{
     CleanupPolicy, DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource,
-    JobSpec, Mp4DvMuxerMode, TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec,
-    ValidationReport, VideoEncoderBackend,
+    JobSpec, MkvHeaderPatchResult, MkvHeaderPatchSpec, Mp4DvMuxerMode, TargetAudioCodec,
+    TargetSubtitleFormat, TargetVideoCodec, TrackAutoNamerConfig, ValidationReport,
+    VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
 use crate::toolchain::ToolchainStatus;
@@ -133,7 +134,15 @@ pub enum IpcMethod {
         max_parallel_gpu: Option<usize>,
         #[serde(default)]
         enable_streaming_pipe: Option<bool>,
+        #[serde(default)]
+        auto_name_tracks: Option<TrackAutoNamerConfig>,
+        #[serde(default)]
+        normalize_bcp47: bool,
     },
+    /// Applies an instant in-place EBML header patch to an MKV/WebM file via `mkvpropedit`.
+    PatchMkvHeaders { spec: MkvHeaderPatchSpec },
+    /// Reverts a previous in-place MKV header patch from a saved metadata snapshot.
+    RevertMkvHeaderPatch { snapshot_id: String },
     /// Pre-flight validation without spawning child processes.
     ValidateJob {
         spec: JobSpec,
@@ -281,6 +290,7 @@ pub enum IpcResult {
         resolved_path: PathBuf,
         renamed: bool,
     },
+    MkvHeadersPatched(MkvHeaderPatchResult),
 }
 
 /// Summary descriptor of a Rule Engine Smart Preset (built-in or custom user preset).
@@ -664,8 +674,8 @@ mod tests {
         let msg = IpcMessage::Response {
             id: "req-1".into(),
             result: IpcResult::Pong {
-                protocol_version: "1.12.0".into(),
-                daemon_version: "1.6.0".into(),
+                protocol_version: "1.13.0".into(),
+                daemon_version: "1.7.0".into(),
                 pipe_name: r"\\.\pipe\nexusmuxer-ipc".into(),
             },
         };

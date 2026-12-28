@@ -535,6 +535,17 @@
             "preset_id"
           ],
           "properties": {
+            "auto_name_tracks": {
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TrackAutoNamerConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cleanup_policy": {
               "default": null,
               "anyOf": [
@@ -584,6 +595,10 @@
               "format": "uint",
               "minimum": 0.0
             },
+            "normalize_bcp47": {
+              "default": false,
+              "type": "boolean"
+            },
             "output_dir": {
               "type": "string"
             },
@@ -610,6 +625,60 @@
                 "string",
                 "null"
               ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Applies an instant in-place EBML header patch to an MKV/WebM file via `mkvpropedit`.",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "patch_mkv_headers"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "spec"
+          ],
+          "properties": {
+            "spec": {
+              "$ref": "#/definitions/MkvHeaderPatchSpec"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Reverts a previous in-place MKV header patch from a saved metadata snapshot.",
+      "type": "object",
+      "required": [
+        "method",
+        "params"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "revert_mkv_header_patch"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "snapshot_id"
+          ],
+          "properties": {
+            "snapshot_id": {
+              "type": "string"
             }
           }
         }
@@ -941,6 +1010,7 @@
         "dolby_vision_rpu",
         "hdr10_plus_json",
         "chapters_file",
+        "attachment_file",
         "unknown"
       ]
     },
@@ -2258,6 +2328,40 @@
               }
             }
           }
+        },
+        {
+          "description": "Instant in-place EBML header patch via `mkvpropedit` (zero remux, zero disk rewrite).",
+          "type": "object",
+          "required": [
+            "mode",
+            "target_path"
+          ],
+          "properties": {
+            "clear_segment_title": {
+              "default": false,
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "patch_mkv_in_place"
+              ]
+            },
+            "save_undo_snapshot": {
+              "default": true,
+              "type": "boolean"
+            },
+            "segment_title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_path": {
+              "type": "string"
+            }
+          }
         }
       ]
     },
@@ -2336,6 +2440,156 @@
         "min_display_mastering_luminance": {
           "type": "integer",
           "format": "uint16",
+          "minimum": 0.0
+        }
+      }
+    },
+    "MkvHeaderPatchSpec": {
+      "description": "Declarative specification for an instant in-place MKV header patch (`mkvpropedit`).",
+      "type": "object",
+      "required": [
+        "target_path"
+      ],
+      "properties": {
+        "add_attachments": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MkvPatchAttachmentAdd"
+          }
+        },
+        "clear_segment_title": {
+          "default": false,
+          "type": "boolean"
+        },
+        "delete_attachment_ids": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "delete_chapters": {
+          "default": false,
+          "type": "boolean"
+        },
+        "replace_chapters_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "save_undo_snapshot": {
+          "default": true,
+          "type": "boolean"
+        },
+        "segment_title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "track_edits": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MkvPatchTrackEdit"
+          }
+        }
+      }
+    },
+    "MkvPatchAttachmentAdd": {
+      "description": "External attachment or cover art to add in-place via `mkvpropedit`.",
+      "type": "object",
+      "required": [
+        "file_path",
+        "name"
+      ],
+      "properties": {
+        "file_path": {
+          "type": "string"
+        },
+        "mime_type": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "MkvPatchTrackEdit": {
+      "description": "Single track edit inside an in-place `mkvpropedit` header patch.",
+      "type": "object",
+      "required": [
+        "selector",
+        "source_track_index"
+      ],
+      "properties": {
+        "clear_title": {
+          "default": false,
+          "type": "boolean"
+        },
+        "selector": {
+          "description": "Per-type 1-based `mkvpropedit` track selector (e.g. `\"v1\"`, `\"a1\"`, `\"s2\"`).",
+          "type": "string"
+        },
+        "set_default": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "set_flags": {
+          "default": {
+            "commentary": null,
+            "hearing_impaired": null,
+            "visual_impaired": null,
+            "text_descriptions": null,
+            "original": null,
+            "enabled": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsOverride"
+            }
+          ]
+        },
+        "set_forced": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "set_language_ietf": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "set_title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_track_index": {
+          "type": "integer",
+          "format": "uint32",
           "minimum": 0.0
         }
       }
@@ -3123,6 +3377,92 @@
         }
       ]
     },
+    "TrackAutoNamerConfig": {
+      "description": "Template-based track auto-naming configuration shared by Workflow and Batch.",
+      "type": "object",
+      "properties": {
+        "apply_audio": {
+          "default": true,
+          "type": "boolean"
+        },
+        "apply_subtitles": {
+          "default": true,
+          "type": "boolean"
+        },
+        "apply_video": {
+          "default": false,
+          "type": "boolean"
+        },
+        "audio_template": {
+          "default": "{lang} · {codec} {channels} {atmos} ({flags})",
+          "type": "string"
+        },
+        "only_unnamed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "preset_style": {
+          "default": "clean_studio",
+          "type": "string"
+        },
+        "subtitle_template": {
+          "default": "{lang} ({flags})",
+          "type": "string"
+        },
+        "video_template": {
+          "default": "{res} · {codec} · {hdr}",
+          "type": "string"
+        }
+      }
+    },
+    "TrackFlagsOverride": {
+      "description": "Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.",
+      "type": "object",
+      "properties": {
+        "commentary": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hearing_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "original": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text_descriptions": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "visual_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "TrackOperation": {
       "type": "object",
       "required": [
@@ -3175,6 +3515,21 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "set_flags": {
+          "default": {
+            "commentary": null,
+            "hearing_impaired": null,
+            "visual_impaired": null,
+            "text_descriptions": null,
+            "original": null,
+            "enabled": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsOverride"
+            }
           ]
         },
         "set_forced": {

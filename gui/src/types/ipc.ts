@@ -19,6 +19,7 @@ import type {
   TargetVideoCodec,
   Track,
   TrackAction,
+  TrackAutoNamerConfig,
   TrackOperation,
   ValidationReport,
   VideoCropMode,
@@ -295,7 +296,12 @@ export interface AppSettings {
   theme: ThemePreference;
   auto_check_updates: boolean;
   clean_temp_on_failure: boolean;
+  cleanup_policy: CleanupPolicy;
+  scratch_dir?: string | null;
   skipped_update_version?: string | null;
+  auto_namer?: TrackAutoNamerConfig | null;
+  default_parallel_cpu?: number | null;
+  default_parallel_gpu?: number | null;
   settings_path: string;
 }
 
@@ -377,7 +383,7 @@ export interface TrackRowState {
   demuxSidecars?: DemuxSidecarRowState[];
 }
 
-export type MuxSubTab = "source" | "output" | "presets" | "preflight";
+export type MuxSubTab = "workflow" | "presets" | "preflight";
 
 export interface MuxTabState {
   id: string;
@@ -395,25 +401,18 @@ export interface MuxTabState {
   targetContainer: ContainerFormat;
   mp4Faststart: boolean;
   mp4DvMuxer: Mp4DvMuxerMode;
-  muxTitle: string;
-  keepChapters: boolean;
-  keepAttachments: boolean;
-  externalChaptersInput: number | null;
   blurayAsIso: boolean;
-  extractChapters: boolean;
-  extractAttachments: boolean;
-  scratchDir: string;
-  cleanupPolicy: CleanupPolicy;
-  verifyOutput: boolean;
-  enableStreamingPipe: boolean;
   maxParallelCpu: number;
   maxParallelGpu: number | null;
+  parallelCpuCustom?: boolean;
+  parallelGpuCustom?: boolean;
   appliedPresetId: string | null;
   presetDecisions: string[];
   presetWarnings: string[];
   validationReport: ValidationReport | null;
   dagPlan: DagPlan | null;
   runAutoCropOnPlan: boolean;
+  lastUndoSnapshotId?: string | null;
   isBusy: boolean;
   busyLabel: string | null;
 }
@@ -427,7 +426,12 @@ export type AppNavSection =
   | "system"
   | "settings";
 
-export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
+export function buildJobSpecFromTab(
+  tab: MuxTabState,
+  jobId: string,
+  cleanupPolicy: CleanupPolicy,
+  scratchDir: string
+): JobSpec {
   const inputs = tab.sources.map((s) => s.path);
   const inputIndexByUid = new Map<string, number>();
   tab.sources.forEach((s, idx) => inputIndexByUid.set(s.uid, idx));
@@ -438,15 +442,15 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
       ...row.operation,
       source_input_index: sourceIdx,
       action: toWireTrackAction(row.operation.action),
+      set_flags: row.operation.set_flags ?? {},
     };
   });
 
   let output: JobOutputMode;
   const chapterRows = tab.tracks.filter((row) => row.track.kind === "chapters");
   const hasEnabledChapterRow = chapterRows.some((row) => row.operation.action.op !== "drop");
-  const effectiveKeepChapters = chapterRows.length > 0 ? hasEnabledChapterRow : tab.keepChapters;
-  const effectiveExtractChapters =
-    chapterRows.length > 0 ? hasEnabledChapterRow : tab.extractChapters;
+  const attachmentRows = tab.tracks.filter((row) => row.track.kind === "attachment");
+  const hasEnabledAttachmentRow = attachmentRows.some((row) => row.operation.action.op !== "drop");
   if (tab.outputMode === "demux") {
     const sidecars: DemuxSidecarSpec[] = [];
     for (const row of tab.tracks) {
@@ -493,8 +497,8 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
       mode: "demux",
       output_dir: tab.demuxDir.trim() || tab.outputPath.trim(),
       filename_prefix: tab.demuxPrefix.trim() ? tab.demuxPrefix.trim() : null,
-      extract_chapters: effectiveExtractChapters,
-      extract_attachments: tab.extractAttachments,
+      extract_chapters: hasEnabledChapterRow,
+      extract_attachments: hasEnabledAttachmentRow,
       extract_rpu: false,
       extract_hdr10_plus: false,
       sidecars,
@@ -510,10 +514,10 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
       mode: "mux",
       output_path: tab.outputPath.trim(),
       target_container: tab.targetContainer,
-      title: tab.muxTitle.trim() ? tab.muxTitle.trim() : null,
-      keep_chapters: effectiveKeepChapters,
-      keep_attachments: tab.keepAttachments,
-      external_chapters_input: tab.externalChaptersInput,
+      title: null,
+      keep_chapters: hasEnabledChapterRow,
+      keep_attachments: hasEnabledAttachmentRow,
+      external_chapters_input: null,
       mp4_faststart: tab.mp4Faststart,
       mp4_dv_muxer: tab.mp4DvMuxer,
     };
@@ -523,9 +527,9 @@ export function buildJobSpecFromTab(tab: MuxTabState, jobId: string): JobSpec {
     job_id: jobId,
     inputs,
     output,
-    scratch_dir: tab.scratchDir.trim() ? tab.scratchDir.trim() : null,
+    scratch_dir: scratchDir.trim() ? scratchDir.trim() : null,
     track_ops,
-    cleanup_policy: tab.cleanupPolicy,
-    verify_output: tab.verifyOutput,
+    cleanup_policy: cleanupPolicy,
+    verify_output: true,
   };
 }

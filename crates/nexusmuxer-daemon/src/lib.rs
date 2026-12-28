@@ -857,6 +857,7 @@ pub async fn run() -> Result<()> {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -1785,6 +1786,24 @@ fn print_media_graph(g: &MediaGraph) {
         if t.is_forced {
             flags.push("FORCED");
         }
+        if t.flags.commentary {
+            flags.push("COMMENTARY");
+        }
+        if t.flags.hearing_impaired {
+            flags.push("SDH");
+        }
+        if t.flags.visual_impaired {
+            flags.push("AD");
+        }
+        if t.flags.text_descriptions {
+            flags.push("TEXT_DESC");
+        }
+        if t.flags.original {
+            flags.push("ORIGINAL");
+        }
+        if !t.flags.enabled {
+            flags.push("DISABLED");
+        }
         if t.delay_ms != 0 {
             flags.push("DELAY");
         }
@@ -1891,6 +1910,19 @@ fn print_media_graph(g: &MediaGraph) {
             }
             TrackDetails::Chapters(c) => {
                 println!("       {} chapters ({})", c.count, c.format);
+            }
+            TrackDetails::Attachment(a) => {
+                let kind_label = if a.is_cover_art {
+                    "Cover Art"
+                } else {
+                    "Attachment"
+                };
+                let dims = match (a.width, a.height) {
+                    (Some(w), Some(h)) => format!(" | {w}x{h}"),
+                    _ => String::new(),
+                };
+                let mime = a.mime_type.as_deref().unwrap_or("-");
+                println!("       {kind_label}: {} ({mime}){dims}", a.file_name);
             }
         }
         if let Some(title) = &t.title {

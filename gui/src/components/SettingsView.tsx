@@ -1,13 +1,17 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   Check,
+  Cpu,
   Download,
+  FolderOpen,
   Globe,
   Loader2,
   Monitor,
   Moon,
   Palette,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sun,
   Trash2,
@@ -15,19 +19,36 @@ import {
 } from "lucide-react";
 import { LOCALE_METAS, useI18n, type Locale } from "../i18n";
 import { useTheme } from "../theme";
-import type { ThemePreference, UpdateReleaseInfo } from "../types/ipc";
-import { extractErrorMessage } from "../utils/format";
+import type {
+  CleanupPolicy,
+  HardwareCapabilities,
+  ThemePreference,
+  UpdateReleaseInfo,
+} from "../types/ipc";
+import {
+  extractErrorMessage,
+  getMaxCpuParallelism,
+  getMaxGpuParallelism,
+  recommendedCpuParallelism,
+} from "../utils/format";
 
 interface SettingsViewProps {
   currentVersion: string;
+  hardware: HardwareCapabilities | null;
   autoCheckUpdates: boolean;
-  cleanTempOnFailure: boolean;
+  cleanupPolicy: CleanupPolicy;
+  scratchDir: string;
+  defaultParallelCpu: number | null;
+  defaultParallelGpu: number | null;
   skippedUpdateVersion: string | null;
   checkingUpdates: boolean;
   availableUpdate: UpdateReleaseInfo | null;
   lastUpdateStatus: string | null;
   onToggleAutoCheckUpdates: (enabled: boolean) => Promise<void>;
-  onToggleCleanTempOnFailure: (enabled: boolean) => Promise<void>;
+  onChangeCleanupPolicy: (policy: CleanupPolicy) => Promise<void>;
+  onChangeScratchDir: (dir: string) => Promise<void>;
+  onChangeDefaultParallelCpu: (val: number | null) => Promise<void>;
+  onChangeDefaultParallelGpu: (val: number | null) => Promise<void>;
   onClearSkippedVersion: () => Promise<void>;
   onManualCheckUpdates: () => Promise<void>;
   onOpenUpdateModal: () => void;
@@ -36,14 +57,21 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentVersion,
+  hardware,
   autoCheckUpdates,
-  cleanTempOnFailure,
+  cleanupPolicy,
+  scratchDir,
+  defaultParallelCpu,
+  defaultParallelGpu,
   skippedUpdateVersion,
   checkingUpdates,
   availableUpdate,
   lastUpdateStatus,
   onToggleAutoCheckUpdates,
-  onToggleCleanTempOnFailure,
+  onChangeCleanupPolicy,
+  onChangeScratchDir,
+  onChangeDefaultParallelCpu,
+  onChangeDefaultParallelGpu,
   onClearSkippedVersion,
   onManualCheckUpdates,
   onOpenUpdateModal,
@@ -52,6 +80,107 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const { locale, settingsPath, setLocale, t, tFor } = useI18n();
   const { preference: themePref, systemTheme, setTheme } = useTheme();
   const [saving, setSaving] = useState(false);
+  const [scratchDraft, setScratchDraft] = useState(scratchDir);
+  const [cpuDraft, setCpuDraft] = useState(
+    defaultParallelCpu != null ? String(defaultParallelCpu) : ""
+  );
+  const [gpuDraft, setGpuDraft] = useState(
+    defaultParallelGpu != null ? String(defaultParallelGpu) : ""
+  );
+
+  const maxCpu = getMaxCpuParallelism(hardware);
+  const recCpu = recommendedCpuParallelism(hardware);
+  const maxGpu = getMaxGpuParallelism(hardware);
+  const recGpu = hardware?.recommended_max_gpu_jobs ?? 1;
+
+  useEffect(() => {
+    setScratchDraft(scratchDir);
+  }, [scratchDir]);
+
+  useEffect(() => {
+    setCpuDraft(defaultParallelCpu != null ? String(defaultParallelCpu) : "");
+  }, [defaultParallelCpu]);
+
+  useEffect(() => {
+    setGpuDraft(defaultParallelGpu != null ? String(defaultParallelGpu) : "");
+  }, [defaultParallelGpu]);
+
+  const commitParallelCpu = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (defaultParallelCpu !== null) {
+        await onChangeDefaultParallelCpu(null);
+      }
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed)) {
+      setCpuDraft(defaultParallelCpu != null ? String(defaultParallelCpu) : "");
+      return;
+    }
+    const clamped = Math.max(1, Math.min(maxCpu, parsed));
+    setCpuDraft(String(clamped));
+    if (clamped !== defaultParallelCpu) {
+      await onChangeDefaultParallelCpu(clamped);
+    }
+  };
+
+  const commitParallelGpu = async (raw: string) => {
+    if (maxGpu === 0) return;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (defaultParallelGpu !== null) {
+        await onChangeDefaultParallelGpu(null);
+      }
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed)) {
+      setGpuDraft(defaultParallelGpu != null ? String(defaultParallelGpu) : "");
+      return;
+    }
+    const clamped = Math.max(1, Math.min(maxGpu, parsed));
+    setGpuDraft(String(clamped));
+    if (clamped !== defaultParallelGpu) {
+      await onChangeDefaultParallelGpu(clamped);
+    }
+  };
+
+  const commitScratchDir = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed === scratchDir.trim()) return;
+    await onChangeScratchDir(trimmed);
+  };
+
+  const browseScratchDir = async () => {
+    try {
+      const dir = await open({
+        directory: true,
+        multiple: false,
+        title: t("mux.selectScratchTitle"),
+      });
+      if (typeof dir === "string" && dir) {
+        setScratchDraft(dir);
+        await onChangeScratchDir(dir);
+      }
+    } catch (err) {
+      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
+    }
+  };
+
+  const cleanupBadgeClass =
+    cleanupPolicy === "always_delete"
+      ? "badge-hdr"
+      : cleanupPolicy === "delete_on_success_keep_on_error"
+        ? "badge-warn"
+        : "badge-info";
+
+  const cleanupBadgeLabel =
+    cleanupPolicy === "always_delete"
+      ? t("mux.cleanup.alwaysDelete")
+      : cleanupPolicy === "delete_on_success_keep_on_error"
+        ? t("settings.temp.badgeKeepOnError")
+        : t("mux.cleanup.keepAll");
 
   const handleSelectLanguage = async (next: Locale, nativeName: string) => {
     if (next === locale || saving) return;
@@ -108,7 +237,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ];
 
   return (
-    <div className="view-page">
+    <div className="view-page settings-page">
       <div className="view-toolbar">
         <div className="prop-inline">
           <Globe size={16} />
@@ -218,28 +347,199 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Trash2 size={14} />
             <span>{t("settings.tempSection")}</span>
           </div>
-          <span className={`badge ${cleanTempOnFailure ? "badge-hdr" : "badge-warn"}`}>
-            {cleanTempOnFailure
-              ? t("settings.temp.badgeAlwaysClean")
-              : t("settings.temp.badgeKeepInOutput")}
-          </span>
+          <span className={`badge ${cleanupBadgeClass}`}>{cleanupBadgeLabel}</span>
         </div>
-        <div className="prop-section-body" style={{ gap: 10 }}>
-          <label className="update-toggle-card">
-            <input
-              type="checkbox"
-              checked={cleanTempOnFailure}
-              onChange={(e) => void onToggleCleanTempOnFailure(e.target.checked)}
-            />
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              <strong style={{ fontSize: 12.5 }}>
-                {t("settings.temp.toggleLabel")}
-              </strong>
+        <div className="prop-section-body" style={{ gap: 12 }}>
+          <div className="prop-row" style={{ gridTemplateColumns: "180px minmax(0, 1fr)" }}>
+            <label className="prop-label" htmlFor="settings-cleanup-policy">
+              {t("mux.cleanupPolicy")}
+            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <select
+                id="settings-cleanup-policy"
+                value={cleanupPolicy}
+                onChange={(e) =>
+                  void onChangeCleanupPolicy(e.target.value as CleanupPolicy)
+                }
+              >
+                <option value="always_delete">
+                  {t("mux.cleanup.alwaysDelete")}
+                </option>
+                <option value="delete_on_success_keep_on_error">
+                  {t("mux.cleanup.deleteOnSuccess")}
+                </option>
+                <option value="keep_all_intermediates">
+                  {t("mux.cleanup.keepAll")}
+                </option>
+              </select>
               <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
-                {t("settings.temp.toggleDesc")}
+                {t("settings.temp.policyDesc")}
               </span>
             </div>
-          </label>
+          </div>
+
+          <div className="prop-row" style={{ gridTemplateColumns: "180px minmax(0, 1fr)" }}>
+            <label className="prop-label" htmlFor="settings-scratch-dir">
+              {t("mux.scratchDir")}
+            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="prop-inline" style={{ gap: 6 }}>
+                <input
+                  id="settings-scratch-dir"
+                  type="text"
+                  className="mono"
+                  style={{ flex: 1 }}
+                  value={scratchDraft}
+                  placeholder={
+                    cleanupPolicy === "always_delete"
+                      ? t("mux.systemDefaultPlaceholder")
+                      : t("mux.outputFolderPlaceholder")
+                  }
+                  onChange={(e) => setScratchDraft(e.target.value)}
+                  onBlur={() => void commitScratchDir(scratchDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void browseScratchDir()}
+                >
+                  <FolderOpen size={14} />
+                  <span>{t("common.browse")}</span>
+                </button>
+                {(scratchDraft.trim() || scratchDir.trim()) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={t("settings.temp.resetScratchTooltip")}
+                    onClick={() => {
+                      setScratchDraft("");
+                      void onChangeScratchDir("");
+                    }}
+                  >
+                    <RotateCcw size={13} />
+                    <span>{t("mux.quickRail.reset")}</span>
+                  </button>
+                )}
+              </div>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                {t("settings.temp.scratchDesc")}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel-box">
+        <div className="panel-header">
+          <div className="prop-inline" style={{ gap: 6 }}>
+            <Cpu size={14} />
+            <span>{t("settings.parallelSection")}</span>
+          </div>
+          <span className="badge badge-info">
+            {maxGpu > 0
+              ? t("settings.parallel.hardwareBadge", { cpu: maxCpu, gpu: maxGpu })
+              : t("settings.parallel.hardwareBadgeNoGpu", { cpu: maxCpu })}
+          </span>
+        </div>
+        <div className="prop-section-body" style={{ gap: 12 }}>
+          <div className="prop-row" style={{ gridTemplateColumns: "180px minmax(0, 1fr)" }}>
+            <label className="prop-label" htmlFor="settings-default-cpu">
+              {t("settings.parallel.cpuLabel")}
+            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="prop-inline" style={{ gap: 6 }}>
+                <input
+                  id="settings-default-cpu"
+                  type="number"
+                  className="mono"
+                  min={1}
+                  max={maxCpu}
+                  style={{ width: 120 }}
+                  placeholder={t("settings.parallel.autoPlaceholder", { value: recCpu })}
+                  value={cpuDraft}
+                  onChange={(e) => setCpuDraft(e.target.value)}
+                  onBlur={() => void commitParallelCpu(cpuDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+                {(cpuDraft.trim() || defaultParallelCpu != null) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={t("settings.parallel.resetAutoTooltip")}
+                    onClick={() => {
+                      setCpuDraft("");
+                      void onChangeDefaultParallelCpu(null);
+                    }}
+                  >
+                    <RotateCcw size={13} />
+                    <span>{t("common.auto")}</span>
+                  </button>
+                )}
+              </div>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                {t("settings.parallel.cpuDesc", { max: maxCpu, recommended: recCpu })}
+              </span>
+            </div>
+          </div>
+
+          <div className="prop-row" style={{ gridTemplateColumns: "180px minmax(0, 1fr)" }}>
+            <label className="prop-label" htmlFor="settings-default-gpu">
+              {t("settings.parallel.gpuLabel")}
+            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="prop-inline" style={{ gap: 6 }}>
+                <input
+                  id="settings-default-gpu"
+                  type="number"
+                  className="mono"
+                  min={1}
+                  max={Math.max(1, maxGpu)}
+                  disabled={maxGpu === 0}
+                  style={{ width: 120 }}
+                  placeholder={
+                    maxGpu === 0
+                      ? "0"
+                      : t("settings.parallel.autoPlaceholder", { value: Math.max(1, recGpu) })
+                  }
+                  value={maxGpu === 0 ? "" : gpuDraft}
+                  onChange={(e) => setGpuDraft(e.target.value)}
+                  onBlur={() => void commitParallelGpu(gpuDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+                {maxGpu > 0 && (gpuDraft.trim() || defaultParallelGpu != null) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={t("settings.parallel.resetAutoTooltip")}
+                    onClick={() => {
+                      setGpuDraft("");
+                      void onChangeDefaultParallelGpu(null);
+                    }}
+                  >
+                    <RotateCcw size={13} />
+                    <span>{t("common.auto")}</span>
+                  </button>
+                )}
+              </div>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                {maxGpu > 0
+                  ? t("settings.parallel.gpuDesc", {
+                      max: maxGpu,
+                      recommended: Math.max(1, recGpu),
+                    })
+                  : t("settings.parallel.noGpuDesc")}
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 

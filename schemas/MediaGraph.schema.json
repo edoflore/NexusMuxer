@@ -130,6 +130,7 @@
         "dolby_vision_rpu",
         "hdr10_plus_json",
         "chapters_file",
+        "attachment_file",
         "unknown"
       ]
     },
@@ -345,6 +346,21 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "flags": {
+          "default": {
+            "commentary": false,
+            "hearing_impaired": false,
+            "visual_impaired": false,
+            "text_descriptions": false,
+            "original": false,
+            "enabled": true
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsRfc9559"
+            }
+          ]
+        },
         "index": {
           "description": "Normalized internal NexusMuxer index (0-based).",
           "type": "integer",
@@ -549,8 +565,98 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "file_name",
+            "is_cover_art",
+            "type"
+          ],
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "height": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "is_cover_art": {
+              "type": "boolean"
+            },
+            "mime_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "attachment"
+              ]
+            },
+            "width": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
         }
       ]
+    },
+    "TrackFlagsRfc9559": {
+      "description": "Matroska v4 / RFC 9559 accessibility and track flags.",
+      "type": "object",
+      "properties": {
+        "commentary": {
+          "default": false,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "hearing_impaired": {
+          "default": false,
+          "type": "boolean"
+        },
+        "original": {
+          "default": false,
+          "type": "boolean"
+        },
+        "text_descriptions": {
+          "default": false,
+          "type": "boolean"
+        },
+        "visual_impaired": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
     },
     "TrackKind": {
       "type": "string",
@@ -558,7 +664,8 @@
         "video",
         "audio",
         "subtitle",
-        "chapters"
+        "chapters",
+        "attachment"
       ]
     }
   }

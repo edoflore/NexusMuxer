@@ -131,9 +131,17 @@ export const SystemView: React.FC<SystemViewProps> = ({
                   >
                     D3D11VA: {hardware.ffmpeg_d3d11va_hwaccel ? yesLabel : noLabel}
                   </span>
+                  <span className="badge badge-info">
+                    {t("system.cpuThreadsBadge", { count: hardware.cpu_logical_cores || (navigator.hardwareConcurrency || 4) })}
+                  </span>
                   <span className="badge badge-atmos">
                     {t("system.recommendedGpuJobs", { count: hardware.recommended_max_gpu_jobs })}
                   </span>
+                  {(hardware.max_supported_gpu_jobs ?? 0) > 0 && (
+                    <span className="badge badge-hdr">
+                      {t("system.maxGpuJobsBadge", { count: hardware.max_supported_gpu_jobs ?? 0 })}
+                    </span>
+                  )}
                 </div>
 
                 {hardware.driver_version && (

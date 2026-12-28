@@ -889,6 +889,7 @@ mod tests {
                 title: None,
                 is_default: true,
                 is_forced: false,
+                flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                 delay_ms: 0,
                 bitrate_bps: None,
                 details: TrackDetails::Video(VideoTrackDetails {
@@ -946,6 +947,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,

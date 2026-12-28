@@ -4,11 +4,11 @@
 
 <p>
   <a href="https://github.com/edoflore/nexusmuxer/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.6.0-2d6cb5?style=flat-square" alt="Release v1.6.0" />
+    <img src="https://img.shields.io/badge/Release-v1.7.0-2d6cb5?style=flat-square" alt="Release v1.7.0" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-1e293b?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20Tauri%20v2-334155?style=flat-square" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/IPC%20Protocol-v1.12.0-475569?style=flat-square" alt="IPC Protocol v1.12.0" />
+  <img src="https://img.shields.io/badge/IPC%20Protocol-v1.13.0-475569?style=flat-square" alt="IPC Protocol v1.13.0" />
   <img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-16a34a?style=flat-square" alt="License MIT OR Apache-2.0" />
 </p>
 
@@ -33,10 +33,11 @@ Working with high-bitrate UHD media usually means juggling half a dozen command-
 
 ### At a Glance
 
-- **One Unified Workspace:** Remux, demux, inspect, batch-process, and selectively transcode video, audio, subtitles, and chapters from a single window or CLI.
-- **Built for 80+ GB Files:** Atomic `.part.<ext>` writes, free-space pre-flight checks, in-RAM streaming pipes, and Windows Job Objects keep large jobs safe and responsive.
+- **Unified Workflow & Instant In-Place Patching:** Remux, demux, inspect, batch-process, and selectively transcode video, audio, subtitles, chapters, and cover art attachments from one streamlined **Workflow** tab — or patch MKV headers in-place in **`<0.1s`** (`mkvpropedit`) with 1-click snapshot undo and zero remuxing.
+- **Full Matroska v4 / RFC 9559 & Auto-Naming:** Read and edit all 6 RFC 9559 accessibility flags (`Commentary`, `Hearing Impaired / SDH`, `Visual Impaired`, `Text Descriptions`, `Original`, `Enabled`), canonical regional BCP 47 `LanguageIETF` tags (`es-419`, `pt-BR`, `zh-Hans`, etc.), and apply template-based **Track Auto-Naming** in single or batch jobs.
+- **Built for 80+ GB Files:** Atomic `.part.<ext>` writes, free-space pre-flight checks, always-on in-RAM streaming pipes, hardware-derived CPU/GPU parallelism caps, and Windows Job Objects keep large jobs safe and responsive.
 - **Dynamic HDR & DV Native:** Profile 7 → 8.1 conversion, Complex FEL detection and baking, L1/L2/L8/HDR10+ charts, fake/static DV detection, and an RPU metadata editor.
-- **Smart Compatibility Tools:** Composable Smart Presets (built-in and custom), hardware-accelerated & CPU `x264`/`x265` encoding, graphical subtitle OCR, and folder batch queues.
+- **Smart Compatibility Tools:** Composable Smart Presets (built-in and custom), hardware-accelerated & CPU `x264`/`x265` encoding, 5-format subtitle conversion (`SRT`, `ASS`, `SUB/IDX`, `SUP`, `VTT`), and folder batch queues.
 - **Offline-First & Transparent:** Zero telemetry, an opt-out verified auto-updater that makes zero network requests when disabled, 8 UI languages, and System/Dark/Light themes.
 
 ---
@@ -51,23 +52,30 @@ Working with high-bitrate UHD media usually means juggling half a dozen command-
 
 ## Interface Preview
 
-The main **Multiplexer** adapts automatically to your OS theme (Dark and Light shown below):
+The unified **Workflow** tab adapts automatically to your OS theme (Dark and Light shown below):
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/gui-multiplexer-light.png" />
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/gui-multiplexer-dark.png" />
-    <img src="assets/readme/gui-multiplexer-dark.png" alt="NexusMuxer Multiplexer Workspace" width="100%" />
+    <img src="assets/readme/gui-multiplexer-dark.png" alt="NexusMuxer v1.7.0 Unified Workflow Workspace" width="100%" />
   </picture>
-  <sub><em>Multiplexer workspace — track inspection, composable DV/HDR options, audio conversion, subtitle OCR, and live status telemetry.</em></sub>
+  <sub><em>Unified Workflow workspace — sources, tracks, chapters &amp; cover art, BCP 47 language selector, RFC 9559 flag chips, Track Auto-Namer, hardware-aware CPU/GPU parallelism, and instant In-Place Patch detection.</em></sub>
 </div>
 
 <br />
 
-| Dynamic HDR & FEL Diagnostics | Job Queue & Live Logs | Smart Preset Editor |
+| In-Place MKV Header Patch (`<0.1s`) | Track Auto-Namer &amp; Live Preview | Job Queue &amp; Live Telemetry |
 | :---: | :---: | :---: |
-| ![Dynamic HDR and FEL Diagnostics](assets/readme/gui-hdr-diagnostics-dark.png) | ![Job Queue and Live Engine Logs](assets/readme/gui-queue-dark.png) | ![Smart Preset Editor](assets/readme/gui-presets-dark.png) |
-| <sub>Complex FEL verdict, static/fake DV detector, and interactive L1/L2/L8/HDR10+ charts.</sub> | <sub>Live progress, throughput, ETA, collapsible error rows, and real-time engine logs.</sub> | <sub>Built-in and custom rule-based presets stored in `%AppData%\NexusMuxer\presets\`.</sub> |
+| ![In-Place MKV Header Patch Modal](assets/readme/gui-inplace-patch-dark.png) | ![Track Auto-Namer Modal](assets/readme/gui-autonamer-dark.png) | ![Job Queue and Live Telemetry Drawer](assets/readme/gui-queue-dark.png) |
+| <sub>Patch EBML headers, flags, chapters &amp; attachments via `mkvpropedit` with command preview and 1-click undo snapshot.</sub> | <sub>Configurable templates with clickable tokens, scope toggles, regional BCP 47 formatting, and live per-track preview.</sub> | <sub>Expanded telemetry drawer with active-node progress, live FPS/speed/bitrate/ETA KPIs, sparklines, and real-time logs.</sub> |
+
+<br />
+
+| Dynamic HDR &amp; FEL Diagnostics | Smart Preset Editor | Settings: Cleanup, Scratch &amp; Limits |
+| :---: | :---: | :---: |
+| ![Dynamic HDR and FEL Diagnostics](assets/readme/gui-hdr-diagnostics-dark.png) | ![Smart Preset Editor](assets/readme/gui-presets-dark.png) | ![Settings — Cleanup, Scratch and Hardware Limits](assets/readme/gui-settings-dark.png) |
+| <sub>Complex FEL verdict, static/fake DV detector, and interactive L1/L2/L8/HDR10+ charts.</sub> | <sub>Built-in and custom rule-based presets stored in `%AppData%\NexusMuxer\presets\`.</sub> | <sub>Intermediate cleanup policy, custom scratch directory, and hardware-derived default CPU/GPU parallel node limits.</sub> |
 
 ---
 
@@ -77,8 +85,8 @@ Pre-built Windows x64 binaries are available on the [Releases page](https://gith
 
 | Package | File | Notes |
 | :--- | :--- | :--- |
-| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.6.0-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
-| **Portable (`.zip`)** | `NexusMuxer-v1.6.0-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.6.0.exe` directly with no installation required. |
+| **Installer (`.exe` — Recommended)** | `NexusMuxer-v1.7.0-Setup.exe` | Complete suite with bundled isolated toolchain. Supports per-user install (`%LocalAppData%\Programs\NexusMuxer`, no admin required) or system-wide (`%ProgramFiles%\NexusMuxer`). |
+| **Portable (`.zip`)** | `NexusMuxer-v1.7.0-Portable-x64.zip` | Extract anywhere and run `NexusMuxer-v1.7.0.exe` directly with no installation required. |
 | **Checksums** | `SHA256SUMS.txt` | Verify download integrity via PowerShell `Get-FileHash`. |
 
 ---
@@ -96,7 +104,7 @@ NexusMuxer targets **`x86_64-pc-windows-msvc`** and separates its back-end into 
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `nexusmuxer-protocol` | Shared IPC protocol `v1.12.0` contract (`MediaGraph`, `JobSpec`, `DagPlan`, `ValidationReport`, `JobEvent`, `HardwareCapabilities`, `AutoCropResult`, `CustomPresetSpec`, `BatchScanResult`, `TrackKind::Chapters`, etc.) and automated JSON Schema export. |
+| `nexusmuxer-protocol` | Shared IPC protocol `v1.13.0` contract (`MediaGraph`, `JobSpec`, `DagPlan`, `ValidationReport`, `JobEvent`, `HardwareCapabilities`, `AutoCropResult`, `CustomPresetSpec`, `BatchScanResult`, `MkvHeaderPatchSpec`, `TrackFlagsRfc9559`, `TrackAutoNamerConfig`, `TrackKind::Chapters`, `TrackKind::Attachment`, etc.) and automated JSON Schema export. |
 | `nexusmuxer-win32` | Native Windows primitives: `CREATE_NO_WINDOW`, `Win32JobObject` (`KILL_ON_JOB_CLOSE`), `Win32AppMutex`, `ProcessPriority::BelowNormal`, EcoQoS opt-out, free-space probing via `GetDiskFreeSpaceExW`, Named Pipe ACLs, and extended-length `\\?\` paths. |
 | `nexusmuxer-adapters` | Structured wrappers for `ffprobe`, `MediaInfo CLI`, `mkvmerge -J` container/track identification, and hardware-accelerated auto-crop detection. |
 | `nexusmuxer-core` | `ToolchainManager`, `HardwareProber`, `MediaInspector`, `ScratchManager`, process supervisor, `DagExecutor`, `JobValidator`, `JobPlanner`, `RuleEngine` (built-in + custom Smart Presets), persistent `JobManager` queue, and batch folder engine. |
@@ -150,7 +158,9 @@ Every job is compiled into a directed acyclic graph (**DAG**) before a single by
 - **Audio, Subtitles &amp; Chapters:**
   - Bit-exact audio stream copy, conditional **Extract Core** (AC3 core from TrueHD / DTS core), multi-codec conversion via `FFmpeg` (`E-AC3`, `AC3`, `AAC`, `FLAC`, `ALAC`, `Opus`, `PCM 16/24-bit`), **24-bit PCM WAV** with automatic RF64 header switching above 4 GiB, and high-precision speed/FPS conversion (`libsoxr` resampling or pitch-preserving `rubberband`).
   - Graphical subtitle OCR (`PGS`, `VobSub` → `SRT`, `ASS`, `WebVTT`) powered by `SubtitleEdit CLI / SeConv` with common-error fixing and localized OCR language selection.
-  - **First-Class Chapters Track:** Embedded and standalone (XML/OGM) chapters are inspected, previewed, copied, delayed, or dropped just like video, audio, and subtitle tracks.
+  - **First-Class Chapters &amp; Cover Art / Attachments:** Embedded and standalone XML/OGM chapters, cover art images (`.jpg`/`.png`/`.webp`), and font attachments (`.ttf`/`.otf`/`.woff`/`.woff2`) are inspected, displayed, kept, dropped, or patched directly alongside video, audio, and subtitle tracks.
+  - **Instant In-Place MKV Header Patch (`<0.1s`):** When modifying only segment title, track names, BCP 47 languages, Default/Forced/RFC 9559 flags, chapters, or attachments on a single Matroska/WebM container, NexusMuxer surfaces **In-Place Patch Ready** and applies changes directly via `mkvpropedit` with command preview and optional lightweight metadata undo snapshots (`patch_mkv_headers` / `revert_mkv_header_patch`).
+  - **Matroska v4 / RFC 9559 Flags, BCP 47 &amp; Track Auto-Namer:** Full read/write support for `Commentary`, `Hearing Impaired (SDH)`, `Visual Impaired`, `Text Descriptions`, `Original`, and `Enabled` flags, canonical `LanguageIETF` tags (`--normalize-language-ietf canonical` with automatic ISO 639-2 fallback for MP4/MOV/TS), and template-based **Track Auto-Naming** in both single tabs and batch queues.
 
 ---
 
@@ -176,7 +186,7 @@ nexmux serve --max-parallel-cpu 2 --max-concurrent-jobs 1
 
 ---
 
-### 6. Desktop UX, Named Pipe IPC Protocol (`v1.12.0`) &amp; Security
+### 6. Desktop UX, Named Pipe IPC Protocol (`v1.13.0`) &amp; Security
 
 - **Tauri v2 + React/TypeScript Desktop Shell:**
   - Native Windows taskbar progress bar mirroring queued/active jobs.
@@ -185,7 +195,7 @@ nexmux serve --max-parallel-cpu 2 --max-concurrent-jobs 1
   - Streamlined **Job Queue** with dynamic `Folder` column width, reserved scrollbar gutter, collapsible error rows, live throughput/ETA telemetry, and filterable engine logs.
   - Theme-aware ISO 639-2 language combobox, **8 UI languages** (`en`, `it`, `es`, `fr`, `pt`, `de`, `ru`, `zh`), and **System (default) / Dark / Light** themes using real Windows registry detection (`HKCU\...\Themes\Personalize\AppsUseLightTheme`).
 - **Instant Warm Startup:** Persistent GPU and toolchain caches stored in `%AppData%\NexusMuxer\` deliver `<30 ms` warm startup with non-blocking GUI boot.
-- **Full-Duplex Named Pipe IPC (`v1.12.0`):** Single-line NDJSON protocol over `\\.\pipe\nexusmuxer-ipc` (with `nexusmuxer.exe serve --stdio` fallback), documented in [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) and backed by **21 JSON Schemas** in `schemas/`.
+- **Full-Duplex Named Pipe IPC (`v1.13.0`):** Single-line NDJSON protocol over `\\.\pipe\nexusmuxer-ipc` (with `nexusmuxer.exe serve --stdio` fallback), documented in [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) and backed by **21 JSON Schemas** in `schemas/`.
 - **Secure Opt-Out Auto-Updater:** Built on native Windows WinHTTP (TLS 1.2/1.3) with strict release host allowlisting, manual redirect validation, mandatory `SHA256SUMS.txt` constant-time SHA-256 verification, `WinVerifyTrust` Authenticode validation, strict WebView CSP, and **zero network activity** when disabled in Settings.
 
 ---
@@ -207,14 +217,14 @@ All external binaries remain isolated inside `tools/` (with dedicated subfolders
 
 | Path | Description |
 | :--- | :--- |
-| `crates/nexusmuxer-protocol` | Shared IPC protocol `v1.12.0` structs &amp; JSON Schema export |
+| `crates/nexusmuxer-protocol` | Shared IPC protocol `v1.13.0` structs &amp; JSON Schema export |
 | `crates/nexusmuxer-win32` | Native Windows primitives (Job Objects, Mutex, Named Pipe ACL, disk space) |
 | `crates/nexusmuxer-adapters` | Wrappers for `ffprobe`, `MediaInfo`, `mkvmerge -J`, and GPU auto-crop |
 | `crates/nexusmuxer-core` | Inspector, Validator, Planner, DAG executor, Presets, Batch, and Queue |
 | `crates/nexusmuxer-daemon` | `nexusmuxer.exe` / `nexmux.exe` CLI and Named Pipe IPC server |
 | `gui/` | Tauri v2 + React/TypeScript desktop application |
 | `packaging/` | Inno Setup 6 script, public signing certificate helper, and third-party license notices |
-| `schemas/` | 21 generated JSON Schemas for IPC protocol `v1.12.0` |
+| `schemas/` | 21 generated JSON Schemas for IPC protocol `v1.13.0` |
 | `scripts/` | Toolchain fetch, release build, publish, brand asset, and certificate scripts |
 
 ---
@@ -249,6 +259,7 @@ See [docs/GUI_HANDOFF.md](docs/GUI_HANDOFF.md) for IPC integration details and [
 
 ### 10. Release History Highlights
 
+- **v1.7.0:** Unified **Workflow** multiplexer tab (merged Input/Output, removed redundant controls &amp; right quick-rail, moved MP4/MOV DV options into Track Properties, moved cleanup policy &amp; scratch directory into Settings, aligned inline Demux/Blu-ray options flush left of `Start multiplexing` with fixed 28 px height); first-class **Cover Art &amp; Attachments** (`TrackKind::Attachment`, `ContainerFormat::AttachmentFile`); **Instant In-Place MKV Header Patch (`<0.1s`)** via `mkvpropedit` (`patch_mkv_headers` / `revert_mkv_header_patch`) supporting metadata, RFC 9559 flags, external `.xml` chapters, and cover art/fonts with live diff modal, command preview, and 1-click undo snapshots; full **Matroska v4 / RFC 9559** flags (`Commentary`, `Hearing Impaired / SDH`, `Visual Impaired`, `Text Descriptions`, `Original`, `Enabled`) with 2×4 tri-state chips, canonical **BCP 47 `LanguageIETF`** normalization, and template-based **Track Auto-Namer** (`Auto-Name ▾`, persistent defaults, Batch integration); hardware-derived **CPU &amp; GPU parallel node limits** (`cpu_logical_cores`, `max_supported_gpu_jobs`) with configurable Settings defaults; vertical text centering in Queue rows; and repositioned installer wizard watermark.
 - **v1.6.0:** Zero-trace temporary file cleanup enabled by default (removes scratch workspaces, partial `.part.*` files, and incomplete external outputs on failure or cancellation, with retry backoff for Windows file handles) and configurable in Settings — when disabled, scratch files are stored in the final output folder; expanded Job Queue telemetry drawer with animated active-node progress bar, live FPS/speed/frames/bitrate/output size/timecode/ETA finish-clock KPIs, and FPS/I/O sparklines; flush Queue header alignment; 5-format subtitle conversion (`SRT`, `ASS`, `SUB/IDX`, `SUP`, `VTT`) with explicit OCR vs direct conversion notices; refreshed `Copy track` / `Convert subtitle format` labels; and redesigned version-free installer wizard graphics using the chrome wordmark from the README hero banner.
 - **v1.5.3:** Faster, smoother auto-updater downloads: best-effort HTTP/2 with a 4 MiB stream receive window (automatic HTTP/1.1 fallback), a decoupled writer/hasher thread with a 2 MiB `BufWriter` and fixed 4 MiB (16 × 256 KiB) buffer pool, `Content-Length` file pre-allocation to reduce NTFS overhead, and a sliding-window (1.5 s) + EMA throughput meter accurately labeled in `MiB/s`.
 - **v1.5.2:** Rate-limit-resilient auto-updater with `ETag` / `If-None-Match` conditional caching to avoid consuming GitHub's 60 req/hr API quota, automatic zero-API-quota fallback to `github.com/.../releases/latest` redirect on HTTP `403`/`429` (retaining mandatory `SHA256SUMS.txt` constant-time digest and Authenticode verification), and explicit rate-limit reset diagnostics.

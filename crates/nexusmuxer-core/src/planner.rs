@@ -11,7 +11,7 @@ use nexusmuxer_protocol::{
     SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
     TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
     TrackOperation, VideoCropMode, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
-    VideoRateControl, VideoTranscodeSpec,
+    VideoRateControl, VideoTranscodeSpec, TrackFlagsOverride,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,6 +40,9 @@ pub enum PlanError {
 
     #[error("The plan produces no executable nodes")]
     EmptyPlan,
+
+    #[error("Invalid operation: {0}")]
+    InvalidOperation(String),
 }
 
 /// Supporting files (e.g. `tsmuxer.meta`, `dovi_tool` JSON configs) to be written
@@ -111,6 +114,32 @@ struct PreparedTrack {
     /// Optional MKV/WebM `--sync` timestamp stretch factor `(num, den)` applied for FPS speed changes.
     timestamp_scale: Option<(u64, u64)>,
     is_copy_from_source: bool,
+    attachment_file_name: Option<String>,
+    attachment_mime_type: Option<String>,
+    attachment_is_cover_art: bool,
+    flags_override: TrackFlagsOverride,
+}
+
+fn sanitize_attachment_filename(raw: &str, fallback_idx: u32) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        format!("attachment_{fallback_idx}.bin")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -508,6 +537,12 @@ impl JobPlanner {
                 .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
                 .is_some_and(|t| t.kind == TrackKind::Chapters)
         });
+        let has_explicit_attachment_op = spec.track_ops.iter().any(|op| {
+            graphs
+                .get(op.source_input_index)
+                .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+                .is_some_and(|t| t.kind == TrackKind::Attachment)
+        });
 
         let mut prepared_tracks: Vec<PreparedTrack> = Vec::new();
 
@@ -555,6 +590,7 @@ impl JobPlanner {
                             *keep_attachments,
                             *external_chapters_input,
                             has_explicit_chapter_op,
+                            has_explicit_attachment_op,
                             &prepared_tracks,
                         )?;
                     }
@@ -631,8 +667,86 @@ impl JobPlanner {
                     *extract_rpu,
                     *extract_hdr10_plus,
                     has_explicit_chapter_op,
+                    has_explicit_attachment_op,
                 )?;
                 Some(output_dir.clone())
+            }
+            JobOutputMode::PatchMkvInPlace {
+                target_path,
+                segment_title,
+                clear_segment_title,
+                save_undo_snapshot,
+            } => {
+                let mkvpropedit_bin = builder.tool(ToolKind::MkvPropEdit)?;
+                let mut v = 0usize;
+                let mut a = 0usize;
+                let mut s = 0usize;
+                let mut selectors: HashMap<u32, String> = HashMap::new();
+                if let Some(g0) = graphs.first() {
+                    for t in &g0.tracks {
+                        match t.kind {
+                            TrackKind::Video => {
+                                v += 1;
+                                selectors.insert(t.index, format!("v{v}"));
+                            }
+                            TrackKind::Audio => {
+                                a += 1;
+                                selectors.insert(t.index, format!("a{a}"));
+                            }
+                            TrackKind::Subtitle => {
+                                s += 1;
+                                selectors.insert(t.index, format!("s{s}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let track_edits = spec
+                    .track_ops
+                    .iter()
+                    .filter(|op| op.source_input_index == 0)
+                    .filter_map(|op| {
+                        let sel = selectors.get(&op.source_track_index)?.clone();
+                        Some(nexusmuxer_protocol::MkvPatchTrackEdit {
+                            selector: sel,
+                            source_track_index: op.source_track_index,
+                            set_title: op.override_title.clone(),
+                            clear_title: false,
+                            set_language_ietf: op.override_language.clone(),
+                            set_default: op.set_default,
+                            set_forced: op.set_forced,
+                            set_flags: op.set_flags,
+                        })
+                    })
+                    .collect();
+                let patch_spec = nexusmuxer_protocol::MkvHeaderPatchSpec {
+                    target_path: target_path.clone(),
+                    segment_title: segment_title.clone(),
+                    clear_segment_title: *clear_segment_title,
+                    track_edits,
+                    replace_chapters_file: None,
+                    delete_chapters: false,
+                    delete_attachment_ids: Vec::new(),
+                    add_attachments: Vec::new(),
+                    save_undo_snapshot: *save_undo_snapshot,
+                };
+                let args = crate::mkv_patcher::build_mkvpropedit_args(&patch_spec)
+                    .map_err(|e| PlanError::InvalidOperation(e.to_string()))?;
+                builder.nodes.push(ExecutableNode {
+                    id: "patch_mkv_in_place".into(),
+                    label: "In-place MKV header patch (mkvpropedit)".into(),
+                    tool: ToolKind::MkvPropEdit,
+                    resource: NodeResource::CpuIo,
+                    program: mkvpropedit_bin,
+                    args,
+                    working_dir: None,
+                    pipe_producer: None,
+                    depends_on: Vec::new(),
+                    expected_outputs: vec![target_path.clone()],
+                    atomic_commits: Vec::new(),
+                    duration_hint_ms: None,
+                });
+                Some(target_path.clone())
             }
         };
 
@@ -814,6 +928,7 @@ impl<'a> PlanBuilder<'a> {
                 TrackKind::Audio => "audio",
                 TrackKind::Subtitle => "sub",
                 TrackKind::Chapters => "chapters",
+                TrackKind::Attachment => "attachment",
             };
             let lang = op
                 .override_language
@@ -1095,6 +1210,48 @@ impl<'a> PlanBuilder<'a> {
             _ => None,
         };
 
+        // Attach standalone files directly (e.g. external cover art / font dragged into Workflow)
+        if graph.container == ContainerFormat::AttachmentFile {
+            let att_details = match &track.details {
+                TrackDetails::Attachment(a) => a.clone(),
+                _ => nexusmuxer_protocol::AttachmentTrackDetails {
+                    file_name: track
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("attachment_{}.bin", track.index)),
+                    mime_type: None,
+                    size_bytes: None,
+                    description: None,
+                    is_cover_art: false,
+                    width: None,
+                    height: None,
+                },
+            };
+            let safe_name = sanitize_attachment_filename(&att_details.file_name, track.index);
+            return Ok(Some(PreparedTrack {
+                source_input_index: op.source_input_index,
+                source_track_index: track.index,
+                kind: TrackKind::Attachment,
+                codec_hint: track.codec_id.clone(),
+                standalone_file: Some(graph.path.clone()),
+                original_container_tid: None,
+                ffprobe_stream_index: None,
+                depends_on: Vec::new(),
+                language: None,
+                title: effective_title,
+                is_default: None,
+                is_forced: None,
+                delay_ms: None,
+                frame_rate: None,
+                timestamp_scale: None,
+                is_copy_from_source: false,
+                attachment_file_name: Some(safe_name),
+                attachment_mime_type: att_details.mime_type,
+                attachment_is_cover_art: att_details.is_cover_art,
+                flags_override: TrackFlagsOverride::default(),
+            }));
+        }
+
         match &op.action {
             TrackAction::Drop => Ok(None),
 
@@ -1207,7 +1364,382 @@ impl<'a> PlanBuilder<'a> {
                         frame_rate: None,
                         timestamp_scale: None,
                         is_copy_from_source: graph.container.is_container(),
+                        attachment_file_name: None,
+                        attachment_mime_type: None,
+                        attachment_is_cover_art: false,
+                        flags_override: op.set_flags,
                     }));
+                }
+
+                if track.kind == TrackKind::Attachment {
+                    let att_details = match &track.details {
+                        TrackDetails::Attachment(a) => a.clone(),
+                        _ => nexusmuxer_protocol::AttachmentTrackDetails {
+                            file_name: track
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| format!("attachment_{}.bin", track.index)),
+                            mime_type: None,
+                            size_bytes: None,
+                            description: None,
+                            is_cover_art: false,
+                            width: None,
+                            height: None,
+                        },
+                    };
+                    let safe_name =
+                        sanitize_attachment_filename(&att_details.file_name, track.index);
+
+                    if is_demux_mode {
+                        let out_dir = match &self.spec.output {
+                            JobOutputMode::Demux { output_dir, .. } => output_dir.clone(),
+                            _ => self.workspace.clone(),
+                        };
+                        let raw_dest = op
+                            .demux_filename_override
+                            .as_ref()
+                            .map(|n| out_dir.join(n))
+                            .unwrap_or_else(|| out_dir.join(&safe_name));
+                        let dest = self.claim_demux_file(raw_dest);
+                        let part = ScratchManager::part_path_preserving_ext(&dest);
+
+                        if matches!(
+                            graph.container,
+                            ContainerFormat::Matroska | ContainerFormat::WebM
+                        ) {
+                            if let Some(att_id) = track.container_track_id {
+                                let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
+                                self.nodes.push(ExecutableNode {
+                                    id: format!("demux_attachment_op{op_idx}"),
+                                    label: format!("Extract attachment '{safe_name}' (mkvextract)"),
+                                    tool: ToolKind::MkvExtract,
+                                    resource: NodeResource::CpuIo,
+                                    program: mkvextract_bin,
+                                    args: vec![
+                                        "--ui-language".into(),
+                                        "en".into(),
+                                        graph.path.display().to_string(),
+                                        "attachments".into(),
+                                        format!("{att_id}:{}", part.display()),
+                                    ],
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![dest.clone()],
+                                    atomic_commits: vec![(part, dest)],
+                                    duration_hint_ms: None,
+                                });
+                            }
+                        } else if let Some(stream_idx) = track.ffprobe_stream_index {
+                            let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
+                            if att_details.is_cover_art {
+                                self.nodes.push(ExecutableNode {
+                                    id: format!("demux_attachment_op{op_idx}"),
+                                    label: format!("Extract cover art '{safe_name}' (ffmpeg)"),
+                                    tool: ToolKind::Ffmpeg,
+                                    resource: NodeResource::CpuIo,
+                                    program: ffmpeg_bin,
+                                    args: vec![
+                                        "-nostdin".into(),
+                                        "-hide_banner".into(),
+                                        "-loglevel".into(),
+                                        "warning".into(),
+                                        "-y".into(),
+                                        "-i".into(),
+                                        graph.path.display().to_string(),
+                                        "-map".into(),
+                                        format!("0:{stream_idx}"),
+                                        "-c:v".into(),
+                                        "copy".into(),
+                                        "-frames:v".into(),
+                                        "1".into(),
+                                        "-update".into(),
+                                        "1".into(),
+                                        part.display().to_string(),
+                                    ],
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![dest.clone()],
+                                    atomic_commits: vec![(part, dest)],
+                                    duration_hint_ms: None,
+                                });
+                            } else {
+                                self.nodes.push(ExecutableNode {
+                                    id: format!("demux_attachment_op{op_idx}"),
+                                    label: format!("Extract attachment '{safe_name}' (ffmpeg)"),
+                                    tool: ToolKind::Ffmpeg,
+                                    resource: NodeResource::CpuIo,
+                                    program: ffmpeg_bin,
+                                    args: vec![
+                                        "-nostdin".into(),
+                                        "-hide_banner".into(),
+                                        "-loglevel".into(),
+                                        "warning".into(),
+                                        "-y".into(),
+                                        format!("-dump_attachment:{stream_idx}"),
+                                        part.display().to_string(),
+                                        "-i".into(),
+                                        graph.path.display().to_string(),
+                                    ],
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![dest.clone()],
+                                    atomic_commits: vec![(part, dest)],
+                                    duration_hint_ms: None,
+                                });
+                            }
+                        } else {
+                            self.warnings.push(format!(
+                                "Attachment #{} ('{safe_name}') cannot be extracted from {:?}.",
+                                track.index, graph.container
+                            ));
+                        }
+                        return Ok(None);
+                    }
+
+                    // Mux mode for attachments / cover art
+                    match target_container_opt {
+                        Some(ContainerFormat::Matroska | ContainerFormat::WebM) => {
+                            if matches!(
+                                graph.container,
+                                ContainerFormat::Matroska | ContainerFormat::WebM
+                            ) && track.container_track_id.is_some()
+                            {
+                                return Ok(Some(PreparedTrack {
+                                    source_input_index: op.source_input_index,
+                                    source_track_index: track.index,
+                                    kind: TrackKind::Attachment,
+                                    codec_hint: track.codec_id.clone(),
+                                    standalone_file: None,
+                                    original_container_tid: track.container_track_id,
+                                    ffprobe_stream_index: track.ffprobe_stream_index,
+                                    depends_on: Vec::new(),
+                                    language: None,
+                                    title: effective_title,
+                                    is_default: None,
+                                    is_forced: None,
+                                    delay_ms: None,
+                                    frame_rate: None,
+                                    timestamp_scale: None,
+                                    is_copy_from_source: true,
+                                    attachment_file_name: Some(safe_name),
+                                    attachment_mime_type: att_details.mime_type,
+                                    attachment_is_cover_art: att_details.is_cover_art,
+                                    flags_override: TrackFlagsOverride::default(),
+                                }));
+                            }
+                            if let Some(stream_idx) = track.ffprobe_stream_index {
+                                let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
+                                let tmp_path = self
+                                    .workspace
+                                    .join(format!("att_op{op_idx}_{safe_name}"));
+                                let node_id = format!("extract_att_op{op_idx}");
+                                let args = if att_details.is_cover_art {
+                                    vec![
+                                        "-nostdin".into(),
+                                        "-hide_banner".into(),
+                                        "-loglevel".into(),
+                                        "warning".into(),
+                                        "-y".into(),
+                                        "-i".into(),
+                                        graph.path.display().to_string(),
+                                        "-map".into(),
+                                        format!("0:{stream_idx}"),
+                                        "-c:v".into(),
+                                        "copy".into(),
+                                        "-frames:v".into(),
+                                        "1".into(),
+                                        "-update".into(),
+                                        "1".into(),
+                                        tmp_path.display().to_string(),
+                                    ]
+                                } else {
+                                    vec![
+                                        "-nostdin".into(),
+                                        "-hide_banner".into(),
+                                        "-loglevel".into(),
+                                        "warning".into(),
+                                        "-y".into(),
+                                        format!("-dump_attachment:{stream_idx}"),
+                                        tmp_path.display().to_string(),
+                                        "-i".into(),
+                                        graph.path.display().to_string(),
+                                    ]
+                                };
+                                self.nodes.push(ExecutableNode {
+                                    id: node_id.clone(),
+                                    label: format!("Extract attachment '{safe_name}' (ffmpeg)"),
+                                    tool: ToolKind::Ffmpeg,
+                                    resource: NodeResource::CpuIo,
+                                    program: ffmpeg_bin,
+                                    args,
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![tmp_path.clone()],
+                                    atomic_commits: Vec::new(),
+                                    duration_hint_ms: None,
+                                });
+                                return Ok(Some(PreparedTrack {
+                                    source_input_index: op.source_input_index,
+                                    source_track_index: track.index,
+                                    kind: TrackKind::Attachment,
+                                    codec_hint: track.codec_id.clone(),
+                                    standalone_file: Some(tmp_path),
+                                    original_container_tid: None,
+                                    ffprobe_stream_index: None,
+                                    depends_on: vec![node_id],
+                                    language: None,
+                                    title: effective_title,
+                                    is_default: None,
+                                    is_forced: None,
+                                    delay_ms: None,
+                                    frame_rate: None,
+                                    timestamp_scale: None,
+                                    is_copy_from_source: false,
+                                    attachment_file_name: Some(safe_name),
+                                    attachment_mime_type: att_details.mime_type,
+                                    attachment_is_cover_art: att_details.is_cover_art,
+                                    flags_override: TrackFlagsOverride::default(),
+                                }));
+                            }
+                            return Ok(None);
+                        }
+                        Some(ContainerFormat::Mp4 | ContainerFormat::Mov) => {
+                            if !att_details.is_cover_art {
+                                self.warnings.push(format!(
+                                    "Skipping non-image attachment #{} ('{safe_name}') for MP4/MOV output.",
+                                    track.index
+                                ));
+                                return Ok(None);
+                            }
+                            let is_mkv_src = matches!(
+                                graph.container,
+                                ContainerFormat::Matroska | ContainerFormat::WebM
+                            );
+                            if !requires_elementary_for_copy && !is_mkv_src {
+                                // Direct FFmpeg MP4/MOV remux of embedded cover art
+                                return Ok(Some(PreparedTrack {
+                                    source_input_index: op.source_input_index,
+                                    source_track_index: track.index,
+                                    kind: TrackKind::Attachment,
+                                    codec_hint: track.codec_id.clone(),
+                                    standalone_file: None,
+                                    original_container_tid: track.container_track_id,
+                                    ffprobe_stream_index: track.ffprobe_stream_index,
+                                    depends_on: Vec::new(),
+                                    language: None,
+                                    title: effective_title,
+                                    is_default: None,
+                                    is_forced: None,
+                                    delay_ms: None,
+                                    frame_rate: None,
+                                    timestamp_scale: None,
+                                    is_copy_from_source: true,
+                                    attachment_file_name: Some(safe_name),
+                                    attachment_mime_type: att_details.mime_type,
+                                    attachment_is_cover_art: true,
+                                    flags_override: TrackFlagsOverride::default(),
+                                }));
+                            }
+                            let tmp_path = self
+                                .workspace
+                                .join(format!("cover_op{op_idx}_{safe_name}"));
+                            let node_id = format!("extract_cover_op{op_idx}");
+                            if is_mkv_src {
+                                let Some(att_id) = track.container_track_id else {
+                                    return Ok(None);
+                                };
+                                let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
+                                self.nodes.push(ExecutableNode {
+                                    id: node_id.clone(),
+                                    label: format!("Extract cover art '{safe_name}' (mkvextract)"),
+                                    tool: ToolKind::MkvExtract,
+                                    resource: NodeResource::CpuIo,
+                                    program: mkvextract_bin,
+                                    args: vec![
+                                        "--ui-language".into(),
+                                        "en".into(),
+                                        graph.path.display().to_string(),
+                                        "attachments".into(),
+                                        format!("{att_id}:{}", tmp_path.display()),
+                                    ],
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![tmp_path.clone()],
+                                    atomic_commits: Vec::new(),
+                                    duration_hint_ms: None,
+                                });
+                            } else if let Some(stream_idx) = track.ffprobe_stream_index {
+                                let ffmpeg_bin = self.tool(ToolKind::Ffmpeg)?;
+                                self.nodes.push(ExecutableNode {
+                                    id: node_id.clone(),
+                                    label: format!("Extract cover art '{safe_name}' (ffmpeg)"),
+                                    tool: ToolKind::Ffmpeg,
+                                    resource: NodeResource::CpuIo,
+                                    program: ffmpeg_bin,
+                                    args: vec![
+                                        "-nostdin".into(),
+                                        "-hide_banner".into(),
+                                        "-loglevel".into(),
+                                        "warning".into(),
+                                        "-y".into(),
+                                        "-i".into(),
+                                        graph.path.display().to_string(),
+                                        "-map".into(),
+                                        format!("0:{stream_idx}"),
+                                        "-c:v".into(),
+                                        "copy".into(),
+                                        "-frames:v".into(),
+                                        "1".into(),
+                                        "-update".into(),
+                                        "1".into(),
+                                        tmp_path.display().to_string(),
+                                    ],
+                                    working_dir: None,
+                                    pipe_producer: None,
+                                    depends_on: Vec::new(),
+                                    expected_outputs: vec![tmp_path.clone()],
+                                    atomic_commits: Vec::new(),
+                                    duration_hint_ms: None,
+                                });
+                            } else {
+                                return Ok(None);
+                            }
+                            return Ok(Some(PreparedTrack {
+                                source_input_index: op.source_input_index,
+                                source_track_index: track.index,
+                                kind: TrackKind::Attachment,
+                                codec_hint: track.codec_id.clone(),
+                                standalone_file: Some(tmp_path),
+                                original_container_tid: None,
+                                ffprobe_stream_index: None,
+                                depends_on: vec![node_id],
+                                language: None,
+                                title: effective_title,
+                                is_default: None,
+                                is_forced: None,
+                                delay_ms: None,
+                                frame_rate: None,
+                                timestamp_scale: None,
+                                is_copy_from_source: false,
+                                attachment_file_name: Some(safe_name),
+                                attachment_mime_type: att_details.mime_type,
+                                attachment_is_cover_art: true,
+                                flags_override: TrackFlagsOverride::default(),
+                            }));
+                        }
+                        _ => {
+                            self.warnings.push(format!(
+                                "Skipping attachment #{} ('{safe_name}'): unsupported in target container.",
+                                track.index
+                            ));
+                            return Ok(None);
+                        }
+                    }
                 }
 
                 if track.kind == TrackKind::Audio {
@@ -1251,6 +1783,10 @@ impl<'a> PlanBuilder<'a> {
                             frame_rate: None,
                             timestamp_scale: None,
                             is_copy_from_source: false,
+                            attachment_file_name: None,
+                            attachment_mime_type: None,
+                            attachment_is_cover_art: false,
+                            flags_override: op.set_flags,
                         }));
                     }
                 }
@@ -1300,6 +1836,10 @@ impl<'a> PlanBuilder<'a> {
                                 frame_rate: None,
                                 timestamp_scale: None,
                                 is_copy_from_source: false,
+                                attachment_file_name: None,
+                                attachment_mime_type: None,
+                                attachment_is_cover_art: false,
+                                flags_override: op.set_flags,
                             }));
                         } else {
                             self.warnings.push(format!(
@@ -1335,6 +1875,10 @@ impl<'a> PlanBuilder<'a> {
                         frame_rate: effective_fps,
                         timestamp_scale: sub_ts_scale,
                         is_copy_from_source: false,
+                        attachment_file_name: None,
+                        attachment_mime_type: None,
+                        attachment_is_cover_art: false,
+                        flags_override: op.set_flags,
                     }));
                 }
 
@@ -1364,6 +1908,10 @@ impl<'a> PlanBuilder<'a> {
                         frame_rate: effective_fps,
                         timestamp_scale: sub_ts_scale,
                         is_copy_from_source: false,
+                        attachment_file_name: None,
+                        attachment_mime_type: None,
+                        attachment_is_cover_art: false,
+                        flags_override: op.set_flags,
                     }));
                 }
 
@@ -1390,6 +1938,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: effective_fps,
                     timestamp_scale: sub_ts_scale,
                     is_copy_from_source: true,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
 
@@ -1438,6 +1990,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: effective_fps,
                     timestamp_scale: None,
                     is_copy_from_source: false,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
 
@@ -1468,6 +2024,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: video_fps,
                     timestamp_scale: None,
                     is_copy_from_source: false,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
 
@@ -1522,6 +2082,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: None,
                     timestamp_scale: None,
                     is_copy_from_source: false,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
 
@@ -1566,6 +2130,10 @@ impl<'a> PlanBuilder<'a> {
                         frame_rate: None,
                         timestamp_scale: None,
                         is_copy_from_source: false,
+                        attachment_file_name: None,
+                        attachment_mime_type: None,
+                        attachment_is_cover_art: false,
+                        flags_override: op.set_flags,
                     }));
                 }
                 let (out_path, deps, codec_hint) =
@@ -1587,6 +2155,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: None,
                     timestamp_scale: None,
                     is_copy_from_source: false,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
 
@@ -1620,6 +2192,10 @@ impl<'a> PlanBuilder<'a> {
                     frame_rate: None,
                     timestamp_scale: sub_ts_scale,
                     is_copy_from_source: false,
+                    attachment_file_name: None,
+                    attachment_mime_type: None,
+                    attachment_is_cover_art: false,
+                    flags_override: op.set_flags,
                 }))
             }
         }
@@ -5447,6 +6023,7 @@ impl<'a> PlanBuilder<'a> {
         keep_attachments: bool,
         external_chapters_input: Option<usize>,
         has_explicit_chapter_op: bool,
+        has_explicit_attachment_op: bool,
         tracks: &[PreparedTrack],
     ) -> Result<(), PlanError> {
         let mkvmerge_bin = self.tool(ToolKind::MkvMerge)?;
@@ -5455,6 +6032,8 @@ impl<'a> PlanBuilder<'a> {
         let mut args = vec![
             "--ui-language".into(),
             "en".into(),
+            "--normalize-language-ietf".into(),
+            "canonical".into(),
             "-o".into(),
             out_part.display().to_string(),
         ];
@@ -5468,10 +6047,12 @@ impl<'a> PlanBuilder<'a> {
 
         let mut all_deps = Vec::new();
 
-        // Separate chapter tracks from media tracks so Chapters never enter --video/--audio/--subtitles.
+        // Separate chapter & attachment tracks from media tracks so they never enter --video/--audio/--subtitles.
         let mut grouped_direct: BTreeMap<usize, Vec<&PreparedTrack>> = BTreeMap::new();
         let mut standalone_tracks: Vec<&PreparedTrack> = Vec::new();
         let mut chapter_tracks: Vec<&PreparedTrack> = Vec::new();
+        let mut standalone_attachments: Vec<&PreparedTrack> = Vec::new();
+        let mut direct_attachments_by_input: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
 
         for pt in tracks {
             for dep in &pt.depends_on {
@@ -5481,6 +6062,17 @@ impl<'a> PlanBuilder<'a> {
             }
             if pt.kind == TrackKind::Chapters {
                 chapter_tracks.push(pt);
+                continue;
+            }
+            if pt.kind == TrackKind::Attachment {
+                if pt.standalone_file.is_some() {
+                    standalone_attachments.push(pt);
+                } else if let Some(aid) = pt.original_container_tid {
+                    direct_attachments_by_input
+                        .entry(pt.source_input_index)
+                        .or_default()
+                        .push(aid);
+                }
                 continue;
             }
             if pt.is_copy_from_source && pt.standalone_file.is_none() {
@@ -5537,6 +6129,20 @@ impl<'a> PlanBuilder<'a> {
             }
         }
 
+        // Attach standalone extracted attachments/cover art (e.g. from MP4 sources)
+        for att in &standalone_attachments {
+            let Some(file) = &att.standalone_file else {
+                continue;
+            };
+            if let Some(name) = &att.attachment_file_name {
+                args.extend(["--attachment-name".into(), name.clone()]);
+            }
+            if let Some(mime) = &att.attachment_mime_type {
+                args.extend(["--attachment-mime-type".into(), mime.clone()]);
+            }
+            args.extend(["--attach-file".into(), file.display().to_string()]);
+        }
+
         // First, standalone/processed files (e.g. DV 8.1 video or transcoded audio)
         for pt in &standalone_tracks {
             let Some(file) = &pt.standalone_file else {
@@ -5561,7 +6167,7 @@ impl<'a> PlanBuilder<'a> {
                     TrackKind::Video => v_ids.push(tid.to_string()),
                     TrackKind::Audio => a_ids.push(tid.to_string()),
                     TrackKind::Subtitle => s_ids.push(tid.to_string()),
-                    TrackKind::Chapters => continue,
+                    TrackKind::Chapters | TrackKind::Attachment => continue,
                 }
                 append_mkvmerge_track_flags(&mut args, tid, pt);
             }
@@ -5598,13 +6204,57 @@ impl<'a> PlanBuilder<'a> {
                 args.push("--no-chapters".into());
             }
 
-            if keep_attachments && !attachments_imported && graph.attachments_count > 0 {
+            if has_explicit_attachment_op {
+                if let Some(att_ids) = direct_attachments_by_input.remove(input_idx) {
+                    if !att_ids.is_empty() {
+                        let id_list = att_ids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        args.extend(["--attachments".into(), id_list]);
+                        attachments_imported = true;
+                    } else {
+                        args.push("--no-attachments".into());
+                    }
+                } else {
+                    args.push("--no-attachments".into());
+                }
+            } else if keep_attachments && !attachments_imported && graph.attachments_count > 0 {
                 attachments_imported = true;
             } else {
                 args.push("--no-attachments".into());
             }
 
             args.push(graph.path.display().to_string());
+        }
+
+        // Remaining inputs with explicitly selected MKV attachments whose media tracks were not directly copied
+        if has_explicit_attachment_op {
+            for (input_idx, att_ids) in direct_attachments_by_input {
+                if att_ids.is_empty() {
+                    continue;
+                }
+                if let Some(att_graph) = self.graphs.get(input_idx) {
+                    if att_graph.container.is_container() {
+                        let id_list = att_ids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        args.extend([
+                            "--no-video".into(),
+                            "--no-audio".into(),
+                            "--no-subtitles".into(),
+                            "--no-chapters".into(),
+                            "--attachments".into(),
+                            id_list,
+                            att_graph.path.display().to_string(),
+                        ]);
+                        attachments_imported = true;
+                    }
+                }
+            }
         }
 
         // If the selected explicit chapter track came from an input with no direct-copied media tracks,
@@ -5635,7 +6285,10 @@ impl<'a> PlanBuilder<'a> {
                 && keep_chapters
                 && !chapters_imported
                 && !g0.chapters.is_empty();
-            let need_att = keep_attachments && !attachments_imported && g0.attachments_count > 0;
+            let need_att = !has_explicit_attachment_op
+                && keep_attachments
+                && !attachments_imported
+                && g0.attachments_count > 0;
             if (need_ch || need_att) && g0.container.is_container() {
                 args.extend([
                     "--no-video".into(),
@@ -5866,7 +6519,8 @@ impl<'a> PlanBuilder<'a> {
                     TrackKind::Video => format!("{ff_in_idx}:v:0"),
                     TrackKind::Audio => format!("{ff_in_idx}:a:0"),
                     TrackKind::Subtitle => format!("{ff_in_idx}:s:0"),
-                    TrackKind::Chapters => continue,
+                    TrackKind::Attachment if pt.attachment_is_cover_art => format!("{ff_in_idx}:0"),
+                    TrackKind::Chapters | TrackKind::Attachment => continue,
                 }
             } else {
                 let stream_idx = pt.ffprobe_stream_index.unwrap_or(pt.source_track_index);
@@ -5874,6 +6528,15 @@ impl<'a> PlanBuilder<'a> {
             };
 
             let out_spec = match pt.kind {
+                TrackKind::Attachment if pt.attachment_is_cover_art => {
+                    let idx = v_out;
+                    v_out += 1;
+                    map_args.extend(["-map".into(), map_spec]);
+                    codec_args.extend([format!("-c:v:{idx}"), "copy".into()]);
+                    codec_args.extend([format!("-disposition:v:{idx}"), "attached_pic".into()]);
+                    continue;
+                }
+                TrackKind::Attachment => continue,
                 TrackKind::Video => {
                     let idx = v_out;
                     v_out += 1;
@@ -5963,8 +6626,8 @@ impl<'a> PlanBuilder<'a> {
             };
 
             if let Some(lang) = &pt.language {
-                let clean = lang.trim();
-                if !clean.is_empty() {
+                let clean = crate::autonamer::bcp47_to_iso639_2(lang);
+                if !clean.is_empty() && clean != "und" {
                     codec_args.extend([format!("-metadata:s:{out_spec}"), format!("language={clean}")]);
                 }
             }
@@ -5978,13 +6641,31 @@ impl<'a> PlanBuilder<'a> {
                     ]);
                 }
             }
-            if pt.is_default.is_some() || pt.is_forced.is_some() {
+            if pt.is_default.is_some()
+                || pt.is_forced.is_some()
+                || !pt.flags_override.is_empty()
+            {
                 let mut flags = Vec::new();
                 if pt.is_default == Some(true) {
                     flags.push("default");
                 }
                 if pt.is_forced == Some(true) {
                     flags.push("forced");
+                }
+                if pt.flags_override.commentary == Some(true) {
+                    flags.push("comment");
+                }
+                if pt.flags_override.hearing_impaired == Some(true) {
+                    flags.push("hearing_impaired");
+                }
+                if pt.flags_override.visual_impaired == Some(true) {
+                    flags.push("visual_impaired");
+                }
+                if pt.flags_override.text_descriptions == Some(true) {
+                    flags.push("descriptions");
+                }
+                if pt.flags_override.original == Some(true) {
+                    flags.push("original");
                 }
                 let disp_val = if flags.is_empty() {
                     "0".to_string()
@@ -6029,7 +6710,7 @@ impl<'a> PlanBuilder<'a> {
         self.nodes.push(ExecutableNode {
             id: "mux_mp4_final".into(),
             label: if is_dv_fast_remux {
-                "Final MP4 Fast Remux — Dolby Vision (FFmpeg single-pass)".into()
+                "Final MP4 Fast Remux â€” Dolby Vision (FFmpeg single-pass)".into()
             } else {
                 "Final MP4/MOV remux (FFmpeg)".into()
             },
@@ -6071,6 +6752,7 @@ impl<'a> PlanBuilder<'a> {
         let mut args = vec!["-tmp".into(), mp4box_tmp.display().to_string()];
         let mut all_deps = Vec::new();
         let mut chapter_tracks: Vec<&PreparedTrack> = Vec::new();
+        let mut mp4box_cover_added = false;
 
         for pt in tracks {
             for dep in &pt.depends_on {
@@ -6080,6 +6762,22 @@ impl<'a> PlanBuilder<'a> {
             }
             if pt.kind == TrackKind::Chapters {
                 chapter_tracks.push(pt);
+                continue;
+            }
+            if pt.kind == TrackKind::Attachment {
+                if pt.attachment_is_cover_art {
+                    if let Some(file) = &pt.standalone_file {
+                        if !mp4box_cover_added {
+                            args.extend(["-itags".into(), format!("cover={}", file.display())]);
+                            mp4box_cover_added = true;
+                        } else {
+                            self.warnings.push(
+                                "MP4Box supports a single embedded cover art image; skipping extra cover art."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             let Some(file) = &pt.standalone_file else {
@@ -6105,7 +6803,8 @@ impl<'a> PlanBuilder<'a> {
                 }
             }
             if let Some(lang) = &pt.language {
-                spec_str.push_str(&format!(":lang={lang}"));
+                let iso = crate::autonamer::bcp47_to_iso639_2(lang);
+                spec_str.push_str(&format!(":lang={iso}"));
             }
             if let Some(title) = &pt.title {
                 let sanitized = title.replace(':', " -");
@@ -6212,6 +6911,13 @@ impl<'a> PlanBuilder<'a> {
                 );
                 continue;
             }
+            if pt.kind == TrackKind::Attachment {
+                self.warnings.push(
+                    "Attachment/cover art cannot be embedded into MPEG-TS/M2TS via tsMuxeR; skipping."
+                        .into(),
+                );
+                continue;
+            }
             let ts_codec = map_tsmuxer_codec(pt.kind, &pt.codec_hint);
             let file_path = pt
                 .standalone_file
@@ -6232,7 +6938,8 @@ impl<'a> PlanBuilder<'a> {
                 params.push("contSPS".into());
             }
             if let Some(lang) = &pt.language {
-                params.push(format!("lang={lang}"));
+                let iso = crate::autonamer::bcp47_to_iso639_2(lang);
+                params.push(format!("lang={iso}"));
             }
             if let Some(delay) = pt.delay_ms {
                 if delay != 0 {
@@ -6299,6 +7006,7 @@ impl<'a> PlanBuilder<'a> {
         extract_rpu: bool,
         extract_hdr10_plus: bool,
         has_explicit_chapter_op: bool,
+        has_explicit_attachment_op: bool,
     ) -> Result<(), PlanError> {
         let Some(g0) = self.graphs.first() else {
             return Ok(());
@@ -6341,7 +7049,7 @@ impl<'a> PlanBuilder<'a> {
             }
         }
 
-        if extract_attachments && g0.attachments_count > 0 {
+        if !has_explicit_attachment_op && extract_attachments && g0.attachments_count > 0 {
             if matches!(g0.container, ContainerFormat::Matroska | ContainerFormat::WebM) {
                 let mkvextract_bin = self.tool(ToolKind::MkvExtract)?;
                 let att_dir = self.claim_demux_dir(output_dir.join(format!("{prefix}_attachments")));
@@ -6911,7 +7619,7 @@ fn is_ffmpeg_fast_demux_track(track: &Track, ext: &str) -> bool {
                     && (low.contains("avc") || low.contains("h264") || low.contains("h.264")))
         }
         TrackKind::Audio => matches!(ext, "ac3" | "eac3"),
-        TrackKind::Subtitle | TrackKind::Chapters => false,
+        TrackKind::Subtitle | TrackKind::Chapters | TrackKind::Attachment => false,
     }
 }
 
@@ -6955,7 +7663,8 @@ fn append_ffmpeg_raw_demux_output_args(args: &mut Vec<String>, meta: &MkvTrackDe
 
 fn append_mkvmerge_track_flags(args: &mut Vec<String>, tid: u64, pt: &PreparedTrack) {
     if let Some(lang) = &pt.language {
-        args.extend(["--language".into(), format!("{tid}:{lang}")]);
+        let norm = crate::autonamer::normalize_bcp47_tag(lang);
+        args.extend(["--language".into(), format!("{tid}:{norm}")]);
     }
     if let Some(title) = &pt.title {
         args.extend(["--track-name".into(), format!("{tid}:{title}")]);
@@ -6970,6 +7679,42 @@ fn append_mkvmerge_track_flags(args: &mut Vec<String>, tid: u64, pt: &PreparedTr
         args.extend([
             "--forced-display-flag".into(),
             format!("{tid}:{}", if forced { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.commentary {
+        args.extend([
+            "--commentary-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.hearing_impaired {
+        args.extend([
+            "--hearing-impaired-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.visual_impaired {
+        args.extend([
+            "--visual-impaired-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.text_descriptions {
+        args.extend([
+            "--text-descriptions-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.original {
+        args.extend([
+            "--original-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
+        ]);
+    }
+    if let Some(v) = pt.flags_override.enabled {
+        args.extend([
+            "--track-enabled-flag".into(),
+            format!("{tid}:{}", if v { "yes" } else { "no" }),
         ]);
     }
     if let Some((s_num, s_den)) = pt.timestamp_scale {
@@ -7200,6 +7945,7 @@ fn elementary_extension_for_track(track: &Track) -> &'static str {
             _ => "srt",
         },
         TrackKind::Chapters => "xml",
+        TrackKind::Attachment => "bin",
     }
 }
 
@@ -7303,7 +8049,7 @@ fn map_tsmuxer_codec(kind: TrackKind, codec_hint: &str) -> &'static str {
                 "S_TEXT/UTF8"
             }
         }
-        TrackKind::Chapters => "",
+        TrackKind::Chapters | TrackKind::Attachment => "",
     }
 }
 
@@ -7693,6 +8439,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -7721,6 +8468,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -7745,6 +8493,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -7795,6 +8544,7 @@ mod tests {
                     override_title: None,
                     set_default: Some(true),
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -7816,6 +8566,7 @@ mod tests {
                     override_title: Some("ITA E-AC3".into()),
                     set_default: Some(true),
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -7832,6 +8583,7 @@ mod tests {
                     override_title: None,
                     set_default: Some(false),
                     set_forced: Some(false),
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -7896,6 +8648,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -7954,6 +8707,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -7966,6 +8720,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8012,6 +8767,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8024,6 +8780,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8091,6 +8848,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8155,6 +8913,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8217,6 +8976,7 @@ mod tests {
                 override_title: None,
                 set_default: Some(true),
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8267,6 +9027,7 @@ mod tests {
                 override_title: None,
                 set_default: Some(true),
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8338,6 +9099,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8410,6 +9172,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8537,6 +9300,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8549,6 +9313,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8620,6 +9385,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8705,6 +9471,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8778,6 +9545,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -8872,6 +9640,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -8897,6 +9666,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -8939,6 +9709,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -8951,6 +9722,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -9003,6 +9775,7 @@ mod tests {
                 title: None,
                 is_default: true,
                 is_forced: false,
+                flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                 delay_ms: 0,
                 bitrate_bps: None,
                 details: TrackDetails::Video(VideoTrackDetails {
@@ -9044,6 +9817,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9088,6 +9862,7 @@ mod tests {
                 title: None,
                 is_default: true,
                 is_forced: false,
+                flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                 delay_ms: 0,
                 bitrate_bps: None,
                 details: TrackDetails::Video(VideoTrackDetails {
@@ -9150,6 +9925,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9201,6 +9977,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9228,6 +10005,7 @@ mod tests {
             override_title: None,
             set_default: None,
             set_forced: None,
+            set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
             delay_ms_override: None,
             frame_rate_override: None,
             demux_filename_override: None,
@@ -9368,6 +10146,7 @@ mod tests {
                 title: None,
                 is_default: true,
                 is_forced: false,
+                flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                 delay_ms: 0,
                 bitrate_bps: None,
                 details: TrackDetails::Video(VideoTrackDetails {
@@ -9421,6 +10200,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9463,6 +10243,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -9488,6 +10269,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Chapters(ChapterTrackDetails {
@@ -9538,6 +10320,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9584,6 +10367,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -9596,6 +10380,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -9721,6 +10506,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9768,6 +10554,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9820,6 +10607,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9877,6 +10665,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9919,6 +10708,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -9981,6 +10771,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -10034,6 +10825,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -10110,6 +10902,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -10180,6 +10973,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10192,6 +10986,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10204,6 +10999,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10318,6 +11114,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10330,6 +11127,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10342,6 +11140,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10355,6 +11154,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10463,6 +11263,7 @@ mod tests {
             title: None,
             is_default: false,
             is_forced: false,
+            flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
             delay_ms: 0,
             bitrate_bps: None,
             details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -10522,6 +11323,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10534,6 +11336,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10546,6 +11349,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10595,6 +11399,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -10634,6 +11439,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -10658,6 +11464,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -10682,6 +11489,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -10701,6 +11509,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -10720,6 +11529,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -10763,6 +11573,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10829,6 +11640,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10881,6 +11693,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -10949,6 +11762,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -11048,6 +11862,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -11119,6 +11934,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -11195,6 +12011,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -11248,6 +12065,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -11291,5 +12109,200 @@ mod tests {
         assert_eq!(pgs_srt_node.args[1], "SubRip");
         assert!(pgs_srt_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
         assert!(pgs_srt_node.args.iter().any(|a| a == "--fix-common-errors"));
+    }
+
+    #[test]
+    fn explicit_attachment_ops_control_mkv_mp4_and_demux() {
+        let mut g_mkv = sample_graph();
+        g_mkv.attachments_count = 2;
+        g_mkv.tracks.push(Track {
+            index: 3,
+            container_track_id: Some(1),
+            ffprobe_stream_index: None,
+            kind: TrackKind::Attachment,
+            codec_id: "image/jpeg".into(),
+            codec_name: "JPEG".into(),
+            language: None,
+            title: Some("cover.jpg".into()),
+            is_default: false,
+            is_forced: false,
+            flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Attachment(nexusmuxer_protocol::AttachmentTrackDetails {
+                file_name: "cover.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+                size_bytes: Some(1024),
+                description: None,
+                is_cover_art: true,
+                width: Some(600),
+                height: Some(900),
+            }),
+            mediainfo_text: None,
+        });
+        g_mkv.tracks.push(Track {
+            index: 4,
+            container_track_id: Some(2),
+            ffprobe_stream_index: None,
+            kind: TrackKind::Attachment,
+            codec_id: "application/x-truetype-font".into(),
+            codec_name: "TrueType Font".into(),
+            language: None,
+            title: Some("font.ttf".into()),
+            is_default: false,
+            is_forced: false,
+            flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Attachment(nexusmuxer_protocol::AttachmentTrackDetails {
+                file_name: "font.ttf".into(),
+                mime_type: Some("application/x-truetype-font".into()),
+                size_bytes: Some(2048),
+                description: None,
+                is_cover_art: false,
+                width: None,
+                height: None,
+            }),
+            mediainfo_text: None,
+        });
+
+        let base_op = |idx: u32, action: TrackAction| TrackOperation {
+            source_input_index: 0,
+            source_track_index: idx,
+            action,
+            override_language: None,
+            override_title: None,
+            set_default: None,
+            set_forced: None,
+            set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
+            delay_ms_override: None,
+            frame_rate_override: None,
+            demux_filename_override: None,
+        };
+
+        // 1. Selective MKV mux: keep cover (id=1), drop font (id=2)
+        let mkv_sel_spec = JobSpec {
+            job_id: "att_mkv_sel".into(),
+            inputs: vec![g_mkv.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Out\sel.mkv"),
+                target_container: ContainerFormat::Matroska,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![
+                base_op(0, TrackAction::Copy),
+                base_op(3, TrackAction::Copy),
+                base_op(4, TrackAction::Drop),
+            ],
+            cleanup_policy: CleanupPolicy::AlwaysDelete,
+            verify_output: true,
+        };
+        let mkv_sel = JobPlanner::plan(&mkv_sel_spec, &[g_mkv.clone()], &all_tools(), &PlannerOptions::default())
+            .expect("selective mkv attachment plan");
+        let mux_node = mkv_sel.dag.nodes.iter().find(|n| n.id == "mux_mkv_final").unwrap();
+        let att_pos = mux_node.args.iter().position(|a| a == "--attachments").unwrap();
+        assert_eq!(mux_node.args[att_pos + 1], "1");
+
+        // 2. Drop all attachments explicitly in MKV mux -> --no-attachments
+        let mkv_drop_spec = JobSpec {
+            job_id: "att_mkv_drop".into(),
+            track_ops: vec![
+                base_op(0, TrackAction::Copy),
+                base_op(3, TrackAction::Drop),
+                base_op(4, TrackAction::Drop),
+            ],
+            ..mkv_sel_spec.clone()
+        };
+        let mkv_drop = JobPlanner::plan(&mkv_drop_spec, &[g_mkv.clone()], &all_tools(), &PlannerOptions::default())
+            .expect("drop mkv attachment plan");
+        let drop_node = mkv_drop.dag.nodes.iter().find(|n| n.id == "mux_mkv_final").unwrap();
+        assert!(drop_node.args.iter().any(|a| a == "--no-attachments"));
+        assert!(!drop_node.args.iter().any(|a| a == "--attachments"));
+
+        // 3. Demux MKV attachment explicitly -> mkvextract attachments 1:...cover.jpg
+        let demux_spec = JobSpec {
+            job_id: "att_demux".into(),
+            inputs: vec![g_mkv.path.clone()],
+            output: JobOutputMode::Demux {
+                output_dir: PathBuf::from(r"D:\Out\demux"),
+                filename_prefix: None,
+                extract_chapters: false,
+                extract_attachments: false,
+                extract_rpu: false,
+                extract_hdr10_plus: false,
+                sidecars: Vec::new(),
+            },
+            scratch_dir: None,
+            track_ops: vec![base_op(3, TrackAction::Copy)],
+            cleanup_policy: CleanupPolicy::AlwaysDelete,
+            verify_output: true,
+        };
+        let demux_plan = JobPlanner::plan(&demux_spec, &[g_mkv], &all_tools(), &PlannerOptions::default())
+            .expect("demux attachment plan");
+        let d_node = demux_plan.dag.nodes.iter().find(|n| n.tool == ToolKind::MkvExtract).unwrap();
+        assert!(d_node.args.iter().any(|a| a == "attachments"));
+        assert!(d_node.args.iter().any(|a| a.starts_with("1:") && a.contains("cover") && a.ends_with(".jpg")));
+        assert!(d_node.atomic_commits[0].1.ends_with("cover.jpg"));
+
+        // 4. MP4 cover art preserved via FFmpeg -disposition:v:N attached_pic
+        let mut g_mp4 = sample_graph();
+        g_mp4.path = PathBuf::from(r"D:\In\movie.mp4");
+        g_mp4.container = ContainerFormat::Mp4;
+        g_mp4.tracks.push(Track {
+            index: 3,
+            container_track_id: Some(9),
+            ffprobe_stream_index: Some(9),
+            kind: TrackKind::Attachment,
+            codec_id: "image/jpeg".into(),
+            codec_name: "JPEG".into(),
+            language: None,
+            title: Some("cover.jpg".into()),
+            is_default: false,
+            is_forced: false,
+            flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Attachment(nexusmuxer_protocol::AttachmentTrackDetails {
+                file_name: "cover.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+                size_bytes: None,
+                description: None,
+                is_cover_art: true,
+                width: Some(600),
+                height: Some(900),
+            }),
+            mediainfo_text: None,
+        });
+        let mp4_spec = JobSpec {
+            job_id: "att_mp4_cover".into(),
+            inputs: vec![g_mp4.path.clone()],
+            output: JobOutputMode::Mux {
+                output_path: PathBuf::from(r"D:\Out\with_cover.mp4"),
+                target_container: ContainerFormat::Mp4,
+                title: None,
+                keep_chapters: false,
+                keep_attachments: false,
+                external_chapters_input: None,
+                mp4_faststart: false,
+                mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
+            },
+            scratch_dir: None,
+            track_ops: vec![
+                base_op(0, TrackAction::Copy),
+                base_op(3, TrackAction::Copy),
+            ],
+            cleanup_policy: CleanupPolicy::AlwaysDelete,
+            verify_output: true,
+        };
+        let mp4_plan = JobPlanner::plan(&mp4_spec, &[g_mp4], &all_tools(), &PlannerOptions::default())
+            .expect("mp4 cover art plan");
+        let mp4_node = mp4_plan.dag.nodes.iter().find(|n| n.id == "mux_mp4_final").unwrap();
+        assert!(mp4_node.args.iter().any(|a| a == "attached_pic"));
     }
 }

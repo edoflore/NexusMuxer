@@ -25,7 +25,12 @@ pub struct AppSettings {
     pub theme: String,
     pub auto_check_updates: bool,
     pub clean_temp_on_failure: bool,
+    pub cleanup_policy: String,
+    pub scratch_dir: Option<String>,
     pub skipped_update_version: Option<String>,
+    pub auto_namer: Option<serde_json::Value>,
+    pub default_parallel_cpu: Option<usize>,
+    pub default_parallel_gpu: Option<usize>,
     pub settings_path: String,
 }
 
@@ -40,7 +45,17 @@ pub struct AppSettingsInput {
     #[serde(default)]
     pub clean_temp_on_failure: Option<bool>,
     #[serde(default)]
+    pub cleanup_policy: Option<String>,
+    #[serde(default)]
+    pub scratch_dir: Option<String>,
+    #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub auto_namer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub default_parallel_cpu: Option<usize>,
+    #[serde(default)]
+    pub default_parallel_gpu: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +75,15 @@ fn normalize_supported_theme(raw: &str) -> Option<&'static str> {
         "system" => Some("system"),
         "dark" => Some("dark"),
         "light" => Some("light"),
+        _ => None,
+    }
+}
+
+fn normalize_cleanup_policy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always_delete" => Some("always_delete"),
+        "delete_on_success_keep_on_error" => Some("delete_on_success_keep_on_error"),
+        "keep_all_intermediates" => Some("keep_all_intermediates"),
         _ => None,
     }
 }
@@ -251,10 +275,31 @@ fn get_app_settings() -> AppSettings {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let clean_temp_on_failure = map
-        .get("clean_temp_on_failure")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let cleanup_policy = map
+        .get("cleanup_policy")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_cleanup_policy)
+        .unwrap_or_else(|| {
+            if map
+                .get("clean_temp_on_failure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+            {
+                "always_delete"
+            } else {
+                "delete_on_success_keep_on_error"
+            }
+        })
+        .to_string();
+
+    let clean_temp_on_failure = cleanup_policy == "always_delete";
+
+    let scratch_dir = map
+        .get("scratch_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let skipped_update_version = map
         .get("skipped_update_version")
@@ -263,12 +308,31 @@ fn get_app_settings() -> AppSettings {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let auto_namer = map.get("auto_namer").cloned();
+
+    let default_parallel_cpu = map
+        .get("default_parallel_cpu")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1);
+
+    let default_parallel_gpu = map
+        .get("default_parallel_gpu")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1);
+
     AppSettings {
         language,
         theme,
         auto_check_updates,
         clean_temp_on_failure,
+        cleanup_policy,
+        scratch_dir,
         skipped_update_version,
+        auto_namer,
+        default_parallel_cpu,
+        default_parallel_gpu,
         settings_path: settings_path.display().to_string(),
     }
 }
@@ -303,11 +367,43 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         );
     }
 
-    if let Some(clean_temp) = settings.clean_temp_on_failure {
+    if let Some(raw_policy) = &settings.cleanup_policy {
+        let norm_policy = normalize_cleanup_policy(raw_policy)
+            .ok_or_else(|| format!("Unsupported cleanup policy: '{raw_policy}'"))?;
+        obj.insert(
+            "cleanup_policy".to_string(),
+            serde_json::Value::String(norm_policy.to_string()),
+        );
+        obj.insert(
+            "clean_temp_on_failure".to_string(),
+            serde_json::Value::Bool(norm_policy == "always_delete"),
+        );
+    } else if let Some(clean_temp) = settings.clean_temp_on_failure {
+        let norm_policy = if clean_temp {
+            "always_delete"
+        } else {
+            "delete_on_success_keep_on_error"
+        };
         obj.insert(
             "clean_temp_on_failure".to_string(),
             serde_json::Value::Bool(clean_temp),
         );
+        obj.insert(
+            "cleanup_policy".to_string(),
+            serde_json::Value::String(norm_policy.to_string()),
+        );
+    }
+
+    if let Some(raw_scratch) = &settings.scratch_dir {
+        let trimmed = raw_scratch.trim();
+        if trimmed.is_empty() {
+            obj.remove("scratch_dir");
+        } else {
+            obj.insert(
+                "scratch_dir".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
     }
 
     if let Some(raw_skipped) = &settings.skipped_update_version {
@@ -318,6 +414,36 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
             obj.insert(
                 "skipped_update_version".to_string(),
                 serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+
+    if let Some(val) = &settings.auto_namer {
+        if val.is_null() {
+            obj.remove("auto_namer");
+        } else {
+            obj.insert("auto_namer".to_string(), val.clone());
+        }
+    }
+
+    if let Some(cpu) = settings.default_parallel_cpu {
+        if cpu == 0 {
+            obj.remove("default_parallel_cpu");
+        } else {
+            obj.insert(
+                "default_parallel_cpu".to_string(),
+                serde_json::json!(cpu),
+            );
+        }
+    }
+
+    if let Some(gpu) = settings.default_parallel_gpu {
+        if gpu == 0 {
+            obj.remove("default_parallel_gpu");
+        } else {
+            obj.insert(
+                "default_parallel_gpu".to_string(),
+                serde_json::json!(gpu),
             );
         }
     }
@@ -342,10 +468,29 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         .get("auto_check_updates")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let clean_temp_on_failure = obj
-        .get("clean_temp_on_failure")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let cleanup_policy = obj
+        .get("cleanup_policy")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_cleanup_policy)
+        .unwrap_or_else(|| {
+            if obj
+                .get("clean_temp_on_failure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+            {
+                "always_delete"
+            } else {
+                "delete_on_success_keep_on_error"
+            }
+        })
+        .to_string();
+    let clean_temp_on_failure = cleanup_policy == "always_delete";
+    let scratch_dir = obj
+        .get("scratch_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let skipped_update_version = obj
         .get("skipped_update_version")
         .and_then(|v| v.as_str())
@@ -353,12 +498,31 @@ fn save_app_settings(settings: AppSettingsInput) -> Result<AppSettings, String> 
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let auto_namer = obj.get("auto_namer").cloned();
+
+    let default_parallel_cpu = obj
+        .get("default_parallel_cpu")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1);
+
+    let default_parallel_gpu = obj
+        .get("default_parallel_gpu")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1);
+
     Ok(AppSettings {
         language,
         theme,
         auto_check_updates,
         clean_temp_on_failure,
+        cleanup_policy,
+        scratch_dir,
         skipped_update_version,
+        auto_namer,
+        default_parallel_cpu,
+        default_parallel_gpu,
         settings_path: settings_path.display().to_string(),
     })
 }

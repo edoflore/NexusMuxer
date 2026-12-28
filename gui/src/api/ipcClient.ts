@@ -22,12 +22,15 @@ import type {
   JobSpec,
   JobSummary,
   MediaGraph,
+  MkvHeaderPatchResult,
+  MkvHeaderPatchSpec,
   PresetApplyResult,
   PresetInfo,
   RpuEditResult,
   RpuStudioEditSpec,
   ThemePreference,
   ToolchainStatus,
+  TrackAutoNamerConfig,
   UpdateCheckResult,
   UpdateInstallResult,
   UpdateProgressEvent,
@@ -60,7 +63,12 @@ export const ipcApi = {
           theme?: ThemePreference;
           auto_check_updates?: boolean;
           clean_temp_on_failure?: boolean;
+          cleanup_policy?: import("../types/ipc").CleanupPolicy;
+          scratch_dir?: string;
           skipped_update_version?: string;
+          auto_namer?: TrackAutoNamerConfig | null;
+          default_parallel_cpu?: number;
+          default_parallel_gpu?: number;
         }
       | string
   ) =>
@@ -212,8 +220,16 @@ export const ipcApi = {
     max_parallel_cpu?: number | null;
     max_parallel_gpu?: number | null;
     enable_streaming_pipe?: boolean | null;
+    auto_name_tracks?: TrackAutoNamerConfig | null;
+    normalize_bcp47?: boolean;
   }): Promise<BatchSubmitResult> =>
     ipcCall({ method: "submit_batch", params }, "batch_submitted"),
+
+  patchMkvHeaders: (spec: MkvHeaderPatchSpec): Promise<MkvHeaderPatchResult> =>
+    ipcCall({ method: "patch_mkv_headers", params: { spec } }, "mkv_headers_patched"),
+
+  revertMkvHeaderPatch: (snapshot_id: string): Promise<MkvHeaderPatchResult> =>
+    ipcCall({ method: "revert_mkv_header_patch", params: { snapshot_id } }, "mkv_headers_patched"),
 
   validateJob: (spec: JobSpec, enable_streaming_pipe = true): Promise<ValidationReport> =>
     ipcCall(

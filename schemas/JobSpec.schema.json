@@ -91,6 +91,7 @@
         "dolby_vision_rpu",
         "hdr10_plus_json",
         "chapters_file",
+        "attachment_file",
         "unknown"
       ]
     },
@@ -668,6 +669,40 @@
               "items": {
                 "$ref": "#/definitions/DemuxSidecarSpec"
               }
+            }
+          }
+        },
+        {
+          "description": "Instant in-place EBML header patch via `mkvpropedit` (zero remux, zero disk rewrite).",
+          "type": "object",
+          "required": [
+            "mode",
+            "target_path"
+          ],
+          "properties": {
+            "clear_segment_title": {
+              "default": false,
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "patch_mkv_in_place"
+              ]
+            },
+            "save_undo_snapshot": {
+              "default": true,
+              "type": "boolean"
+            },
+            "segment_title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_path": {
+              "type": "string"
             }
           }
         }
@@ -1362,6 +1397,54 @@
         }
       ]
     },
+    "TrackFlagsOverride": {
+      "description": "Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.",
+      "type": "object",
+      "properties": {
+        "commentary": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hearing_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "original": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text_descriptions": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "visual_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "TrackOperation": {
       "type": "object",
       "required": [
@@ -1414,6 +1497,21 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "set_flags": {
+          "default": {
+            "commentary": null,
+            "hearing_impaired": null,
+            "visual_impaired": null,
+            "text_descriptions": null,
+            "original": null,
+            "enabled": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsOverride"
+            }
           ]
         },
         "set_forced": {

@@ -2,9 +2,10 @@ use nexusmuxer_adapters::ffprobe::{self, FfprobeOutput, FfprobeStream};
 use nexusmuxer_adapters::mediainfo::{self, MediaInfoOutput, MediaInfoTextSections, MediaInfoTrack};
 use nexusmuxer_adapters::mkvmerge::{self, MkvIdentifyOutput, MkvTrack};
 use nexusmuxer_protocol::{
-    AudioTrackDetails, Chapter, ChapterTrackDetails, ContainerFormat, DolbyVisionInfo,
-    DolbyVisionProfile, EnhancementLayerType, HdrInfo, MediaGraph, Rational, SubtitleFormat,
-    SubtitleTrackDetails, ToolKind, Track, TrackDetails, TrackKind, VideoTrackDetails,
+    AttachmentTrackDetails, AudioTrackDetails, Chapter, ChapterTrackDetails, ContainerFormat,
+    DolbyVisionInfo, DolbyVisionProfile, EnhancementLayerType, HdrInfo, MediaGraph, Rational,
+    SubtitleFormat, SubtitleTrackDetails, ToolKind, Track, TrackDetails, TrackFlagsRfc9559,
+    TrackKind, VideoTrackDetails,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,15 @@ impl MediaGraphCache {
                     graph,
                 },
             );
+        }
+    }
+
+    /// Removes any cached entry matching `path` (case-insensitive on Windows).
+    pub fn invalidate(&self, path: &Path) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.remove(path);
+            let target_key = path.to_string_lossy().to_ascii_lowercase();
+            guard.retain(|k, _| k.to_string_lossy().to_ascii_lowercase() != target_key);
         }
     }
 }
@@ -349,6 +359,9 @@ fn classify_by_extension(path: &Path) -> ContainerFormat {
         Some("bin" | "rpu") => ContainerFormat::DolbyVisionRpu,
         Some("json") => ContainerFormat::Hdr10PlusJson,
         Some("xml") => ContainerFormat::ChaptersFile,
+        Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "ttf" | "otf" | "woff" | "woff2") => {
+            ContainerFormat::AttachmentFile
+        }
         _ => ContainerFormat::Unknown,
     }
 }
@@ -431,6 +444,7 @@ async fn try_inspect_metadata_component(
                 title: None,
                 is_default: false,
                 is_forced: false,
+                flags: TrackFlagsRfc9559::default(),
                 delay_ms: 0,
                 bitrate_bps: None,
                 details: TrackDetails::Chapters(ChapterTrackDetails {
@@ -449,6 +463,72 @@ async fn try_inspect_metadata_component(
                 tracks: vec![track],
                 chapters,
                 attachments_count: 0,
+                probe_warnings: Vec::new(),
+                mediainfo_general_text: None,
+            })
+        }
+        ContainerFormat::AttachmentFile => {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let ext_low = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            let mime_type = match ext_low.as_deref() {
+                Some("jpg" | "jpeg") => Some("image/jpeg".to_string()),
+                Some("png") => Some("image/png".to_string()),
+                Some("webp") => Some("image/webp".to_string()),
+                Some("bmp") => Some("image/bmp".to_string()),
+                Some("gif") => Some("image/gif".to_string()),
+                Some("ttf") => Some("application/x-truetype-font".to_string()),
+                Some("otf") => Some("application/vnd.ms-opentype".to_string()),
+                Some("woff") => Some("font/woff".to_string()),
+                Some("woff2") => Some("font/woff2".to_string()),
+                _ => None,
+            };
+            let is_cover_art = is_cover_art_attachment(Some(&file_name), mime_type.as_deref(), false);
+            let codec_name = attachment_codec_label(&file_name, mime_type.as_deref(), None);
+            let codec_id = mime_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into());
+            let track = Track {
+                index: 0,
+                container_track_id: None,
+                ffprobe_stream_index: None,
+                kind: TrackKind::Attachment,
+                codec_id,
+                codec_name,
+                language: None,
+                title: Some(file_name.clone()),
+                is_default: false,
+                is_forced: false,
+                flags: TrackFlagsRfc9559::default(),
+                delay_ms: 0,
+                bitrate_bps: None,
+                details: TrackDetails::Attachment(AttachmentTrackDetails {
+                    file_name,
+                    mime_type,
+                    size_bytes: Some(file_size_bytes),
+                    description: None,
+                    is_cover_art,
+                    width: None,
+                    height: None,
+                }),
+                mediainfo_text: None,
+            };
+            Some(MediaGraph {
+                path: path.to_path_buf(),
+                container: ContainerFormat::AttachmentFile,
+                file_size_bytes,
+                duration_ms: None,
+                overall_bitrate_bps: None,
+                title: None,
+                tracks: vec![track],
+                chapters: Vec::new(),
+                attachments_count: 1,
                 probe_warnings: Vec::new(),
                 mediainfo_general_text: None,
             })
@@ -474,6 +554,7 @@ async fn try_inspect_metadata_component(
                             title: None,
                             is_default: false,
                             is_forced: false,
+                            flags: TrackFlagsRfc9559::default(),
                             delay_ms: 0,
                             bitrate_bps: None,
                             details: TrackDetails::Chapters(ChapterTrackDetails {
@@ -603,6 +684,14 @@ fn merge_probe_results(
             mi_text.and_then(|t| t.menus.first().cloned()),
         ));
     }
+
+    let attachment_tracks = build_attachment_tracks(tracks.len() as u32, mkv, ff);
+    let attachments_count = if !attachment_tracks.is_empty() {
+        attachment_tracks.len() as u32
+    } else {
+        attachments_count
+    };
+    tracks.extend(attachment_tracks);
 
     MediaGraph {
         path: path.to_path_buf(),
@@ -892,7 +981,7 @@ fn build_tracks(
                     sub_ord += 1;
                     (mi_t, mi_txt, mkv_t)
                 }
-                TrackKind::Chapters => continue,
+                TrackKind::Chapters | TrackKind::Attachment => continue,
             };
 
             let index = tracks.len() as u32;
@@ -1023,6 +1112,27 @@ fn build_single_track(
         .or_else(|| mi.and_then(|t| t.get_bool_yes("Forced")))
         .unwrap_or_else(|| ff.map(|s| s.disposition.forced == 1).unwrap_or(false));
 
+    let flags = TrackFlagsRfc9559 {
+        commentary: mkv
+            .and_then(|m| m.properties.flag_commentary)
+            .unwrap_or_else(|| ff.is_some_and(|s| s.disposition.comment == 1)),
+        hearing_impaired: mkv
+            .and_then(|m| m.properties.flag_hearing_impaired)
+            .unwrap_or_else(|| ff.is_some_and(|s| s.disposition.hearing_impaired == 1)),
+        visual_impaired: mkv
+            .and_then(|m| m.properties.flag_visual_impaired)
+            .unwrap_or_else(|| ff.is_some_and(|s| s.disposition.visual_impaired == 1)),
+        text_descriptions: mkv
+            .and_then(|m| m.properties.flag_text_descriptions)
+            .unwrap_or_else(|| ff.is_some_and(|s| s.disposition.descriptions == 1)),
+        original: mkv
+            .and_then(|m| m.properties.flag_original)
+            .unwrap_or_else(|| ff.is_some_and(|s| s.disposition.original == 1)),
+        enabled: mkv
+            .and_then(|m| m.properties.enabled_track)
+            .unwrap_or(true),
+    };
+
     let delay_ms = mi
         .and_then(|t| {
             t.get_f64("Delay")
@@ -1046,6 +1156,15 @@ fn build_single_track(
             count: 0,
             format: "Chapters".into(),
         }),
+        TrackKind::Attachment => TrackDetails::Attachment(AttachmentTrackDetails {
+            file_name: title.clone().unwrap_or_else(|| "attachment.bin".into()),
+            mime_type: None,
+            size_bytes: None,
+            description: None,
+            is_cover_art: false,
+            width: None,
+            height: None,
+        }),
     };
 
     Track {
@@ -1059,6 +1178,7 @@ fn build_single_track(
         title,
         is_default,
         is_forced,
+        flags,
         delay_ms,
         bitrate_bps,
         details,
@@ -1545,6 +1665,361 @@ fn chapter_format_label(container: ContainerFormat) -> String {
     }
 }
 
+fn is_cover_art_attachment(
+    file_name: Option<&str>,
+    mime_type: Option<&str>,
+    attached_pic: bool,
+) -> bool {
+    if attached_pic {
+        return true;
+    }
+    if let Some(mime) = mime_type {
+        if mime.trim().to_ascii_lowercase().starts_with("image/") {
+            return true;
+        }
+    }
+    if let Some(name) = file_name {
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(
+            ext.as_deref(),
+            Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn attachment_codec_label(
+    file_name: &str,
+    mime_type: Option<&str>,
+    ff_codec: Option<&str>,
+) -> String {
+    let mime_low = mime_type.map(|m| m.trim().to_ascii_lowercase());
+    let codec_low = ff_codec.map(|c| c.trim().to_ascii_lowercase());
+    let ext_low = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    if matches!(mime_low.as_deref(), Some("image/jpeg" | "image/jpg"))
+        || matches!(codec_low.as_deref(), Some("mjpeg" | "jpeg"))
+        || matches!(ext_low.as_deref(), Some("jpg" | "jpeg"))
+    {
+        return "JPEG".into();
+    }
+    if matches!(mime_low.as_deref(), Some("image/png"))
+        || matches!(codec_low.as_deref(), Some("png"))
+        || matches!(ext_low.as_deref(), Some("png"))
+    {
+        return "PNG".into();
+    }
+    if matches!(mime_low.as_deref(), Some("image/webp"))
+        || matches!(codec_low.as_deref(), Some("webp"))
+        || matches!(ext_low.as_deref(), Some("webp"))
+    {
+        return "WebP".into();
+    }
+    if matches!(mime_low.as_deref(), Some("image/bmp"))
+        || matches!(codec_low.as_deref(), Some("bmp"))
+        || matches!(ext_low.as_deref(), Some("bmp"))
+    {
+        return "BMP".into();
+    }
+    if matches!(mime_low.as_deref(), Some("image/gif"))
+        || matches!(codec_low.as_deref(), Some("gif"))
+        || matches!(ext_low.as_deref(), Some("gif"))
+    {
+        return "GIF".into();
+    }
+    if matches!(
+        mime_low.as_deref(),
+        Some("application/x-truetype-font" | "font/ttf")
+    ) || matches!(codec_low.as_deref(), Some("ttf"))
+        || matches!(ext_low.as_deref(), Some("ttf"))
+    {
+        return "TrueType Font".into();
+    }
+    if matches!(
+        mime_low.as_deref(),
+        Some("application/vnd.ms-opentype" | "font/otf" | "application/font-sfnt")
+    ) || matches!(codec_low.as_deref(), Some("otf"))
+        || matches!(ext_low.as_deref(), Some("otf"))
+    {
+        return "OpenType Font".into();
+    }
+    if matches!(mime_low.as_deref(), Some("font/woff" | "application/font-woff"))
+        || matches!(ext_low.as_deref(), Some("woff"))
+    {
+        return "WOFF Font".into();
+    }
+    if matches!(mime_low.as_deref(), Some("font/woff2"))
+        || matches!(ext_low.as_deref(), Some("woff2"))
+    {
+        return "WOFF2 Font".into();
+    }
+    if let Some(ext) = ext_low {
+        if !ext.is_empty() && ext.len() <= 6 {
+            return ext.to_ascii_uppercase();
+        }
+    }
+    "Attachment".into()
+}
+
+fn infer_mime_from_codec(ff_codec: Option<&str>) -> Option<String> {
+    match ff_codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("mjpeg" | "jpeg") => Some("image/jpeg".into()),
+        Some("png") => Some("image/png".into()),
+        Some("webp") => Some("image/webp".into()),
+        Some("bmp") => Some("image/bmp".into()),
+        Some("gif") => Some("image/gif".into()),
+        Some("ttf") => Some("application/x-truetype-font".into()),
+        Some("otf") => Some("application/vnd.ms-opentype".into()),
+        _ => None,
+    }
+}
+
+fn infer_cover_filename(index: u32, mime_type: Option<&str>, ff_codec: Option<&str>) -> String {
+    let mime_low = mime_type.map(|m| m.trim().to_ascii_lowercase());
+    let codec_low = ff_codec.map(|c| c.trim().to_ascii_lowercase());
+    let ext = if matches!(mime_low.as_deref(), Some("image/png"))
+        || matches!(codec_low.as_deref(), Some("png"))
+    {
+        "png"
+    } else if matches!(mime_low.as_deref(), Some("image/webp"))
+        || matches!(codec_low.as_deref(), Some("webp"))
+    {
+        "webp"
+    } else if matches!(mime_low.as_deref(), Some("image/bmp"))
+        || matches!(codec_low.as_deref(), Some("bmp"))
+    {
+        "bmp"
+    } else if matches!(mime_low.as_deref(), Some("image/gif"))
+        || matches!(codec_low.as_deref(), Some("gif"))
+    {
+        "gif"
+    } else {
+        "jpg"
+    };
+    if index == 0 {
+        format!("cover.{ext}")
+    } else {
+        format!("cover_{index}.{ext}")
+    }
+}
+
+fn build_attachment_tracks(
+    start_index: u32,
+    mkv: Option<&MkvIdentifyOutput>,
+    ff: Option<&FfprobeOutput>,
+) -> Vec<Track> {
+    let mut out = Vec::new();
+
+    let ff_att_streams: Vec<&FfprobeStream> = ff
+        .map(|f| {
+            f.streams
+                .iter()
+                .filter(|s| {
+                    s.codec_type.as_deref() == Some("attachment")
+                        || s.disposition.attached_pic == 1
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(m) = mkv {
+        if !m.attachments.is_empty() {
+            let mut used_ff: HashSet<usize> = HashSet::new();
+            for (ord, att) in m.attachments.iter().enumerate() {
+                let raw_name = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matched_ff_pos = raw_name
+                    .and_then(|name| {
+                        ff_att_streams.iter().enumerate().position(|(i, s)| {
+                            !used_ff.contains(&i)
+                                && s.tag_ci("filename")
+                                    .is_some_and(|fn_tag| fn_tag.eq_ignore_ascii_case(name))
+                        })
+                    })
+                    .or_else(|| {
+                        if ord < ff_att_streams.len() && !used_ff.contains(&ord) {
+                            Some(ord)
+                        } else {
+                            None
+                        }
+                    });
+                let matched_ff = matched_ff_pos.map(|pos| {
+                    used_ff.insert(pos);
+                    ff_att_streams[pos]
+                });
+
+                let mime_type = att
+                    .content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        matched_ff
+                            .and_then(|s| s.tag_ci("mimetype"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        matched_ff.and_then(|s| infer_mime_from_codec(s.codec_name.as_deref()))
+                    });
+
+                let attached_pic = matched_ff.is_some_and(|s| s.disposition.attached_pic == 1);
+                let file_name = raw_name
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        matched_ff
+                            .and_then(|s| s.tag_ci("filename"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| {
+                        if is_cover_art_attachment(None, mime_type.as_deref(), attached_pic) {
+                            infer_cover_filename(
+                                ord as u32,
+                                mime_type.as_deref(),
+                                matched_ff.and_then(|s| s.codec_name.as_deref()),
+                            )
+                        } else {
+                            format!("attachment_{}.bin", att.id)
+                        }
+                    });
+
+                let is_cover_art =
+                    is_cover_art_attachment(Some(&file_name), mime_type.as_deref(), attached_pic);
+                let ff_codec = matched_ff.and_then(|s| s.codec_name.as_deref());
+                let codec_name = attachment_codec_label(&file_name, mime_type.as_deref(), ff_codec);
+                let codec_id = mime_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                let width = matched_ff.and_then(|s| s.width).filter(|&w| w > 0);
+                let height = matched_ff.and_then(|s| s.height).filter(|&h| h > 0);
+                let description = att
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                out.push(Track {
+                    index: start_index + out.len() as u32,
+                    container_track_id: Some(att.id),
+                    ffprobe_stream_index: matched_ff.map(|s| s.index),
+                    kind: TrackKind::Attachment,
+                    codec_id,
+                    codec_name,
+                    language: None,
+                    title: Some(file_name.clone()),
+                    is_default: false,
+                    is_forced: false,
+                    flags: TrackFlagsRfc9559::default(),
+                    delay_ms: 0,
+                    bitrate_bps: None,
+                    details: TrackDetails::Attachment(AttachmentTrackDetails {
+                        file_name,
+                        mime_type,
+                        size_bytes: att.size,
+                        description,
+                        is_cover_art,
+                        width,
+                        height,
+                    }),
+                    mediainfo_text: None,
+                });
+            }
+            return out;
+        }
+    }
+
+    // Case B: MP4/MOV/M4V or ffprobe-only fallback
+    let mut cover_ord = 0u32;
+    for stream in ff_att_streams {
+        let attached_pic = stream.disposition.attached_pic == 1;
+        let ff_codec = stream.codec_name.as_deref();
+        let mime_type = stream
+            .tag_ci("mimetype")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| infer_mime_from_codec(ff_codec));
+
+        let raw_name = stream
+            .tag_ci("filename")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_cover_art = is_cover_art_attachment(raw_name, mime_type.as_deref(), attached_pic);
+        let file_name = raw_name.map(ToString::to_string).unwrap_or_else(|| {
+            if is_cover_art {
+                let name = infer_cover_filename(cover_ord, mime_type.as_deref(), ff_codec);
+                cover_ord += 1;
+                name
+            } else {
+                format!("attachment_{}.bin", stream.index)
+            }
+        });
+
+        let codec_name = attachment_codec_label(&file_name, mime_type.as_deref(), ff_codec);
+        let codec_id = mime_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let width = stream.width.filter(|&w| w > 0);
+        let height = stream.height.filter(|&h| h > 0);
+        let description = stream
+            .tag_ci("comment")
+            .or_else(|| stream.tag_ci("title"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let container_track_id = stream
+            .id
+            .as_deref()
+            .and_then(parse_hex_or_dec_u64)
+            .or(Some(stream.index as u64));
+
+        out.push(Track {
+            index: start_index + out.len() as u32,
+            container_track_id,
+            ffprobe_stream_index: Some(stream.index),
+            kind: TrackKind::Attachment,
+            codec_id,
+            codec_name,
+            language: None,
+            title: Some(file_name.clone()),
+            is_default: false,
+            is_forced: false,
+            flags: TrackFlagsRfc9559::default(),
+            delay_ms: 0,
+            bitrate_bps: None,
+            details: TrackDetails::Attachment(AttachmentTrackDetails {
+                file_name,
+                mime_type,
+                size_bytes: None,
+                description,
+                is_cover_art,
+                width,
+                height,
+            }),
+            mediainfo_text: None,
+        });
+    }
+
+    out
+}
+
 fn build_chapters_track(
     index: u32,
     container: ContainerFormat,
@@ -1567,6 +2042,7 @@ fn build_chapters_track(
         title: None,
         is_default: false,
         is_forced: false,
+        flags: TrackFlagsRfc9559::default(),
         delay_ms: 0,
         bitrate_bps: None,
         details: TrackDetails::Chapters(ChapterTrackDetails {
@@ -1879,6 +2355,113 @@ mod tests {
                 assert_eq!(c.format, "Matroska XML");
             }
             other => panic!("expected Chapters details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_probe_exposes_mp4_cover_art_as_attachment_track() {
+        let mut ff = FfprobeOutput::default();
+        ff.streams.push(FfprobeStream {
+            index: 2,
+            codec_type: Some("video".into()),
+            codec_name: Some("mjpeg".into()),
+            width: Some(1000),
+            height: Some(1500),
+            disposition: ffprobe::FfprobeDisposition {
+                default: 0,
+                forced: 0,
+                attached_pic: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let graph = merge_probe_results(
+            Path::new("C:\\video\\movie.mp4"),
+            ContainerFormat::Mp4,
+            2000,
+            Some(&ff),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(graph.attachments_count, 1);
+        let att_track = graph
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Attachment)
+            .expect("cover art should be exposed as Attachment track");
+        assert_eq!(att_track.ffprobe_stream_index, Some(2));
+        assert_eq!(att_track.codec_name, "JPEG");
+        match &att_track.details {
+            TrackDetails::Attachment(a) => {
+                assert!(a.is_cover_art);
+                assert_eq!(a.file_name, "cover.jpg");
+                assert_eq!(a.mime_type.as_deref(), Some("image/jpeg"));
+                assert_eq!(a.width, Some(1000));
+                assert_eq!(a.height, Some(1500));
+            }
+            other => panic!("expected Attachment details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_probe_exposes_mkv_attachments_and_cover_art() {
+        let mkv = MkvIdentifyOutput {
+            container: None,
+            tracks: Vec::new(),
+            attachments: vec![
+                mkvmerge::MkvAttachment {
+                    id: 1,
+                    file_name: Some("cover.jpg".into()),
+                    content_type: Some("image/jpeg".into()),
+                    size: Some(12345),
+                    description: Some("Poster".into()),
+                },
+                mkvmerge::MkvAttachment {
+                    id: 2,
+                    file_name: Some("Roboto.ttf".into()),
+                    content_type: Some("application/x-truetype-font".into()),
+                    size: Some(54321),
+                    description: None,
+                },
+            ],
+        };
+        let graph = merge_probe_results(
+            Path::new("C:\\video\\movie.mkv"),
+            ContainerFormat::Matroska,
+            3000,
+            None,
+            None,
+            None,
+            Some(&mkv),
+            Vec::new(),
+        );
+        assert_eq!(graph.attachments_count, 2);
+        let atts: Vec<_> = graph
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Attachment)
+            .collect();
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0].container_track_id, Some(1));
+        assert_eq!(atts[1].container_track_id, Some(2));
+        match &atts[0].details {
+            TrackDetails::Attachment(a) => {
+                assert!(a.is_cover_art);
+                assert_eq!(a.file_name, "cover.jpg");
+                assert_eq!(a.size_bytes, Some(12345));
+                assert_eq!(a.description.as_deref(), Some("Poster"));
+            }
+            other => panic!("expected Attachment details, got {other:?}"),
+        }
+        match &atts[1].details {
+            TrackDetails::Attachment(a) => {
+                assert!(!a.is_cover_art);
+                assert_eq!(a.file_name, "Roboto.ttf");
+                assert_eq!(a.size_bytes, Some(54321));
+            }
+            other => panic!("expected Attachment details, got {other:?}"),
         }
     }
 

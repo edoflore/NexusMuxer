@@ -95,6 +95,7 @@ export type ContainerFormat =
   | "dolby_vision_rpu"
   | "hdr10_plus_json"
   | "chapters_file"
+  | "attachment_file"
   | "unknown";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -428,6 +429,10 @@ export type IpcResult =
         resolved_path: string;
       };
       type: "output_path_resolved";
+    }
+  | {
+      data: MkvHeaderPatchResult;
+      type: "mkv_headers_patched";
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -494,6 +499,16 @@ export type TrackDetails =
        */
       format: string;
       type: "chapters";
+    }
+  | {
+      description?: string | null;
+      file_name: string;
+      height?: number | null;
+      is_cover_art: boolean;
+      mime_type?: string | null;
+      size_bytes?: number | null;
+      type: "attachment";
+      width?: number | null;
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -518,7 +533,7 @@ export type SubtitleFormat = "srt" | "ass" | "pgs" | "vob_sub" | "web_vtt" | "tt
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "TrackKind".
  */
-export type TrackKind = "video" | "audio" | "subtitle" | "chapters";
+export type TrackKind = "video" | "audio" | "subtitle" | "chapters" | "attachment";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "PresetCategory".
@@ -580,6 +595,13 @@ export type JobOutputMode =
        * Per-track subordinate DV/HDR demux sidecars (independent of whether the parent video track is copied or dropped).
        */
       sidecars?: DemuxSidecarSpec[];
+    }
+  | {
+      clear_segment_title?: boolean;
+      mode: "patch_mkv_in_place";
+      save_undo_snapshot?: boolean;
+      segment_title?: string | null;
+      target_path: string;
     };
 /**
  * Subordinate DV / HDR metadata or layer extraction kind for Demux mode.
@@ -1036,17 +1058,31 @@ export type IpcRequest =
   | {
       method: "submit_batch";
       params: {
+        auto_name_tracks?: TrackAutoNamerConfig | null;
         cleanup_policy?: CleanupPolicy | null;
         enable_streaming_pipe?: boolean | null;
         extensions?: string[] | null;
         input_dir: string;
         max_parallel_cpu?: number | null;
         max_parallel_gpu?: number | null;
+        normalize_bcp47?: boolean;
         output_dir: string;
         preferred_languages?: string[] | null;
         preset_id: string;
         recursive?: boolean;
         scratch_dir?: string | null;
+      };
+    }
+  | {
+      method: "patch_mkv_headers";
+      params: {
+        spec: MkvHeaderPatchSpec;
+      };
+    }
+  | {
+      method: "revert_mkv_header_patch";
+      params: {
+        snapshot_id: string;
       };
     }
   | {
@@ -1657,6 +1693,10 @@ export interface Hdr10PlusPlotPoint {
 export interface HardwareCapabilities {
   amd_driver_version?: string | null;
   amf_available?: boolean;
+  /**
+   * Number of logical CPU threads detected on the host machine.
+   */
+  cpu_logical_cores?: number;
   cuda_available: boolean;
   driver_version?: string | null;
   ffmpeg_amf_hwaccel?: boolean;
@@ -1673,6 +1713,10 @@ export interface HardwareCapabilities {
   ffmpeg_qsv_hwaccel?: boolean;
   gpus: GpuDeviceInfo[];
   intel_driver_version?: string | null;
+  /**
+   * Hardware-derived maximum concurrent GPU jobs supported across detected GPUs (accounting for driver session limits, media engines, and VRAM).
+   */
+  max_supported_gpu_jobs?: number;
   nvdec_available: boolean;
   nvenc_available: boolean;
   nvencc_available: boolean;
@@ -1789,6 +1833,7 @@ export interface Track {
   delay_ms: number;
   details: TrackDetails;
   ffprobe_stream_index?: number | null;
+  flags?: TrackFlagsRfc9559;
   /**
    * Normalized internal NexusMuxer index (0-based).
    */
@@ -1842,6 +1887,20 @@ export interface DolbyVisionInfo {
   enhancement_layer?: EnhancementLayerType | null;
   has_rpu: boolean;
   profile: DolbyVisionProfile;
+}
+/**
+ * Matroska v4 / RFC 9559 accessibility and track flags.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "TrackFlagsRfc9559".
+ */
+export interface TrackFlagsRfc9559 {
+  commentary?: boolean;
+  enabled?: boolean;
+  hearing_impaired?: boolean;
+  original?: boolean;
+  text_descriptions?: boolean;
+  visual_impaired?: boolean;
 }
 /**
  * Result returned after applying RPU Metadata Studio edits atomically.
@@ -1968,6 +2027,7 @@ export interface TrackOperation {
   override_language?: string | null;
   override_title?: string | null;
   set_default?: boolean | null;
+  set_flags?: TrackFlagsOverride;
   set_forced?: boolean | null;
   source_input_index: number;
   source_track_index: number;
@@ -1982,6 +2042,20 @@ export interface AudioSpeedConversion {
    * If true, preserves original pitch using the FFmpeg `rubberband` filter; if false, uses `asetrate` + `aresample=resampler=soxr`.
    */
   preserve_pitch: boolean;
+}
+/**
+ * Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "TrackFlagsOverride".
+ */
+export interface TrackFlagsOverride {
+  commentary?: boolean | null;
+  enabled?: boolean | null;
+  hearing_impaired?: boolean | null;
+  original?: boolean | null;
+  text_descriptions?: boolean | null;
+  visual_impaired?: boolean | null;
 }
 /**
  * Pre-flight validation result before executing the DAG.
@@ -2004,6 +2078,21 @@ export interface ValidationIssue {
   message: string;
   severity: IssueSeverity;
   suggested_fix?: string | null;
+}
+/**
+ * Result returned by `patch_mkv_headers` / `revert_mkv_header_patch`.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "MkvHeaderPatchResult".
+ */
+export interface MkvHeaderPatchResult {
+  changes_applied: number;
+  command_preview: string[];
+  elapsed_ms: number;
+  target_path: string;
+  undo_snapshot_id?: string | null;
+  updated_graph: MediaGraph;
+  warnings?: string[];
 }
 /**
  * Declarative edit request for the RPU Metadata Studio (`dovi_tool editor`).
@@ -2044,4 +2133,67 @@ export interface L6MetadataOverride {
   max_display_mastering_luminance: number;
   max_frame_average_light_level: number;
   min_display_mastering_luminance: number;
+}
+/**
+ * Template-based track auto-naming configuration shared by Workflow and Batch.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "TrackAutoNamerConfig".
+ */
+export interface TrackAutoNamerConfig {
+  apply_audio?: boolean;
+  apply_subtitles?: boolean;
+  apply_video?: boolean;
+  audio_template?: string;
+  only_unnamed?: boolean;
+  preset_style?: string;
+  subtitle_template?: string;
+  video_template?: string;
+}
+/**
+ * Declarative specification for an instant in-place MKV header patch (`mkvpropedit`).
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "MkvHeaderPatchSpec".
+ */
+export interface MkvHeaderPatchSpec {
+  add_attachments?: MkvPatchAttachmentAdd[];
+  clear_segment_title?: boolean;
+  delete_attachment_ids?: number[];
+  delete_chapters?: boolean;
+  replace_chapters_file?: string | null;
+  save_undo_snapshot?: boolean;
+  segment_title?: string | null;
+  target_path: string;
+  track_edits?: MkvPatchTrackEdit[];
+}
+/**
+ * External attachment or cover art to add in-place via `mkvpropedit`.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "MkvPatchAttachmentAdd".
+ */
+export interface MkvPatchAttachmentAdd {
+  file_path: string;
+  mime_type?: string | null;
+  name: string;
+}
+/**
+ * Single track edit inside an in-place `mkvpropedit` header patch.
+ *
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "MkvPatchTrackEdit".
+ */
+export interface MkvPatchTrackEdit {
+  clear_title?: boolean;
+  /**
+   * Per-type 1-based `mkvpropedit` track selector (e.g. `"v1"`, `"a1"`, `"s2"`).
+   */
+  selector: string;
+  set_default?: boolean | null;
+  set_flags?: TrackFlagsOverride;
+  set_forced?: boolean | null;
+  set_language_ietf?: string | null;
+  set_title?: string | null;
+  source_track_index: number;
 }

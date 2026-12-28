@@ -8,6 +8,7 @@ import type {
   GpuVendor,
   HardwareCapabilities,
   NormalizedTrackAction,
+  NormalizedTrackOperation,
   Rational,
   TargetVideoCodec,
   Track,
@@ -119,6 +120,7 @@ export function formatContainerLabel(c: ContainerFormat, t?: TranslateFn): strin
     dolby_vision_rpu: "Dolby Vision RPU (.bin)",
     hdr10_plus_json: "HDR10+ JSON",
     chapters_file: "Chapters",
+    attachment_file: "Attachment / Cover Art",
     unknown: "Unknown",
   };
   return map[c] ?? c;
@@ -317,8 +319,60 @@ export function getTrackBadges(track: Track, t?: TranslateFn): TrackBadge[] {
     if (track.details.format) {
       badges.push({ label: track.details.format, tone: "info" });
     }
+  } else if (track.details.type === "attachment") {
+    badges.push({
+      label: track.details.is_cover_art
+        ? (t ? t("trackKind.coverArt") : "Cover Art")
+        : (t ? t("trackKind.attachment") : "Attachment"),
+      tone: track.details.is_cover_art ? "hdr10plus" : "info",
+    });
+    if (track.details.width && track.details.height) {
+      badges.push({
+        label: `${track.details.width}x${track.details.height}`,
+        tone: "info",
+      });
+    }
+    if (track.details.size_bytes != null) {
+      badges.push({
+        label: formatBytes(track.details.size_bytes),
+        tone: "info",
+      });
+    }
   }
   return badges;
+}
+
+export function getEffectiveFlagBadges(
+  track: Track,
+  op?: NormalizedTrackOperation
+): Array<{ key: string; label: string; tone: TrackBadge["tone"] }> {
+  if (track.kind === "attachment" || track.kind === "chapters") {
+    return [];
+  }
+  const items: Array<{ key: string; label: string; tone: TrackBadge["tone"] }> = [];
+  const effDefault = op?.set_default ?? track.is_default;
+  const effForced = op?.set_forced ?? track.is_forced;
+  const effFlags = {
+    commentary: op?.set_flags?.commentary ?? Boolean(track.flags?.commentary),
+    hearing_impaired:
+      op?.set_flags?.hearing_impaired ?? Boolean(track.flags?.hearing_impaired),
+    visual_impaired:
+      op?.set_flags?.visual_impaired ?? Boolean(track.flags?.visual_impaired),
+    text_descriptions:
+      op?.set_flags?.text_descriptions ?? Boolean(track.flags?.text_descriptions),
+    original: op?.set_flags?.original ?? Boolean(track.flags?.original),
+    enabled: op?.set_flags?.enabled ?? (track.flags?.enabled ?? true),
+  };
+
+  if (effDefault) items.push({ key: "def", label: "Default", tone: "hdr" });
+  if (effForced) items.push({ key: "forced", label: "Forced", tone: "warn" });
+  if (effFlags.commentary) items.push({ key: "comm", label: "Commentary", tone: "dts" });
+  if (effFlags.hearing_impaired) items.push({ key: "sdh", label: "SDH", tone: "atmos" });
+  if (effFlags.visual_impaired) items.push({ key: "ad", label: "AD", tone: "atmos" });
+  if (effFlags.text_descriptions) items.push({ key: "desc", label: "Desc", tone: "info" });
+  if (effFlags.original) items.push({ key: "orig", label: "Orig", tone: "dv" });
+  if (!effFlags.enabled) items.push({ key: "dis", label: "Disabled", tone: "warn" });
+  return items;
 }
 
 export function formatSubtitleTargetLabel(fmt: string): string {
@@ -860,9 +914,47 @@ export function makeUid(prefix = "id"): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`;
 }
 
-export function recommendedCpuParallelism(): number {
-  const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  return Math.max(2, Math.min(4, Math.floor(cores / 2)));
+export function getMaxCpuParallelism(
+  hardware?: HardwareCapabilities | null
+): number {
+  if (hardware?.cpu_logical_cores && hardware.cpu_logical_cores > 0) {
+    return hardware.cpu_logical_cores;
+  }
+  const navCores =
+    typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+  return Math.max(1, navCores);
+}
+
+export function hasHardwareGpu(
+  hardware?: HardwareCapabilities | null
+): boolean {
+  if (!hardware) return false;
+  return Boolean(
+    hardware.gpus.length > 0 ||
+    hardware.nvenc_available ||
+    hardware.nvencc_available ||
+    hardware.ffmpeg_nvenc_available ||
+    hardware.qsv_available ||
+    hardware.amf_available
+  );
+}
+
+export function getMaxGpuParallelism(
+  hardware?: HardwareCapabilities | null
+): number {
+  if (!hardware) return 4;
+  if (!hasHardwareGpu(hardware)) return 0;
+  return Math.max(
+    1,
+    hardware.max_supported_gpu_jobs || hardware.recommended_max_gpu_jobs || 1
+  );
+}
+
+export function recommendedCpuParallelism(
+  hardware?: HardwareCapabilities | null
+): number {
+  const cores = getMaxCpuParallelism(hardware);
+  return Math.max(1, Math.min(cores, Math.max(2, Math.min(4, Math.floor(cores / 2)))));
 }
 
 /**

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -7,22 +7,23 @@ import {
   Bookmark,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   Copy,
   CornerDownRight,
   FilePlus2,
   FileSearch,
-  FileText,
   Film,
   FolderOpen,
   FolderOutput,
   GitBranch,
+  Image as ImageIcon,
   Layers,
   ListPlus,
   Minus,
+  Paperclip,
   Play,
   Plus,
   RotateCcw,
-  Scan,
   Sliders,
   Sparkles,
   Square,
@@ -31,19 +32,21 @@ import {
   Upload,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import type {
   AutoCropResult,
-  CleanupPolicy,
   ContainerFormat,
   DemuxSidecarRowState,
   HardwareCapabilities,
+  MkvHeaderPatchSpec,
   MuxSubTab,
   MuxTabState,
   PresetInfo,
   SourceEntry,
+  TrackAutoNamerConfig,
   TrackRowState,
 } from "../types/ipc";
 import {
@@ -54,13 +57,21 @@ import {
   formatBytes,
   formatContainerLabel,
   formatDurationMs,
+  getEffectiveFlagBadges,
+  getMaxCpuParallelism,
+  getMaxGpuParallelism,
   getTrackBadges,
   isExplorerPathUnreachable,
+  recommendedCpuParallelism,
   replaceOutputExtension,
   suggestDemuxTargetDir,
   suggestMuxOutputPath,
 } from "../utils/format";
+import { applyAutoNamerToRows } from "../utils/autoNamer";
+import { evaluateInPlacePatchEligibility } from "../utils/inPlacePatch";
+import { AutoNamerModal } from "./AutoNamerModal";
 import type { ContextMenuEntry } from "./ContextMenu";
+import { InPlacePatchModal } from "./InPlacePatchModal";
 import { TrackPropertiesPanel } from "./TrackPropertiesPanel";
 
 interface MultiplexerViewProps {
@@ -68,6 +79,10 @@ interface MultiplexerViewProps {
   activeTabId: string;
   presets: PresetInfo[];
   hardware: HardwareCapabilities | null;
+  autoNamerConfig: Required<TrackAutoNamerConfig>;
+  onSaveAutoNamerConfig: (cfg: Required<TrackAutoNamerConfig>) => Promise<void>;
+  onPatchInPlace: (tabId: string, spec: MkvHeaderPatchSpec) => Promise<void>;
+  onRevertInPlace: (tabId: string, snapshotId: string) => Promise<void>;
   onSelectTab: (id: string) => void;
   onNewTab: () => void;
   onCloseTab: (id: string) => void;
@@ -97,6 +112,10 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
   activeTabId,
   presets,
   hardware,
+  autoNamerConfig,
+  onSaveAutoNamerConfig,
+  onPatchInPlace,
+  onRevertInPlace,
   onSelectTab,
   onNewTab,
   onCloseTab,
@@ -120,8 +139,14 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
     presets[0]?.id ?? "universal_mp4_dv"
   );
   const [showDecisions, setShowDecisions] = useState(true);
+  const [inPlaceModalOpen, setInPlaceModalOpen] = useState(false);
+  const [autoNamerModalOpen, setAutoNamerModalOpen] = useState(false);
 
   const tab = tabs.find((tItem) => tItem.id === activeTabId) ?? tabs[0];
+  const inPlaceEval = useMemo(
+    () => (tab ? evaluateInPlacePatchEligibility(tab) : null),
+    [tab]
+  );
 
   useEffect(() => {
     if (!langInputDirtyRef.current) {
@@ -265,6 +290,14 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
               "json",
               "xml",
               "txt",
+              "jpg",
+              "jpeg",
+              "png",
+              "webp",
+              "ttf",
+              "otf",
+              "woff",
+              "woff2",
             ],
           },
           { name: t("mux.allFilesFilter"), extensions: ["*"] },
@@ -306,21 +339,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         if (typeof picked === "string" && picked) {
           updateCurrent((prev) => ({ ...prev, outputPath: picked }));
         }
-      }
-    } catch (err) {
-      onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
-    }
-  };
-
-  const browseScratchDir = async () => {
-    try {
-      const dir = await open({
-        directory: true,
-        multiple: false,
-        title: t("mux.selectScratchTitle"),
-      });
-      if (typeof dir === "string" && dir) {
-        updateCurrent((prev) => ({ ...prev, scratchDir: dir }));
       }
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
@@ -389,13 +407,9 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
           operation: { ...r.operation, action: nextAction },
         };
       });
-      const chapterRows = nextTracks.filter((r) => r.track.kind === "chapters");
-      const anyChapterActive = chapterRows.some((r) => r.operation.action.op !== "drop");
       return {
         ...prev,
         tracks: nextTracks,
-        keepChapters: chapterRows.length > 0 ? anyChapterActive : prev.keepChapters,
-        extractChapters: chapterRows.length > 0 ? anyChapterActive : prev.extractChapters,
         validationReport: null,
         dagPlan: null,
       };
@@ -828,26 +842,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
     onOpenContextMenu(e.clientX, e.clientY, items);
   };
 
-  const resetTab = () => {
-    updateCurrent((prev) => ({
-      ...prev,
-      sources: [],
-      tracks: [],
-      selectedSourceUid: null,
-      selectedTrackUid: null,
-      selectedSidecarUid: null,
-      outputPath: "",
-      demuxDir: "",
-      demuxCreateFolder: true,
-      muxTitle: "",
-      appliedPresetId: null,
-      presetDecisions: [],
-      presetWarnings: [],
-      validationReport: null,
-      dagPlan: null,
-    }));
-  };
-
   const parsedLanguages = () =>
     langInput
       .split(",")
@@ -985,8 +979,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         <div className="subtabs-list">
           {(
             [
-              { id: "source", label: t("mux.subtab.source") },
-              { id: "output", label: t("mux.subtab.output") },
+              { id: "workflow", label: t("mux.subtab.workflow") },
               { id: "presets", label: t("mux.subtab.presets") },
               { id: "preflight", label: t("mux.subtab.preflight") },
             ] as Array<{ id: MuxSubTab; label: string }>
@@ -1002,11 +995,32 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         </div>
 
         <div className="subtabs-meta">
+          {inPlaceEval?.eligible && (
+            <button
+              type="button"
+              className="badge-emerald-pill"
+              disabled={tab.isBusy}
+              onClick={() => setInPlaceModalOpen(true)}
+              title={t("mux.inPlaceReadyTooltip")}
+            >
+              <Zap size={12} />
+              <span>{t("mux.inPlaceReady", { count: inPlaceEval.changeCount })}</span>
+            </button>
+          )}
+          {tab.lastUndoSnapshotId && (
+            <button
+              type="button"
+              className="btn btn-sm btn-undo-patch"
+              disabled={tab.isBusy}
+              onClick={() => void onRevertInPlace(tab.id, tab.lastUndoSnapshotId!)}
+              title={t("mux.undoPatchTooltip")}
+            >
+              <RotateCcw size={12} />
+              <span>{t("mux.undoPatch")}</span>
+            </button>
+          )}
           {tab.appliedPresetId && (
             <span className="badge badge-atmos">Preset: {tab.appliedPresetId}</span>
-          )}
-          {tab.enableStreamingPipe && (
-            <span className="badge badge-hdr">{t("mux.streamingPipeBadge")}</span>
           )}
           {tab.busyLabel && (
             <span className="badge badge-warn">{tab.busyLabel}</span>
@@ -1014,10 +1028,10 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
         </div>
       </div>
 
-      {/* Main center workspace + right quick-actions rail */}
+      {/* Main center workspace */}
       <div className="mux-center-row">
         <div className="mux-content-area">
-          {tab.activeSubTab === "source" && (
+          {tab.activeSubTab === "workflow" && (
             <div className="source-split">
               <div className="source-left-col">
                 {/* Source files table */}
@@ -1057,7 +1071,7 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                           {t("mux.dropHintMain")}{" "}
                           <strong>.mkv, .mp4, .ts, .m2ts, .hevc, .ac3, .srt, .sup, RPU.bin</strong>
                           <br />
-                          {t("mux.dropHintOr")} <em>{t("mux.dropHintAction")}</em> {t("mux.dropHintBelow")}
+                          {t("mux.dropHintOr")} <em>+ {t("common.add")}</em> {t("mux.dropHintAbove")}
                         </div>
                       </div>
                     ) : (
@@ -1116,6 +1130,44 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                       })}
                     </span>
                     <div className="panel-header-actions">
+                      <div className="autoname-split">
+                        <button
+                          type="button"
+                          className="btn btn-sm autoname-main"
+                          disabled={tab.tracks.length === 0 || tab.isBusy}
+                          title={t("mux.autoNameTooltip")}
+                          onClick={() => {
+                            const result = applyAutoNamerToRows(tab.tracks, autoNamerConfig);
+                            if (result.renamedCount === 0) {
+                              onNotify("info", t("mux.autoNameNoChanges"));
+                              return;
+                            }
+                            updateCurrent((prev) => ({
+                              ...prev,
+                              tracks: result.rows,
+                              validationReport: null,
+                              dagPlan: null,
+                            }));
+                            onNotify(
+                              "success",
+                              t("mux.autoNameApplied", { count: result.renamedCount })
+                            );
+                          }}
+                        >
+                          <Sparkles size={13} />
+                          <span>{t("mux.autoName")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm autoname-caret"
+                          disabled={tab.isBusy}
+                          title={t("mux.autoNameConfigure")}
+                          aria-label={t("mux.autoNameConfigure")}
+                          onClick={() => setAutoNamerModalOpen(true)}
+                        >
+                          <ChevronDown size={12} />
+                        </button>
+                      </div>
                       <button
                         className="btn btn-sm"
                         disabled={!selectedTrack || Boolean(selectedSidecar)}
@@ -1193,9 +1245,16 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                             const dropped = row.operation.action.op === "drop";
                             const badges = getTrackBadges(row.track, t);
                             const effLang =
-                              row.operation.override_language ?? row.track.language ?? "und";
+                              row.track.kind === "attachment"
+                                ? "-"
+                                : row.operation.override_language ?? row.track.language ?? "und";
                             const effTitle =
-                              row.operation.override_title ?? row.track.title ?? "";
+                              row.track.details.type === "attachment"
+                                ? row.track.details.file_name
+                                : row.operation.override_title ?? row.track.title ?? "";
+                            const isCoverArt =
+                              row.track.details.type === "attachment" &&
+                              row.track.details.is_cover_art;
 
                             return (
                               <React.Fragment key={row.uid}>
@@ -1225,7 +1284,15 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                                     />
                                   </td>
                                   <td>
-                                    <span className={`track-type-cell track-type-${row.track.kind}`}>
+                                    <span
+                                      className={`track-type-cell track-type-${
+                                        row.track.kind === "attachment"
+                                          ? isCoverArt
+                                            ? "cover"
+                                            : "attachment"
+                                          : row.track.kind
+                                      }`}
+                                    >
                                       {row.track.kind === "video" ? (
                                         <Film size={13} className="track-type-icon" />
                                       ) : row.track.kind === "audio" ? (
@@ -1234,10 +1301,18 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                                         <Subtitles size={13} className="track-type-icon" />
                                       ) : row.track.kind === "chapters" ? (
                                         <Bookmark size={13} className="track-type-icon" />
+                                      ) : isCoverArt ? (
+                                        <ImageIcon size={13} className="track-type-icon" />
                                       ) : (
-                                        <FileText size={13} className="track-type-icon" />
+                                        <Paperclip size={13} className="track-type-icon" />
                                       )}
-                                      <span>{formatTrackKind(row.track.kind)}</span>
+                                      <span>
+                                        {row.track.kind === "attachment"
+                                          ? isCoverArt
+                                            ? t("trackKind.coverArt")
+                                            : t("trackKind.attachment")
+                                          : formatTrackKind(row.track.kind)}
+                                      </span>
                                     </span>
                                   </td>
                                   <td>
@@ -1246,6 +1321,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                                       {badges.map((b, i) => (
                                         <span key={i} className={`badge badge-${b.tone}`}>
                                           {b.label}
+                                        </span>
+                                      ))}
+                                      {getEffectiveFlagBadges(row.track, row.operation).map((fb) => (
+                                        <span key={`flag-${fb.key}`} className={`badge badge-${fb.tone}`}>
+                                          {fb.label}
                                         </span>
                                       ))}
                                     </div>
@@ -1452,6 +1532,25 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
               {/* Right-hand MKVToolNix-style Properties panel */}
               <TrackPropertiesPanel
                 outputMode={tab.outputMode}
+                targetContainer={tab.targetContainer}
+                mp4DvMuxer={tab.mp4DvMuxer}
+                mp4Faststart={tab.mp4Faststart}
+                onChangeMp4DvMuxer={(mode) =>
+                  updateCurrent((prev) => ({
+                    ...prev,
+                    mp4DvMuxer: mode,
+                    validationReport: null,
+                    dagPlan: null,
+                  }))
+                }
+                onChangeMp4Faststart={(enabled) =>
+                  updateCurrent((prev) => ({
+                    ...prev,
+                    mp4Faststart: enabled,
+                    validationReport: null,
+                    dagPlan: null,
+                  }))
+                }
                 selectedRow={selectedTrack}
                 selectedSidecar={selectedSidecar}
                 sources={tab.sources}
@@ -1465,391 +1564,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                   return onDetectCrop(src.path);
                 }}
               />
-            </div>
-          )}
-
-          {tab.activeSubTab === "output" && (
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, overflow: "auto" }}>
-              <div className="panel-box">
-                <div className="panel-header">
-                  <span>{t("mux.outputModePanel")}</span>
-                </div>
-                <div className="prop-section-body">
-                  <div className="prop-row">
-                    <label className="prop-label">{t("mux.operatingMode")}</label>
-                    <select
-                      value={tab.outputMode}
-                      onChange={(e) => {
-                        const mode = e.target.value as "mux" | "demux" | "bluray";
-                        const nextOutputPath =
-                          mode === "mux"
-                            ? tab.outputPath.trim()
-                              ? replaceOutputExtension(tab.outputPath, tab.targetContainer)
-                              : tab.sources[0]
-                                ? suggestMuxOutputPath(tab.sources[0].path, tab.targetContainer)
-                                : ""
-                            : tab.outputPath;
-                        updateCurrent((prev) => ({
-                          ...prev,
-                          outputMode: mode,
-                          selectedSidecarUid: mode === "demux" ? prev.selectedSidecarUid : null,
-                          outputPath: nextOutputPath,
-                          demuxDir:
-                            mode === "demux"
-                              ? prev.demuxDir.trim() ||
-                                (prev.sources[0]
-                                  ? suggestDemuxTargetDir(
-                                      prev.sources[0].path,
-                                      prev.demuxCreateFolder
-                                    )
-                                  : "")
-                              : prev.demuxDir,
-                          validationReport: null,
-                          dagPlan: null,
-                        }));
-                        if (mode !== "demux" && nextOutputPath.trim()) {
-                          void onResolveOutputPath(
-                            tab.id,
-                            nextOutputPath,
-                            mode === "bluray" && !tab.blurayAsIso
-                          );
-                        }
-                      }}
-                    >
-                      <option value="mux">{t("mux.mode.mux")}</option>
-                      <option value="demux">{t("mux.mode.demux")}</option>
-                      <option value="bluray">{t("mux.mode.bluray")}</option>
-                    </select>
-                  </div>
-
-                  {tab.outputMode === "mux" && (
-                    <>
-                      <div className="prop-row">
-                        <label className="prop-label">{t("mux.targetContainer")}</label>
-                        <select
-                          value={tab.targetContainer}
-                          onChange={(e) =>
-                            handleQuickContainerChange(e.target.value as ContainerFormat)
-                          }
-                        >
-                          <option value="matroska">Matroska (.mkv)</option>
-                          <option value="mp4">{t("mux.container.mp4Box")}</option>
-                          <option value="mpeg_ts">{t("mux.container.tsMuxer")}</option>
-                          <option value="m2ts">{t("mux.container.m2tsMuxer")}</option>
-                          <option value="web_m">WebM (.webm)</option>
-                          <option value="mov">MOV (.mov)</option>
-                        </select>
-                      </div>
-
-                      {tab.targetContainer === "mp4" && (
-                        <div className="prop-row" title={t("mux.mp4DvMuxerTooltip")}>
-                          <label className="prop-label">{t("mux.mp4DvMuxer")}</label>
-                          <select
-                            value={tab.mp4DvMuxer}
-                            onChange={(e) =>
-                              updateCurrent((prev) => ({
-                                ...prev,
-                                mp4DvMuxer: e.target.value as typeof prev.mp4DvMuxer,
-                                validationReport: null,
-                                dagPlan: null,
-                              }))
-                            }
-                          >
-                            <option value="mp4_box">{t("mux.mp4DvMuxer.mp4Box")}</option>
-                            <option value="ffmpeg_fast_remux">
-                              {t("mux.mp4DvMuxer.ffmpegFastRemux")}
-                            </option>
-                          </select>
-                        </div>
-                      )}
-
-                      {(tab.targetContainer === "mp4" || tab.targetContainer === "mov") && (
-                        <label className="prop-inline" title={t("mux.mp4FaststartTooltip")}>
-                          <input
-                            type="checkbox"
-                            checked={tab.mp4Faststart}
-                            onChange={(e) =>
-                              updateCurrent((prev) => ({
-                                ...prev,
-                                mp4Faststart: e.target.checked,
-                                validationReport: null,
-                                dagPlan: null,
-                              }))
-                            }
-                          />
-                          <span>{t("mux.mp4Faststart")}</span>
-                        </label>
-                      )}
-
-                      <div className="prop-row">
-                        <label className="prop-label">{t("mux.fileTitle")}</label>
-                        <input
-                          type="text"
-                          value={tab.muxTitle}
-                          placeholder={t("mux.optionalPlaceholder")}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({ ...prev, muxTitle: e.target.value }))
-                          }
-                        />
-                      </div>
-
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={tab.keepChapters}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              keepChapters: checked,
-                              tracks: prev.tracks.map((r) =>
-                                r.track.kind === "chapters"
-                                  ? {
-                                      ...r,
-                                      operation: {
-                                        ...r.operation,
-                                        action: checked ? { op: "copy" } : { op: "drop" },
-                                      },
-                                    }
-                                  : r
-                              ),
-                              validationReport: null,
-                              dagPlan: null,
-                            }));
-                          }}
-                        />
-                        <span>{t("mux.keepChapters")}</span>
-                      </label>
-
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={tab.keepAttachments}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              keepAttachments: e.target.checked,
-                            }))
-                          }
-                        />
-                        <span>{t("mux.keepAttachments")}</span>
-                      </label>
-
-                      <div className="prop-row">
-                        <label className="prop-label">{t("mux.externalChapters")}</label>
-                        <select
-                          value={tab.externalChaptersInput ?? ""}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              externalChaptersInput:
-                                e.target.value === "" ? null : Number.parseInt(e.target.value, 10),
-                            }))
-                          }
-                        >
-                          <option value="">{t("common.none")}</option>
-                          {tab.sources.map((s, idx) => (
-                            <option key={s.uid} value={idx}>
-                              #{idx} — {basename(s.path)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </>
-                  )}
-
-                  {tab.outputMode === "demux" && (
-                    <>
-                      <label className="prop-inline" title={t("mux.demuxCreateFolderTooltip")}>
-                        <input
-                          type="checkbox"
-                          checked={tab.demuxCreateFolder}
-                          onChange={(e) => handleToggleDemuxCreateFolder(e.target.checked)}
-                        />
-                        <span>{t("mux.demuxCreateFolder")}</span>
-                      </label>
-                      <div className="prop-row">
-                        <label className="prop-label">{t("mux.demuxPrefix")}</label>
-                        <input
-                          type="text"
-                          value={tab.demuxPrefix}
-                          placeholder={t("mux.firstInputNamePlaceholder")}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({ ...prev, demuxPrefix: e.target.value }))
-                          }
-                        />
-                      </div>
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={tab.extractChapters}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              extractChapters: checked,
-                              tracks: prev.tracks.map((r) =>
-                                r.track.kind === "chapters"
-                                  ? {
-                                      ...r,
-                                      operation: {
-                                        ...r.operation,
-                                        action: checked ? { op: "copy" } : { op: "drop" },
-                                      },
-                                    }
-                                  : r
-                              ),
-                              validationReport: null,
-                              dagPlan: null,
-                            }));
-                          }}
-                        />
-                        <span>{t("mux.extractChaptersXml")}</span>
-                      </label>
-                      <label className="prop-inline">
-                        <input
-                          type="checkbox"
-                          checked={tab.extractAttachments}
-                          onChange={(e) =>
-                            updateCurrent((prev) => ({
-                              ...prev,
-                              extractAttachments: e.target.checked,
-                            }))
-                          }
-                        />
-                        <span>{t("mux.extractAttachments")}</span>
-                      </label>
-                      <div className="demux-quick-hint" style={{ marginTop: 4 }}>
-                        {t("demux.sidecar.outputTabHint")}
-                      </div>
-                    </>
-                  )}
-
-                  {tab.outputMode === "bluray" && (
-                    <label className="prop-inline">
-                      <input
-                        type="checkbox"
-                        checked={tab.blurayAsIso}
-                        onChange={(e) =>
-                          updateCurrent((prev) => ({ ...prev, blurayAsIso: e.target.checked }))
-                        }
-                      />
-                      <span>{t("mux.blurayIso")}</span>
-                    </label>
-                  )}
-                </div>
-              </div>
-
-              <div className="panel-box">
-                <div className="panel-header">
-                  <span>{t("mux.scratchDagPanel")}</span>
-                </div>
-                <div className="prop-section-body">
-                  <div className="prop-row">
-                    <label className="prop-label">{t("mux.scratchDir")}</label>
-                    <div className="prop-inline">
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        value={tab.scratchDir}
-                        placeholder={
-                          tab.cleanupPolicy === "always_delete"
-                            ? t("mux.systemDefaultPlaceholder")
-                            : t("mux.outputFolderPlaceholder")
-                        }
-                        onChange={(e) =>
-                          updateCurrent((prev) => ({ ...prev, scratchDir: e.target.value }))
-                        }
-                      />
-                      <button className="btn btn-sm" onClick={browseScratchDir}>
-                        <FolderOpen size={13} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="prop-row">
-                    <label className="prop-label">{t("mux.cleanupPolicy")}</label>
-                    <select
-                      value={tab.cleanupPolicy}
-                      onChange={(e) =>
-                        updateCurrent((prev) => ({
-                          ...prev,
-                          cleanupPolicy: e.target.value as CleanupPolicy,
-                        }))
-                      }
-                    >
-                      <option value="delete_on_success_keep_on_error">
-                        {t("mux.cleanup.deleteOnSuccess")}
-                      </option>
-                      <option value="always_delete">{t("mux.cleanup.alwaysDelete")}</option>
-                      <option value="keep_all_intermediates">{t("mux.cleanup.keepAll")}</option>
-                    </select>
-                  </div>
-
-                  <label className="prop-inline">
-                    <input
-                      type="checkbox"
-                      checked={tab.verifyOutput}
-                      onChange={(e) =>
-                        updateCurrent((prev) => ({ ...prev, verifyOutput: e.target.checked }))
-                      }
-                    />
-                    <span>{t("mux.verifyOutput")}</span>
-                  </label>
-
-                  <label className="prop-inline">
-                    <input
-                      type="checkbox"
-                      checked={tab.enableStreamingPipe}
-                      onChange={(e) =>
-                        updateCurrent((prev) => ({
-                          ...prev,
-                          enableStreamingPipe: e.target.checked,
-                          validationReport: null,
-                          dagPlan: null,
-                        }))
-                      }
-                    />
-                    <span>{t("mux.streamingPipeOption")}</span>
-                  </label>
-
-                  <div className="prop-row">
-                    <label className="prop-label">{t("mux.maxCpuNodes")}</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={16}
-                      value={tab.maxParallelCpu}
-                      onChange={(e) =>
-                        updateCurrent((prev) => ({
-                          ...prev,
-                          maxParallelCpu: Math.max(1, Number.parseInt(e.target.value, 10) || 2),
-                        }))
-                      }
-                    />
-                  </div>
-
-                  <div className="prop-row">
-                    <label className="prop-label">{t("mux.maxGpuNodes")}</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={8}
-                      placeholder={t("mux.autoHardwareProber")}
-                      value={tab.maxParallelGpu ?? ""}
-                      onChange={(e) =>
-                        updateCurrent((prev) => ({
-                          ...prev,
-                          maxParallelGpu:
-                            e.target.value === ""
-                              ? null
-                              : Math.max(1, Number.parseInt(e.target.value, 10) || 1),
-                        }))
-                      }
-                    />
-                  </div>
-                </div>
-              </div>
             </div>
           )}
 
@@ -2096,81 +1810,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
             </div>
           )}
         </div>
-
-        {/* Right vertical quick-actions rail */}
-        <aside className="quick-rail" aria-label={t("mux.quickRail.aria")}>
-          <div className="quick-rail-title">{t("mux.quickRail.title")}</div>
-          <button
-            className="quick-rail-btn"
-            disabled={tab.isBusy}
-            onClick={browseSourceFiles}
-            title={t("app.selectSourcesTitle")}
-          >
-            <FilePlus2 size={18} />
-            <span>{t("mux.quickRail.addFile")}</span>
-          </button>
-          <button
-            className="quick-rail-btn"
-            onClick={() => updateCurrent((prev) => ({ ...prev, activeSubTab: "presets" }))}
-            title={t("mux.subtab.presets")}
-          >
-            <Sliders size={18} />
-            <span>{t("mux.quickRail.preset")}</span>
-          </button>
-          <button
-            className="quick-rail-btn"
-            disabled={!tab.sources[0] || tab.isBusy}
-            onClick={async () => {
-              const src = tab.sources[0];
-              if (!src) return;
-              const res = await onDetectCrop(src.path);
-              if (res) {
-                onNotify(
-                  "success",
-                  t("mux.quickRail.cropResult", {
-                    w: res.active_width,
-                    h: res.active_height,
-                    t: res.crop.top,
-                    b: res.crop.bottom,
-                    l: res.crop.left,
-                    r: res.crop.right,
-                  })
-                );
-              }
-            }}
-            title={t("mux.quickRail.cropTitle")}
-          >
-            <Scan size={18} />
-            <span>{t("mux.quickRail.crop")}</span>
-          </button>
-          <button
-            className="quick-rail-btn"
-            disabled={tab.sources.length === 0 || tab.isBusy}
-            onClick={() => void onValidateTab(tab.id)}
-            title={t("menu.preflightValidation")}
-          >
-            <CheckCircle2 size={18} />
-            <span>{t("mux.quickRail.validate")}</span>
-          </button>
-          <button
-            className="quick-rail-btn"
-            disabled={tab.sources.length === 0 || tab.isBusy}
-            onClick={() => void onPlanTab(tab.id)}
-            title={t("menu.dagPreview")}
-          >
-            <GitBranch size={18} />
-            <span>{t("mux.quickRail.dag")}</span>
-          </button>
-          <button
-            className="quick-rail-btn"
-            disabled={tab.isBusy}
-            onClick={resetTab}
-            title={t("mux.quickRail.resetTitle")}
-          >
-            <RotateCcw size={18} />
-            <span>{t("mux.quickRail.reset")}</span>
-          </button>
-        </aside>
       </div>
 
       {/* Bottom destination bar + execution buttons */}
@@ -2224,10 +1863,6 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
 
         <div className="actions-row">
           <div className="actions-row-center">
-            <button className="btn" disabled={tab.isBusy} onClick={browseSourceFiles}>
-              <FilePlus2 size={14} />
-              <span>{t("mux.dropHintAction")}</span>
-            </button>
             <button
               className="btn"
               disabled={tab.sources.length === 0 || tab.isBusy}
@@ -2236,22 +1871,131 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
               <GitBranch size={14} />
               <span>{t("mux.verifyAndDag")}</span>
             </button>
+
+            <div className="bottom-parallel-controls">
+              {(() => {
+                const maxCpu = getMaxCpuParallelism(hardware);
+                const maxGpu = getMaxGpuParallelism(hardware);
+                const recGpu = Math.max(1, hardware?.recommended_max_gpu_jobs ?? 1);
+                return (
+                  <>
+                    <label
+                      className="bottom-parallel-field"
+                      title={t("mux.maxCpuNodesHint", {
+                        max: maxCpu,
+                        recommended: recommendedCpuParallelism(hardware),
+                      })}
+                    >
+                      <span>{t("mux.cpuNodesShort")}</span>
+                      <input
+                        type="number"
+                        className="bottom-parallel-input mono"
+                        min={1}
+                        max={maxCpu}
+                        value={Math.min(Math.max(1, tab.maxParallelCpu), maxCpu)}
+                        onChange={(e) => {
+                          const raw = Number.parseInt(e.target.value, 10);
+                          const next = Number.isFinite(raw)
+                            ? Math.max(1, Math.min(maxCpu, raw))
+                            : recommendedCpuParallelism(hardware);
+                          updateCurrent((prev) => ({
+                            ...prev,
+                            maxParallelCpu: next,
+                            parallelCpuCustom: true,
+                          }));
+                        }}
+                      />
+                    </label>
+                    <label
+                      className="bottom-parallel-field"
+                      title={
+                        maxGpu > 0
+                          ? t("mux.maxGpuNodesHint", { max: maxGpu, recommended: recGpu })
+                          : t("settings.parallel.noGpuDesc")
+                      }
+                    >
+                      <span>{t("mux.gpuNodesShort")}</span>
+                      <input
+                        type="number"
+                        className="bottom-parallel-input mono"
+                        min={1}
+                        max={Math.max(1, maxGpu)}
+                        disabled={maxGpu === 0}
+                        placeholder={maxGpu === 0 ? "0" : t("common.auto")}
+                        value={maxGpu === 0 ? "" : (tab.maxParallelGpu ?? "")}
+                        onChange={(e) =>
+                          updateCurrent((prev) => ({
+                            ...prev,
+                            parallelGpuCustom: true,
+                            maxParallelGpu:
+                              e.target.value === ""
+                                ? null
+                                : Math.max(
+                                    1,
+                                    Math.min(maxGpu, Number.parseInt(e.target.value, 10) || 1)
+                                  ),
+                          }))
+                        }
+                      />
+                    </label>
+                  </>
+                );
+              })()}
+            </div>
           </div>
 
-          {tab.outputMode === "demux" && (
-            <div className="demux-quick-options">
-              <label title={t("mux.demuxCreateFolderTooltip")}>
-                <input
-                  type="checkbox"
-                  checked={tab.demuxCreateFolder}
-                  onChange={(e) => handleToggleDemuxCreateFolder(e.target.checked)}
-                />
-                <span>{t("mux.demuxCreateFolderShort")}</span>
-              </label>
-            </div>
-          )}
-
           <div className="actions-row-center">
+            {inPlaceEval?.eligible && (
+              <button
+                type="button"
+                className="btn btn-emerald"
+                disabled={tab.isBusy}
+                onClick={() => setInPlaceModalOpen(true)}
+                title={t("mux.applyInPlaceTooltip")}
+              >
+                <Zap size={14} />
+                <span>{t("mux.applyInPlace")}</span>
+              </button>
+            )}
+            {tab.outputMode === "demux" && (
+              <div className="bottom-inline-mode-options">
+                <label title={t("mux.demuxCreateFolderTooltip")}>
+                  <input
+                    type="checkbox"
+                    checked={tab.demuxCreateFolder}
+                    onChange={(e) => handleToggleDemuxCreateFolder(e.target.checked)}
+                  />
+                  <span>{t("mux.demuxCreateFolderShort")}</span>
+                </label>
+                <label className="bottom-parallel-field" title={t("mux.demuxPrefix")}>
+                  <span>{t("mux.demuxPrefixShort")}</span>
+                  <input
+                    type="text"
+                    className="bottom-inline-prefix-input"
+                    value={tab.demuxPrefix}
+                    placeholder={t("mux.firstInputNamePlaceholder")}
+                    onChange={(e) =>
+                      updateCurrent((prev) => ({ ...prev, demuxPrefix: e.target.value }))
+                    }
+                  />
+                </label>
+              </div>
+            )}
+
+            {tab.outputMode === "bluray" && (
+              <div className="bottom-inline-mode-options">
+                <label title={t("mux.blurayIso")}>
+                  <input
+                    type="checkbox"
+                    checked={tab.blurayAsIso}
+                    onChange={(e) =>
+                      updateCurrent((prev) => ({ ...prev, blurayAsIso: e.target.checked }))
+                    }
+                  />
+                  <span>{t("mux.blurayIsoShort")}</span>
+                </label>
+              </div>
+            )}
             <button
               className="btn btn-primary"
               disabled={tab.sources.length === 0 || tab.isBusy}
@@ -2280,6 +2024,38 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
           <div className="drop-overlay-title">{t("mux.dropOverlayTitle")}</div>
           <div style={{ color: "var(--text-secondary)" }}>{t("mux.dropOverlaySub")}</div>
         </div>
+      )}
+
+      {inPlaceModalOpen && inPlaceEval && inPlaceEval.targetSource && (
+        <InPlacePatchModal
+          evaluation={inPlaceEval}
+          onApplyPatch={(spec) => onPatchInPlace(tab.id, spec)}
+          onClose={() => setInPlaceModalOpen(false)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {autoNamerModalOpen && (
+        <AutoNamerModal
+          initialConfig={autoNamerConfig}
+          tracks={tab.tracks}
+          onApplyToTab={(cfg) => {
+            const result = applyAutoNamerToRows(tab.tracks, cfg);
+            if (result.renamedCount === 0) {
+              onNotify("info", t("mux.autoNameNoChanges"));
+              return;
+            }
+            updateCurrent((prev) => ({
+              ...prev,
+              tracks: result.rows,
+              validationReport: null,
+              dagPlan: null,
+            }));
+            onNotify("success", t("mux.autoNameApplied", { count: result.renamedCount }));
+          }}
+          onSaveDefault={(cfg) => onSaveAutoNamerConfig(cfg)}
+          onClose={() => setAutoNamerModalOpen(false)}
+        />
       )}
     </div>
   );

@@ -77,6 +77,12 @@ impl JobValidator {
                 .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
                 .is_some_and(|t| t.kind == TrackKind::Chapters)
         });
+        let has_explicit_attachment_op = spec.track_ops.iter().any(|op| {
+            graphs
+                .get(op.source_input_index)
+                .and_then(|g| g.tracks.iter().find(|t| t.index == op.source_track_index))
+                .is_some_and(|t| t.kind == TrackKind::Attachment)
+        });
         let mp4_decision = crate::planner::resolve_mp4_muxer_decision(spec, graphs);
         let mp4_uses_mp4box = mp4_decision.use_mp4box;
 
@@ -154,7 +160,9 @@ impl JobValidator {
                 if let Some(g0) = graphs.first() {
                     if matches!(g0.container, ContainerFormat::Matroska | ContainerFormat::WebM)
                         && ((*extract_chapters && !has_explicit_chapter_op && !g0.chapters.is_empty())
-                            || (*extract_attachments && g0.attachments_count > 0))
+                            || (*extract_attachments
+                                && !has_explicit_attachment_op
+                                && g0.attachments_count > 0))
                     {
                         required_tools.insert(ToolKind::MkvExtract);
                         has_effective_demux_extras = true;
@@ -425,6 +433,24 @@ impl JobValidator {
                     }
                 }
             }
+            JobOutputMode::PatchMkvInPlace { target_path, .. } => {
+                required_tools.insert(ToolKind::MkvPropEdit);
+                let is_mkv = target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(ext.to_ascii_lowercase().as_str(), "mkv" | "mka" | "mks" | "webm")
+                    });
+                if !is_mkv {
+                    push_issue(
+                        &mut issues,
+                        IssueSeverity::Error,
+                        "PATCH_UNSUPPORTED_CONTAINER",
+                        "In-place header patching is only supported for Matroska (.mkv/.mka/.mks) and WebM (.webm) files.",
+                        None,
+                    );
+                }
+            }
         }
 
         let mut active_ops = 0usize;
@@ -502,6 +528,78 @@ impl JobValidator {
                             } else if graph.container.is_container() {
                                 required_tools.insert(ToolKind::Ffmpeg);
                             }
+                        }
+                    } else if track.kind == TrackKind::Attachment {
+                        let is_cover_art = matches!(
+                            &track.details,
+                            TrackDetails::Attachment(a) if a.is_cover_art
+                        );
+                        match &spec.output {
+                            JobOutputMode::Demux { .. } => {
+                                if matches!(
+                                    graph.container,
+                                    ContainerFormat::Matroska | ContainerFormat::WebM
+                                ) {
+                                    required_tools.insert(ToolKind::MkvExtract);
+                                } else if graph.container.is_container() {
+                                    required_tools.insert(ToolKind::Ffmpeg);
+                                }
+                            }
+                            JobOutputMode::Mux {
+                                target_container: ContainerFormat::Matroska | ContainerFormat::WebM,
+                                ..
+                            } => {
+                                if !matches!(
+                                    graph.container,
+                                    ContainerFormat::Matroska | ContainerFormat::WebM
+                                ) && track.ffprobe_stream_index.is_some()
+                                {
+                                    required_tools.insert(ToolKind::Ffmpeg);
+                                }
+                            }
+                            JobOutputMode::Mux {
+                                target_container: ContainerFormat::Mp4 | ContainerFormat::Mov,
+                                ..
+                            } => {
+                                if !is_cover_art {
+                                    push_issue(
+                                        &mut issues,
+                                        IssueSeverity::Info,
+                                        "MP4_ATTACHMENT_UNSUPPORTED",
+                                        format!(
+                                            "Attachment #{} ({}) is not cover art and will be skipped for MP4/MOV output.",
+                                            track.index,
+                                            track.title.as_deref().unwrap_or(&track.codec_name)
+                                        ),
+                                        Some("Use Matroska (.mkv) to embed non-image attachments such as fonts."),
+                                    );
+                                } else if matches!(
+                                    graph.container,
+                                    ContainerFormat::Matroska | ContainerFormat::WebM
+                                ) {
+                                    required_tools.insert(ToolKind::MkvExtract);
+                                } else if mp4_uses_mp4box && track.ffprobe_stream_index.is_some() {
+                                    required_tools.insert(ToolKind::Ffmpeg);
+                                }
+                            }
+                            JobOutputMode::Mux {
+                                target_container: ContainerFormat::MpegTs | ContainerFormat::M2ts,
+                                ..
+                            }
+                            | JobOutputMode::Bluray { .. } => {
+                                push_issue(
+                                    &mut issues,
+                                    IssueSeverity::Info,
+                                    "TS_ATTACHMENT_UNSUPPORTED",
+                                    format!(
+                                        "Attachment #{} ({}) cannot be embedded in MPEG-TS/M2TS/Blu-ray; it will be skipped.",
+                                        track.index,
+                                        track.title.as_deref().unwrap_or(&track.codec_name)
+                                    ),
+                                    Some("Use Matroska (.mkv) or MP4 (.mp4) to preserve cover art."),
+                                );
+                            }
+                            _ => {}
                         }
                     } else if matches!(spec.output, JobOutputMode::Demux { .. })
                         && graph.container.is_container()
@@ -952,6 +1050,7 @@ impl JobValidator {
             JobOutputMode::Mux { output_path, .. } => output_path.as_path(),
             JobOutputMode::Bluray { output_path, .. } => output_path.as_path(),
             JobOutputMode::Demux { output_dir, .. } => output_dir.as_path(),
+            JobOutputMode::PatchMkvInPlace { target_path, .. } => target_path.as_path(),
         };
 
         if let Ok(free_out) = free_disk_space_bytes(output_target_path) {
@@ -1205,7 +1304,7 @@ fn validate_copy_compatibility(
                 );
             }
         }
-        JobOutputMode::Demux { .. } => {}
+        JobOutputMode::Demux { .. } | JobOutputMode::PatchMkvInPlace { .. } => {}
     }
 }
 
@@ -2334,6 +2433,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -2369,6 +2469,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -2393,6 +2494,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {
@@ -2442,6 +2544,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2454,6 +2557,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2466,6 +2570,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2519,6 +2624,7 @@ mod tests {
                     override_title: None,
                     set_default: Some(true),
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2537,6 +2643,7 @@ mod tests {
                     override_title: Some("Italian E-AC3".into()),
                     set_default: Some(true),
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2583,6 +2690,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -2637,6 +2745,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2649,6 +2758,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -2769,6 +2879,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -2852,6 +2963,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -2880,6 +2992,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -2918,6 +3031,7 @@ mod tests {
             title: None,
             is_default: true,
             is_forced: false,
+            flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
             delay_ms: 0,
             bitrate_bps: None,
             details: TrackDetails::Audio(nexusmuxer_protocol::AudioTrackDetails {
@@ -3071,6 +3185,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -3203,6 +3318,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -3215,6 +3331,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -3365,6 +3482,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -3412,6 +3530,7 @@ mod tests {
                 override_title: None,
                 set_default: None,
                 set_forced: None,
+                set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                 delay_ms_override: None,
                 frame_rate_override: None,
                 demux_filename_override: None,
@@ -3478,6 +3597,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -3644,6 +3764,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -3728,6 +3849,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,
@@ -3767,6 +3889,7 @@ mod tests {
                     override_title: None,
                     set_default: None,
                     set_forced: None,
+                    set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
                     delay_ms_override: None,
                     frame_rate_override: None,
                     demux_filename_override: None,

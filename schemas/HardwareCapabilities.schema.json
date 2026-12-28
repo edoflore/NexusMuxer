@@ -25,6 +25,13 @@
       "default": false,
       "type": "boolean"
     },
+    "cpu_logical_cores": {
+      "description": "Number of logical CPU threads detected on the host machine.",
+      "default": 0,
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
     "cuda_available": {
       "type": "boolean"
     },
@@ -74,6 +81,13 @@
         "string",
         "null"
       ]
+    },
+    "max_supported_gpu_jobs": {
+      "description": "Hardware-derived maximum concurrent GPU jobs supported across detected GPUs (accounting for driver session limits, media engines, and VRAM).",
+      "default": 0,
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
     },
     "nvdec_available": {
       "type": "boolean"

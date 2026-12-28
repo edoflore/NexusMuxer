@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Scan, ShieldAlert } from "lucide-react";
+import { ChevronDown, ChevronRight, RotateCcw, Scan, ShieldAlert } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import { ClampedNumberInput } from "./ClampedNumberInput";
-import { ThemedCombobox, type ComboboxOption } from "./ThemedCombobox";
+import { ThemedCombobox } from "./ThemedCombobox";
+import { BCP47_LANGUAGE_OPTIONS } from "../utils/autoNamer";
 import {
   toAdvancedHdrPair,
   type AutoCropResult,
+  type ContainerFormat,
   type DemuxSidecarRowState,
   type DvConvertTargetProfile,
   type DvFelAnalysis,
@@ -15,6 +17,7 @@ import {
   type HardwareCapabilities,
   type Hdr10PlusPeakSource,
   type Hdr10PlusProcessingMode,
+  type Mp4DvMuxerMode,
   type NormalizedTrackAction,
   type NormalizedTrackOperation,
   type Rational,
@@ -30,6 +33,7 @@ import {
 import {
   clampQualityToRange,
   formatBitrate,
+  formatBytes,
   formatDurationMs,
   formatDvProfile,
   formatRational,
@@ -57,21 +61,13 @@ import {
   normalizeOcrLanguageCode,
 } from "../utils/ocrLanguages";
 
-const ISO_LANGUAGE_OPTIONS: readonly ComboboxOption[] = [
-  { value: "ita", label: "Italian" },
-  { value: "eng", label: "English" },
-  { value: "spa", label: "Spanish" },
-  { value: "fra", label: "French" },
-  { value: "por", label: "Portuguese" },
-  { value: "zho", label: "Chinese" },
-  { value: "deu", label: "German" },
-  { value: "rus", label: "Russian" },
-  { value: "jpn", label: "Japanese" },
-  { value: "und", label: "Undetermined" },
-];
-
 interface TrackPropertiesPanelProps {
   outputMode: "mux" | "demux" | "bluray";
+  targetContainer: ContainerFormat;
+  mp4DvMuxer: Mp4DvMuxerMode;
+  mp4Faststart: boolean;
+  onChangeMp4DvMuxer: (mode: Mp4DvMuxerMode) => void;
+  onChangeMp4Faststart: (enabled: boolean) => void;
   selectedRow: TrackRowState | null;
   selectedSidecar: { parentRow: TrackRowState; sidecar: DemuxSidecarRowState } | null;
   sources: SourceEntry[];
@@ -222,6 +218,11 @@ function formatChapterTimestamp(ms: number): string {
 
 export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.memo(({
   outputMode,
+  targetContainer,
+  mp4DvMuxer,
+  mp4Faststart,
+  onChangeMp4DvMuxer,
+  onChangeMp4Faststart,
   selectedRow,
   selectedSidecar,
   sources,
@@ -234,8 +235,10 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
   const { t, localeMeta, formatTrackKind } = useI18n();
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     general: true,
+    flags: true,
     timing: true,
     hdr: true,
+    mp4_output: true,
     video_enc: true,
     audio_enc: true,
     sub_ocr: true,
@@ -366,16 +369,50 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
     updateOperation({ action: nextAction });
   };
 
-  const triBoolValue = (v: boolean | null | undefined): string => {
-    if (v === true) return "yes";
-    if (v === false) return "no";
-    return "default";
+  const cycleTriBool = (current: boolean | null | undefined, orig: boolean): boolean | null => {
+    if (current == null) return !orig;
+    if (current === !orig) return orig;
+    return null;
   };
 
-  const parseTriBool = (v: string): boolean | null => {
-    if (v === "yes") return true;
-    if (v === "no") return false;
-    return null;
+  const renderFlagChip = (
+    key: string,
+    label: string,
+    orig: boolean,
+    overrideVal: boolean | null | undefined,
+    onCycle: (next: boolean | null) => void
+  ) => {
+    const stateClass =
+      overrideVal === true
+        ? "is-yes"
+        : overrideVal === false
+          ? "is-no"
+          : orig
+            ? "is-orig-on"
+            : "";
+    const stateText =
+      overrideVal === true
+        ? t("common.yes")
+        : overrideVal === false
+          ? t("common.no")
+          : orig
+            ? `${t("common.yes")}*`
+            : `${t("common.no")}*`;
+    return (
+      <button
+        key={key}
+        type="button"
+        className={`flag-chip ${stateClass}`}
+        onClick={() => onCycle(cycleTriBool(overrideVal, orig))}
+        title={t("prop.flag.cycleTooltip", {
+          label,
+          orig: orig ? t("common.yes") : t("common.no"),
+        })}
+      >
+        <span className="flag-chip-label">{label}</span>
+        <span className="flag-chip-state">{stateText}</span>
+      </button>
+    );
   };
 
   const fpsSelectValue = (() => {
@@ -483,67 +520,35 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                 </select>
               </div>
 
-              <div className="prop-row">
-                <label className="prop-label">{t("prop.trackName")}</label>
-                <input
-                  type="text"
-                  value={operation.override_title ?? ""}
-                  placeholder={track.title ?? t("prop.originalPlaceholder")}
-                  onChange={(e) =>
-                    updateOperation({
-                      override_title: e.target.value ? e.target.value : null,
-                    })
-                  }
-                />
-              </div>
-
-              <div className="prop-row">
-                <label className="prop-label">{t("prop.languageIso")}</label>
-                <ThemedCombobox
-                  value={operation.override_language ?? ""}
-                  placeholder={track.language ?? t("prop.noChangePlaceholder")}
-                  clearLabel={track.language ?? t("prop.noChangePlaceholder")}
-                  options={ISO_LANGUAGE_OPTIONS}
-                  onChange={(next) =>
-                    updateOperation({
-                      override_language: next.trim() ? next : null,
-                    })
-                  }
-                />
-              </div>
-
-              {track.kind !== "chapters" && (
+              {track.kind !== "attachment" && (
                 <>
                   <div className="prop-row">
-                    <label className="prop-label">{t("prop.defaultTrack")}</label>
-                    <select
-                      value={triBoolValue(operation.set_default)}
-                      onChange={(e) => updateOperation({ set_default: parseTriBool(e.target.value) })}
-                    >
-                      <option value="default">
-                        {t("prop.originalBool", {
-                          val: track.is_default ? t("common.yes") : t("common.no"),
-                        })}
-                      </option>
-                      <option value="yes">{t("common.yes")}</option>
-                      <option value="no">{t("common.no")}</option>
-                    </select>
+                    <label className="prop-label">{t("prop.trackName")}</label>
+                    <input
+                      type="text"
+                      value={operation.override_title ?? ""}
+                      placeholder={track.title ?? t("prop.originalPlaceholder")}
+                      onChange={(e) =>
+                        updateOperation({
+                          override_title: e.target.value ? e.target.value : null,
+                        })
+                      }
+                    />
                   </div>
 
                   <div className="prop-row">
-                    <label className="prop-label">{t("prop.forcedTrack")}</label>
-                    <select
-                      value={triBoolValue(operation.set_forced)}
-                      onChange={(e) => updateOperation({ set_forced: parseTriBool(e.target.value) })}
-                    >
-                      <option value="default">
-                        {t("prop.originalBool", {
-                          val: track.is_forced ? t("common.yes") : t("common.no"),
-                        })}
-                      </option>
-                      <option value="yes">{t("common.yes")}</option>
-                      <option value="no">{t("common.no")}</option>
-                    </select>
+                    <label className="prop-label">{t("prop.languageBcp47")}</label>
+                    <ThemedCombobox
+                      value={operation.override_language ?? ""}
+                      placeholder={track.language ?? t("prop.noChangePlaceholder")}
+                      clearLabel={track.language ?? t("prop.noChangePlaceholder")}
+                      options={BCP47_LANGUAGE_OPTIONS}
+                      onChange={(next) =>
+                        updateOperation({
+                          override_language: next.trim() ? next : null,
+                        })
+                      }
+                    />
                   </div>
                 </>
               )}
@@ -565,7 +570,115 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
           )}
         </div>
 
+        {/* Section 1b: RFC 9559 Matroska v4 Track Flags */}
+        {track.kind !== "chapters" && track.kind !== "attachment" && (() => {
+          const sf = operation.set_flags ?? {};
+          const hasAnyFlagOverride =
+            operation.set_default != null ||
+            operation.set_forced != null ||
+            sf.commentary != null ||
+            sf.hearing_impaired != null ||
+            sf.visual_impaired != null ||
+            sf.text_descriptions != null ||
+            sf.original != null ||
+            sf.enabled != null;
+
+          const patchRfcFlag = (
+            field: keyof NonNullable<NormalizedTrackOperation["set_flags"]>,
+            next: boolean | null
+          ) => {
+            const nextFlags = { ...(operation.set_flags ?? {}) };
+            if (next === null) {
+              delete nextFlags[field];
+            } else {
+              nextFlags[field] = next;
+            }
+            updateOperation({ set_flags: nextFlags });
+          };
+
+          return (
+            <div className="prop-section">
+              <button className="prop-section-toggle" onClick={() => toggle("flags")}>
+                {openSections.flags ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span>{t("prop.section.flags")}</span>
+                {hasAnyFlagOverride && (
+                  <span
+                    className="flag-reset-link"
+                    title={t("prop.flag.resetTooltip")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateOperation({
+                        set_default: null,
+                        set_forced: null,
+                        set_flags: {},
+                      });
+                    }}
+                  >
+                    <RotateCcw size={11} />
+                  </span>
+                )}
+              </button>
+              {openSections.flags && (
+                <div className="prop-section-body">
+                  <div className="flags-grid">
+                    {renderFlagChip("default", t("prop.flag.default"), track.is_default, operation.set_default, (n) =>
+                      updateOperation({ set_default: n })
+                    )}
+                    {renderFlagChip("forced", t("prop.flag.forced"), track.is_forced, operation.set_forced, (n) =>
+                      updateOperation({ set_forced: n })
+                    )}
+                    {renderFlagChip(
+                      "commentary",
+                      t("prop.flag.commentary"),
+                      Boolean(track.flags?.commentary),
+                      sf.commentary,
+                      (n) => patchRfcFlag("commentary", n)
+                    )}
+                    {renderFlagChip(
+                      "hearing_impaired",
+                      t("prop.flag.hearingImpaired"),
+                      Boolean(track.flags?.hearing_impaired),
+                      sf.hearing_impaired,
+                      (n) => patchRfcFlag("hearing_impaired", n)
+                    )}
+                    {renderFlagChip(
+                      "visual_impaired",
+                      t("prop.flag.visualImpaired"),
+                      Boolean(track.flags?.visual_impaired),
+                      sf.visual_impaired,
+                      (n) => patchRfcFlag("visual_impaired", n)
+                    )}
+                    {renderFlagChip(
+                      "text_descriptions",
+                      t("prop.flag.textDescriptions"),
+                      Boolean(track.flags?.text_descriptions),
+                      sf.text_descriptions,
+                      (n) => patchRfcFlag("text_descriptions", n)
+                    )}
+                    {renderFlagChip(
+                      "original",
+                      t("prop.flag.original"),
+                      Boolean(track.flags?.original),
+                      sf.original,
+                      (n) => patchRfcFlag("original", n)
+                    )}
+                    {renderFlagChip(
+                      "enabled",
+                      t("prop.flag.enabled"),
+                      track.flags?.enabled ?? true,
+                      sf.enabled,
+                      (n) => patchRfcFlag("enabled", n)
+                    )}
+                  </div>
+                  <div className="flag-grid-hint">{t("prop.flag.legendHint")}</div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Section 2: Timestamps and default duration */}
+        {track.kind !== "attachment" && (
         <div className="prop-section">
           <button className="prop-section-toggle" onClick={() => toggle("timing")}>
             {openSections.timing ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -665,6 +778,79 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
             </div>
           )}
         </div>
+        )}
+
+        {/* Section: MP4 / MOV Output Options (shown contextually on video tracks) */}
+        {outputMode === "mux" &&
+          (targetContainer === "mp4" || targetContainer === "mov") &&
+          track.kind === "video" &&
+          (() => {
+            const hasSourceDv =
+              track.details.type === "video" && Boolean(track.details.hdr.dolby_vision);
+            const videoProducesDv =
+              action.op !== "drop" &&
+              (action.op === "process_hdr"
+                ? (() => {
+                    const pair = toAdvancedHdrPair(action);
+                    if (pair.hdr10_plus.hdr10p_op === "convert_to_dv81") return true;
+                    switch (pair.dolby_vision.dv_op) {
+                      case "convert_profile":
+                      case "bake_dv7_fel_to81":
+                      case "inject_rpu":
+                      case "mux_external_el":
+                        return true;
+                      case "strip":
+                        return false;
+                      default:
+                        return hasSourceDv;
+                    }
+                  })()
+                : action.op === "transcode_video"
+                  ? action.hdr_mode === "preserve_dynamic_hdr" &&
+                    action.codec === "hevc" &&
+                    hasSourceDv
+                  : hasSourceDv);
+            return (
+              <div className="prop-section">
+                <button className="prop-section-toggle" onClick={() => toggle("mp4_output")}>
+                  {openSections.mp4_output ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>
+                    {targetContainer === "mp4"
+                      ? t("prop.section.mp4Output")
+                      : t("prop.section.movOutput")}
+                  </span>
+                </button>
+                {openSections.mp4_output && (
+                  <div className="prop-section-body">
+                    {targetContainer === "mp4" && videoProducesDv && (
+                      <div className="prop-row" title={t("mux.mp4DvMuxerTooltip")}>
+                        <label className="prop-label">{t("mux.mp4DvMuxer")}</label>
+                        <select
+                          value={mp4DvMuxer}
+                          onChange={(e) =>
+                            onChangeMp4DvMuxer(e.target.value as Mp4DvMuxerMode)
+                          }
+                        >
+                          <option value="mp4_box">{t("mux.mp4DvMuxer.mp4Box")}</option>
+                          <option value="ffmpeg_fast_remux">
+                            {t("mux.mp4DvMuxer.ffmpegFastRemux")}
+                          </option>
+                        </select>
+                      </div>
+                    )}
+                    <label className="prop-inline" title={t("mux.mp4FaststartTooltip")}>
+                      <input
+                        type="checkbox"
+                        checked={mp4Faststart}
+                        onChange={(e) => onChangeMp4Faststart(e.target.checked)}
+                      />
+                      <span>{t("mux.mp4Faststart")}</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
         {/* Section 3: Advanced DV & HDR options (composable Dolby Vision + HDR10+) */}
         {action.op === "process_hdr" && (() => {
@@ -2552,6 +2738,41 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                     <span className="mono">{track.details.format}</span>
                     <span className="prop-label">{t("prop.type")}</span>
                     <span>{t("chapters.countBadge", { count: track.details.count })}</span>
+                  </>
+                )}
+
+                {track.details.type === "attachment" && (
+                  <>
+                    <span className="prop-label">{t("mux.col.fileName")}</span>
+                    <span className="mono">{track.details.file_name}</span>
+                    <span className="prop-label">{t("prop.type")}</span>
+                    <span>
+                      {track.details.is_cover_art
+                        ? t("trackKind.coverArt")
+                        : t("trackKind.attachment")}
+                    </span>
+                    <span className="prop-label">MIME:</span>
+                    <span className="mono">{track.details.mime_type ?? "-"}</span>
+                    {track.details.size_bytes != null && (
+                      <>
+                        <span className="prop-label">{t("info.size")}</span>
+                        <span className="mono">{formatBytes(track.details.size_bytes)}</span>
+                      </>
+                    )}
+                    {track.details.width != null && track.details.height != null && (
+                      <>
+                        <span className="prop-label">{t("prop.resolution")}</span>
+                        <span className="mono">
+                          {track.details.width}×{track.details.height}
+                        </span>
+                      </>
+                    )}
+                    {track.details.description && (
+                      <>
+                        <span className="prop-label">{t("presetEditor.description")}</span>
+                        <span>{track.details.description}</span>
+                      </>
+                    )}
                   </>
                 )}
               </div>

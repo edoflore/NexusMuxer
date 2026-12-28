@@ -388,6 +388,7 @@
         "dolby_vision_rpu",
         "hdr10_plus_json",
         "chapters_file",
+        "attachment_file",
         "unknown"
       ]
     },
@@ -2326,6 +2327,13 @@
           "default": false,
           "type": "boolean"
         },
+        "cpu_logical_cores": {
+          "description": "Number of logical CPU threads detected on the host machine.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
         "cuda_available": {
           "type": "boolean"
         },
@@ -2375,6 +2383,13 @@
             "string",
             "null"
           ]
+        },
+        "max_supported_gpu_jobs": {
+          "description": "Hardware-derived maximum concurrent GPU jobs supported across detected GPUs (accounting for driver session limits, media engines, and VRAM).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
         },
         "nvdec_available": {
           "type": "boolean"
@@ -3221,6 +3236,24 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/MkvHeaderPatchResult"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mkv_headers_patched"
+              ]
+            }
+          }
         }
       ]
     },
@@ -3577,6 +3610,40 @@
               "items": {
                 "$ref": "#/definitions/DemuxSidecarSpec"
               }
+            }
+          }
+        },
+        {
+          "description": "Instant in-place EBML header patch via `mkvpropedit` (zero remux, zero disk rewrite).",
+          "type": "object",
+          "required": [
+            "mode",
+            "target_path"
+          ],
+          "properties": {
+            "clear_segment_title": {
+              "default": false,
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "patch_mkv_in_place"
+              ]
+            },
+            "save_undo_snapshot": {
+              "default": true,
+              "type": "boolean"
+            },
+            "segment_title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_path": {
+              "type": "string"
             }
           }
         }
@@ -4055,6 +4122,55 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/Track"
+          }
+        }
+      }
+    },
+    "MkvHeaderPatchResult": {
+      "description": "Result returned by `patch_mkv_headers` / `revert_mkv_header_patch`.",
+      "type": "object",
+      "required": [
+        "changes_applied",
+        "command_preview",
+        "elapsed_ms",
+        "target_path",
+        "updated_graph"
+      ],
+      "properties": {
+        "changes_applied": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "command_preview": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "undo_snapshot_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_graph": {
+          "$ref": "#/definitions/MediaGraph"
+        },
+        "warnings": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       }
@@ -4737,6 +4853,21 @@
           ],
           "format": "uint32",
           "minimum": 0.0
+        },
+        "flags": {
+          "default": {
+            "commentary": false,
+            "hearing_impaired": false,
+            "visual_impaired": false,
+            "text_descriptions": false,
+            "original": false,
+            "enabled": true
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsRfc9559"
+            }
+          ]
         },
         "index": {
           "description": "Normalized internal NexusMuxer index (0-based).",
@@ -5459,8 +5590,146 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "file_name",
+            "is_cover_art",
+            "type"
+          ],
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "height": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "is_cover_art": {
+              "type": "boolean"
+            },
+            "mime_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "attachment"
+              ]
+            },
+            "width": {
+              "default": null,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
         }
       ]
+    },
+    "TrackFlagsOverride": {
+      "description": "Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.",
+      "type": "object",
+      "properties": {
+        "commentary": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hearing_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "original": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text_descriptions": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "visual_impaired": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "TrackFlagsRfc9559": {
+      "description": "Matroska v4 / RFC 9559 accessibility and track flags.",
+      "type": "object",
+      "properties": {
+        "commentary": {
+          "default": false,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "hearing_impaired": {
+          "default": false,
+          "type": "boolean"
+        },
+        "original": {
+          "default": false,
+          "type": "boolean"
+        },
+        "text_descriptions": {
+          "default": false,
+          "type": "boolean"
+        },
+        "visual_impaired": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
     },
     "TrackKind": {
       "type": "string",
@@ -5468,7 +5737,8 @@
         "video",
         "audio",
         "subtitle",
-        "chapters"
+        "chapters",
+        "attachment"
       ]
     },
     "TrackOperation": {
@@ -5523,6 +5793,21 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "set_flags": {
+          "default": {
+            "commentary": null,
+            "hearing_impaired": null,
+            "visual_impaired": null,
+            "text_descriptions": null,
+            "original": null,
+            "enabled": null
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackFlagsOverride"
+            }
           ]
         },
         "set_forced": {

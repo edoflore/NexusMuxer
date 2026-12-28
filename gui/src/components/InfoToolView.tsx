@@ -105,7 +105,11 @@ function formatFallbackTrackText(tr: Track, graph?: MediaGraph): string {
         ? "Audio"
         : tr.details.type === "chapters"
           ? "Menu"
-          : "Text";
+          : tr.details.type === "attachment"
+            ? tr.details.is_cover_art
+              ? "Cover Art"
+              : "Attachment"
+            : "Text";
   lines.push(header);
   if (tr.container_track_id != null) {
     lines.push(`${padMiKey("ID")}: ${tr.container_track_id}`);
@@ -155,6 +159,20 @@ function formatFallbackTrackText(tr: Track, graph?: MediaGraph): string {
         lines.push(`${padMiKey(ts)}: ${ch.language ? `${ch.language}:` : ""}${ch.title}`);
       }
     }
+  } else if (tr.details.type === "attachment") {
+    lines.push(`${padMiKey("File name")}: ${tr.details.file_name}`);
+    if (tr.details.mime_type) {
+      lines.push(`${padMiKey("MIME type")}: ${tr.details.mime_type}`);
+    }
+    if (tr.details.size_bytes != null) {
+      lines.push(`${padMiKey("Size")}: ${tr.details.size_bytes} bytes`);
+    }
+    if (tr.details.width && tr.details.height) {
+      lines.push(`${padMiKey("Dimensions")}: ${tr.details.width}x${tr.details.height}`);
+    }
+    if (tr.details.description) {
+      lines.push(`${padMiKey("Description")}: ${tr.details.description}`);
+    }
   }
   if (tr.language) {
     lines.push(`${padMiKey("Language")}: ${tr.language}`);
@@ -162,7 +180,7 @@ function formatFallbackTrackText(tr: Track, graph?: MediaGraph): string {
   if (tr.title) {
     lines.push(`${padMiKey("Title")}: ${tr.title}`);
   }
-  if (tr.details.type !== "chapters") {
+  if (tr.details.type !== "chapters" && tr.details.type !== "attachment") {
     lines.push(`${padMiKey("Default")}: ${tr.is_default ? "Yes" : "No"}`);
     lines.push(`${padMiKey("Forced")}: ${tr.is_forced ? "Yes" : "No"}`);
   }
@@ -947,14 +965,20 @@ const InfoTabPane = React.memo<InfoTabPaneProps>(({
                             {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                           </td>
                           <td className="mono">{tr.index}</td>
-                          <td>{formatTrackKind(tr.kind)}</td>
+                          <td>
+                            {tr.details.type === "attachment" && tr.details.is_cover_art
+                              ? t("trackKind.coverArt")
+                              : formatTrackKind(tr.kind)}
+                          </td>
                           <td>
                             <div>{tr.codec_name}</div>
                             <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               {tr.codec_id}
                             </div>
                           </td>
-                          <td className="mono">{tr.language ?? "und"}</td>
+                          <td className="mono">
+                            {tr.kind === "attachment" ? "-" : (tr.language ?? "und")}
+                          </td>
                           <td className="mono">{formatBitrate(tr.bitrate_bps)}</td>
                           <td>
                             <div className="badge-row">

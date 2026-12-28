@@ -3,34 +3,92 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Play, Search } from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
-import type { BatchScanResult, PresetInfo } from "../types/ipc";
-import { extractErrorMessage, formatBytes, recommendedCpuParallelism } from "../utils/format";
+import type {
+  BatchScanResult,
+  CleanupPolicy,
+  HardwareCapabilities,
+  PresetInfo,
+  TrackAutoNamerConfig,
+} from "../types/ipc";
+import {
+  extractErrorMessage,
+  formatBytes,
+  getMaxCpuParallelism,
+  getMaxGpuParallelism,
+  recommendedCpuParallelism,
+} from "../utils/format";
 
 interface BatchViewProps {
   presets: PresetInfo[];
-  cleanTempOnFailure: boolean;
+  hardware: HardwareCapabilities | null;
+  cleanupPolicy: CleanupPolicy;
+  scratchDir: string;
+  defaultParallelCpu: number | null;
+  defaultParallelGpu: number | null;
+  autoNamerConfig: Required<TrackAutoNamerConfig>;
   onBatchSubmitted: () => void;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
 export const BatchView: React.FC<BatchViewProps> = ({
   presets,
-  cleanTempOnFailure,
+  hardware,
+  cleanupPolicy,
+  scratchDir,
+  defaultParallelCpu,
+  defaultParallelGpu,
+  autoNamerConfig,
   onBatchSubmitted,
   onNotify,
 }) => {
   const { t, localeMeta, translatePreset } = useI18n();
+  const maxCpuLimit = getMaxCpuParallelism(hardware);
+  const maxGpuLimit = getMaxGpuParallelism(hardware);
   const [inputDir, setInputDir] = useState("");
   const [outputDir, setOutputDir] = useState("");
   const [presetId, setPresetId] = useState(presets[0]?.id ?? "universal_mp4_dv");
   const [recursive, setRecursive] = useState(true);
+  const [autoNameTracks, setAutoNameTracks] = useState(false);
+  const [normalizeBcp47, setNormalizeBcp47] = useState(true);
   const [extensions, setExtensions] = useState("mkv, mp4, mov, ts, m2ts, webm");
   const [languages, setLanguages] = useState(() => localeMeta.defaultMediaLanguages);
   const languagesDirtyRef = useRef(false);
-  const [enablePipe, setEnablePipe] = useState(true);
-  const [maxCpu, setMaxCpu] = useState(() => recommendedCpuParallelism());
+  const [maxCpu, setMaxCpu] = useState(() =>
+    Math.min(maxCpuLimit, defaultParallelCpu ?? recommendedCpuParallelism(hardware))
+  );
+  const [maxGpu, setMaxGpu] = useState<number | null>(() =>
+    defaultParallelGpu != null && maxGpuLimit > 0
+      ? Math.min(maxGpuLimit, defaultParallelGpu)
+      : null
+  );
+  const cpuDirtyRef = useRef(false);
+  const gpuDirtyRef = useRef(false);
   const [scanResult, setScanResult] = useState<BatchScanResult | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!cpuDirtyRef.current) {
+      setMaxCpu(
+        Math.min(maxCpuLimit, defaultParallelCpu ?? recommendedCpuParallelism(hardware))
+      );
+    } else {
+      setMaxCpu((prev) => Math.max(1, Math.min(maxCpuLimit, prev)));
+    }
+  }, [hardware, defaultParallelCpu, maxCpuLimit]);
+
+  useEffect(() => {
+    if (!gpuDirtyRef.current) {
+      setMaxGpu(
+        defaultParallelGpu != null && maxGpuLimit > 0
+          ? Math.min(maxGpuLimit, defaultParallelGpu)
+          : null
+      );
+    } else if (maxGpuLimit === 0) {
+      setMaxGpu(null);
+    } else {
+      setMaxGpu((prev) => (prev == null ? null : Math.max(1, Math.min(maxGpuLimit, prev))));
+    }
+  }, [defaultParallelGpu, maxGpuLimit]);
 
   useEffect(() => {
     if (!languagesDirtyRef.current) {
@@ -104,11 +162,13 @@ export const BatchView: React.FC<BatchViewProps> = ({
         recursive,
         extensions: parsedExts(),
         preferred_languages: parsedLangs(),
-        cleanup_policy: cleanTempOnFailure
-          ? "always_delete"
-          : "delete_on_success_keep_on_error",
-        enable_streaming_pipe: enablePipe,
+        scratch_dir: scratchDir.trim() ? scratchDir.trim() : null,
+        cleanup_policy: cleanupPolicy,
+        enable_streaming_pipe: true,
         max_parallel_cpu: maxCpu,
+        max_parallel_gpu: maxGpu,
+        auto_name_tracks: autoNameTracks ? autoNamerConfig : null,
+        normalize_bcp47: normalizeBcp47,
       });
       onNotify(
         "success",
@@ -220,22 +280,73 @@ export const BatchView: React.FC<BatchViewProps> = ({
                 <label className="prop-inline">
                   <input
                     type="checkbox"
-                    checked={enablePipe}
-                    onChange={(e) => setEnablePipe(e.target.checked)}
+                    checked={autoNameTracks}
+                    onChange={(e) => setAutoNameTracks(e.target.checked)}
                   />
-                  <span>{t("mux.streamingPipeBadge")}</span>
+                  <span>{t("batch.autoNameTracks")}</span>
                 </label>
                 <label className="prop-inline">
+                  <input
+                    type="checkbox"
+                    checked={normalizeBcp47}
+                    onChange={(e) => setNormalizeBcp47(e.target.checked)}
+                  />
+                  <span>{t("batch.normalizeBcp47")}</span>
+                </label>
+                <label
+                  className="prop-inline"
+                  title={t("mux.maxCpuNodesHint", {
+                    max: maxCpuLimit,
+                    recommended: recommendedCpuParallelism(hardware),
+                  })}
+                >
                   <span>CPU/IO:</span>
                   <input
                     type="number"
                     min={1}
-                    max={16}
+                    max={maxCpuLimit}
                     style={{ width: 55 }}
                     value={maxCpu}
-                    onChange={(e) =>
-                      setMaxCpu(Math.max(1, Number.parseInt(e.target.value, 10) || 2))
-                    }
+                    onChange={(e) => {
+                      cpuDirtyRef.current = true;
+                      const parsed = Number.parseInt(e.target.value, 10);
+                      setMaxCpu(
+                        Number.isFinite(parsed)
+                          ? Math.max(1, Math.min(maxCpuLimit, parsed))
+                          : recommendedCpuParallelism(hardware)
+                      );
+                    }}
+                  />
+                </label>
+                <label
+                  className="prop-inline"
+                  title={
+                    maxGpuLimit > 0
+                      ? t("mux.maxGpuNodesHint", {
+                          max: maxGpuLimit,
+                          recommended: Math.max(1, hardware?.recommended_max_gpu_jobs ?? 1),
+                        })
+                      : t("settings.parallel.noGpuDesc")
+                  }
+                >
+                  <span>GPU:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={Math.max(1, maxGpuLimit)}
+                    disabled={maxGpuLimit === 0}
+                    placeholder={maxGpuLimit === 0 ? "0" : t("common.auto")}
+                    style={{ width: 58 }}
+                    value={maxGpuLimit === 0 ? "" : (maxGpu ?? "")}
+                    onChange={(e) => {
+                      gpuDirtyRef.current = true;
+                      if (e.target.value === "") {
+                        setMaxGpu(null);
+                      } else {
+                        const parsed = Number.parseInt(e.target.value, 10) || 1;
+                        setMaxGpu(Math.max(1, Math.min(maxGpuLimit, parsed)));
+                      }
+                    }}
                   />
                 </label>
               </div>

@@ -739,6 +739,8 @@ async fn dispatch_request(
             max_parallel_cpu,
             max_parallel_gpu,
             enable_streaming_pipe,
+            auto_name_tracks,
+            normalize_bcp47,
         } => match state
             .job_manager
             .submit_batch(
@@ -753,6 +755,8 @@ async fn dispatch_request(
                 max_parallel_cpu,
                 max_parallel_gpu,
                 enable_streaming_pipe,
+                auto_name_tracks,
+                normalize_bcp47,
                 &state.preset_store,
             )
             .await
@@ -763,6 +767,36 @@ async fn dispatch_request(
             },
             Err(e) => err_msg(id, -32013, e.to_string(), None),
         },
+
+        IpcMethod::PatchMkvHeaders { spec } => {
+            let paths = state.tool_paths.read().await.clone();
+            match nexusmuxer_core::mkv_patcher::patch_mkv_headers(&spec, &paths, &state.graph_cache)
+                .await
+            {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::MkvHeadersPatched(res),
+                },
+                Err(e) => err_msg(id, -32018, e.to_string(), None),
+            }
+        }
+
+        IpcMethod::RevertMkvHeaderPatch { snapshot_id } => {
+            let paths = state.tool_paths.read().await.clone();
+            match nexusmuxer_core::mkv_patcher::revert_mkv_header_patch(
+                &snapshot_id,
+                &paths,
+                &state.graph_cache,
+            )
+            .await
+            {
+                Ok(res) => IpcMessage::Response {
+                    id,
+                    result: IpcResult::MkvHeadersPatched(res),
+                },
+                Err(e) => err_msg(id, -32019, e.to_string(), None),
+            }
+        }
 
         IpcMethod::ValidateJob {
             spec,

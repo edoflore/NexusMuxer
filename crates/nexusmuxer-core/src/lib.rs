@@ -1,8 +1,10 @@
+pub mod autonamer;
 pub mod batch;
 pub mod dag;
 pub mod hardware;
 pub mod hdr_analysis;
 pub mod inspector;
+pub mod mkv_patcher;
 pub mod planner;
 pub mod presets;
 pub mod queue;

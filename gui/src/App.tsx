@@ -52,6 +52,7 @@ import {
   type AppMeta,
   type AppNavSection,
   type AutoCropResult,
+  type CleanupPolicy,
   type DaemonConnectionInfo,
   type DemuxSidecarRowState,
   type DemuxSidecarSpec,
@@ -63,15 +64,23 @@ import {
   type MuxTabState,
   type NodeTelemetry,
   type PresetInfo,
+  type MkvHeaderPatchSpec,
   type SourceEntry,
   type ToolchainStatus,
+  type TrackAutoNamerConfig,
   type TrackRowState,
   type UpdateReleaseInfo,
 } from "./types/ipc";
 import {
+  DEFAULT_AUTO_NAMER_CONFIG,
+  normalizeAutoNamerConfig,
+} from "./utils/autoNamer";
+import {
   dirname,
   extractErrorMessage,
   formatJobDisplayName,
+  getMaxCpuParallelism,
+  getMaxGpuParallelism,
   makeUid,
   recommendedCpuParallelism,
   replaceOutputExtension,
@@ -140,10 +149,24 @@ function applyDemuxSidecarsFromSpec(
   });
 }
 
-function createEmptyMuxTab(cleanTempOnFailure = true): MuxTabState {
+function createEmptyMuxTab(
+  defaultCpu?: number | null,
+  defaultGpu?: number | null,
+  hardware?: HardwareCapabilities | null
+): MuxTabState {
+  const maxCpu = getMaxCpuParallelism(hardware);
+  const maxGpu = getMaxGpuParallelism(hardware);
+  const initialCpu =
+    defaultCpu != null
+      ? Math.max(1, Math.min(maxCpu, defaultCpu))
+      : recommendedCpuParallelism(hardware);
+  const initialGpu =
+    defaultGpu != null && maxGpu > 0
+      ? Math.max(1, Math.min(maxGpu, defaultGpu))
+      : null;
   return {
     id: makeUid("tab"),
-    activeSubTab: "source",
+    activeSubTab: "workflow",
     sources: [],
     tracks: [],
     selectedSourceUid: null,
@@ -157,25 +180,18 @@ function createEmptyMuxTab(cleanTempOnFailure = true): MuxTabState {
     targetContainer: "matroska",
     mp4Faststart: false,
     mp4DvMuxer: "mp4_box",
-    muxTitle: "",
-    keepChapters: true,
-    keepAttachments: false,
-    externalChaptersInput: null,
     blurayAsIso: false,
-    extractChapters: true,
-    extractAttachments: false,
-    scratchDir: "",
-    cleanupPolicy: cleanTempOnFailure ? "always_delete" : "delete_on_success_keep_on_error",
-    verifyOutput: true,
-    enableStreamingPipe: true,
-    maxParallelCpu: recommendedCpuParallelism(),
-    maxParallelGpu: null,
+    maxParallelCpu: initialCpu,
+    maxParallelGpu: initialGpu,
+    parallelCpuCustom: false,
+    parallelGpuCustom: false,
     appliedPresetId: null,
     presetDecisions: [],
     presetWarnings: [],
     validationReport: null,
     dagPlan: null,
     runAutoCropOnPlan: false,
+    lastUndoSnapshotId: null,
     isBusy: false,
     busyLabel: null,
   };
@@ -203,7 +219,7 @@ export const App: React.FC = () => {
   const [nodeMetrics, setNodeMetrics] = useState<Record<string, NodeLiveMetrics>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab(true)]);
+  const [tabs, setTabs] = useState<MuxTabState[]>(() => [createEmptyMuxTab()]);
   const tabsRef = useRef<MuxTabState[]>(tabs);
   tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
@@ -213,9 +229,23 @@ export const App: React.FC = () => {
 
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
-  const [cleanTempOnFailure, setCleanTempOnFailure] = useState(true);
-  const cleanTempOnFailureRef = useRef(true);
-  cleanTempOnFailureRef.current = cleanTempOnFailure;
+  const [cleanupPolicy, setCleanupPolicy] = useState<CleanupPolicy>("always_delete");
+  const cleanupPolicyRef = useRef<CleanupPolicy>("always_delete");
+  cleanupPolicyRef.current = cleanupPolicy;
+  const [scratchDir, setScratchDir] = useState("");
+  const scratchDirRef = useRef("");
+  scratchDirRef.current = scratchDir;
+  const [defaultParallelCpu, setDefaultParallelCpu] = useState<number | null>(null);
+  const defaultParallelCpuRef = useRef<number | null>(null);
+  defaultParallelCpuRef.current = defaultParallelCpu;
+  const [defaultParallelGpu, setDefaultParallelGpu] = useState<number | null>(null);
+  const defaultParallelGpuRef = useRef<number | null>(null);
+  defaultParallelGpuRef.current = defaultParallelGpu;
+  const hardwareRef = useRef<HardwareCapabilities | null>(null);
+  hardwareRef.current = hardware;
+  const [autoNamerConfig, setAutoNamerConfig] = useState<Required<TrackAutoNamerConfig>>(
+    DEFAULT_AUTO_NAMER_CONFIG
+  );
   const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateReleaseInfo | null>(null);
@@ -355,19 +385,35 @@ export const App: React.FC = () => {
       .getAppSettings()
       .then((s) => {
         setAutoCheckUpdates(Boolean(s.auto_check_updates));
-        const cleanPref = s.clean_temp_on_failure !== false;
-        setCleanTempOnFailure(cleanPref);
-        cleanTempOnFailureRef.current = cleanPref;
-        setSkippedUpdateVersion(s.skipped_update_version ?? null);
-        if (!cleanPref) {
-          setTabs((prev) =>
-            prev.map((tab) =>
-              tab.cleanupPolicy === "always_delete"
-                ? { ...tab, cleanupPolicy: "delete_on_success_keep_on_error" }
-                : tab
-            )
-          );
+        const policy: CleanupPolicy =
+          s.cleanup_policy === "always_delete" ||
+          s.cleanup_policy === "delete_on_success_keep_on_error" ||
+          s.cleanup_policy === "keep_all_intermediates"
+            ? s.cleanup_policy
+            : s.clean_temp_on_failure !== false
+              ? "always_delete"
+              : "delete_on_success_keep_on_error";
+        setCleanupPolicy(policy);
+        cleanupPolicyRef.current = policy;
+        const dir = s.scratch_dir ?? "";
+        setScratchDir(dir);
+        scratchDirRef.current = dir;
+        const savedCpu =
+          s.default_parallel_cpu != null && s.default_parallel_cpu >= 1
+            ? s.default_parallel_cpu
+            : null;
+        const savedGpu =
+          s.default_parallel_gpu != null && s.default_parallel_gpu >= 1
+            ? s.default_parallel_gpu
+            : null;
+        setDefaultParallelCpu(savedCpu);
+        defaultParallelCpuRef.current = savedCpu;
+        setDefaultParallelGpu(savedGpu);
+        defaultParallelGpuRef.current = savedGpu;
+        if (s.auto_namer) {
+          setAutoNamerConfig(normalizeAutoNamerConfig(s.auto_namer));
         }
+        setSkippedUpdateVersion(s.skipped_update_version ?? null);
       })
       .catch(() => {
         // Default to enabled if settings cannot be read yet; backend still gates strictly.
@@ -464,31 +510,36 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  const handleToggleCleanTempOnFailure = useCallback(
-    async (enabled: boolean) => {
+  const handleChangeCleanupPolicy = useCallback(
+    async (policy: CleanupPolicy) => {
       try {
-        const saved = await ipcApi.saveAppSettings({ clean_temp_on_failure: enabled });
-        const nextVal = saved.clean_temp_on_failure !== false;
-        setCleanTempOnFailure(nextVal);
-        cleanTempOnFailureRef.current = nextVal;
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.cleanupPolicy === "keep_all_intermediates"
-              ? tab
-              : {
-                  ...tab,
-                  cleanupPolicy: nextVal
-                    ? "always_delete"
-                    : "delete_on_success_keep_on_error",
-                }
-          )
-        );
+        const saved = await ipcApi.saveAppSettings({ cleanup_policy: policy });
+        const nextPolicy: CleanupPolicy = saved.cleanup_policy ?? policy;
+        setCleanupPolicy(nextPolicy);
+        cleanupPolicyRef.current = nextPolicy;
+        const label =
+          nextPolicy === "always_delete"
+            ? tRef.current("mux.cleanup.alwaysDelete")
+            : nextPolicy === "delete_on_success_keep_on_error"
+              ? tRef.current("mux.cleanup.deleteOnSuccess")
+              : tRef.current("mux.cleanup.keepAll");
         notify(
-          nextVal ? "success" : "info",
-          nextVal
-            ? tRef.current("settings.temp.enabledNotice")
-            : tRef.current("settings.temp.disabledNotice")
+          "success",
+          tRef.current("settings.temp.policySavedNotice", { policy: label })
         );
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const handleChangeScratchDir = useCallback(
+    async (dir: string) => {
+      setScratchDir(dir);
+      scratchDirRef.current = dir;
+      try {
+        await ipcApi.saveAppSettings({ scratch_dir: dir.trim() });
       } catch (err) {
         notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
       }
@@ -962,7 +1013,11 @@ export const App: React.FC = () => {
   );
 
   const handleNewTab = useCallback(() => {
-    const t = createEmptyMuxTab(cleanTempOnFailureRef.current);
+    const t = createEmptyMuxTab(
+      defaultParallelCpuRef.current,
+      defaultParallelGpuRef.current,
+      hardwareRef.current
+    );
     setTabs((prev) => [...prev, t]);
     setActiveTabId(t.id);
     setActiveNav("multiplexer");
@@ -974,7 +1029,11 @@ export const App: React.FC = () => {
     if (idx < 0) return;
 
     if (current.length <= 1) {
-      const fresh = createEmptyMuxTab(cleanTempOnFailureRef.current);
+      const fresh = createEmptyMuxTab(
+        defaultParallelCpuRef.current,
+        defaultParallelGpuRef.current,
+        hardwareRef.current
+      );
       tabsRef.current = [fresh];
       setTabs([fresh]);
       setActiveTabId(fresh.id);
@@ -1060,6 +1119,7 @@ export const App: React.FC = () => {
                   override_title: null,
                   set_default: null,
                   set_forced: null,
+                  set_flags: {},
                   delay_ms_override: null,
                   frame_rate_override: null,
                   demux_filename_override: null,
@@ -1127,10 +1187,8 @@ export const App: React.FC = () => {
           inputs: current.sources.map((s) => s.path),
           output_path: targetOut,
           preferred_languages: preferredLanguages.length > 0 ? preferredLanguages : ["eng"],
-          scratch_dir: current.scratchDir.trim() ? current.scratchDir.trim() : null,
-          cleanup_policy: cleanTempOnFailureRef.current
-            ? "always_delete"
-            : "delete_on_success_keep_on_error",
+          scratch_dir: scratchDirRef.current.trim() ? scratchDirRef.current.trim() : null,
+          cleanup_policy: cleanupPolicyRef.current,
         });
 
         updateTab(tabId, (t) => {
@@ -1178,8 +1236,6 @@ export const App: React.FC = () => {
             appliedPresetId: res.preset_id,
             presetDecisions: res.decisions,
             presetWarnings: res.warnings,
-            cleanupPolicy: spec.cleanup_policy,
-            verifyOutput: spec.verify_output,
             validationReport: null,
             dagPlan: null,
             isBusy: false,
@@ -1199,10 +1255,6 @@ export const App: React.FC = () => {
               targetContainer: spec.output.target_container,
               mp4Faststart: Boolean(spec.output.mp4_faststart),
               mp4DvMuxer: spec.output.mp4_dv_muxer ?? "mp4_box",
-              muxTitle: spec.output.title ?? "",
-              keepChapters: spec.output.keep_chapters,
-              keepAttachments: spec.output.keep_attachments,
-              externalChaptersInput: spec.output.external_chapters_input ?? null,
             };
           } else if (spec.output.mode === "demux") {
             const srcDir = t.sources[0]
@@ -1223,10 +1275,8 @@ export const App: React.FC = () => {
               demuxDir: spec.output.output_dir,
               demuxCreateFolder: srcDir ? outDirNorm !== srcDir : true,
               demuxPrefix: spec.output.filename_prefix ?? "",
-              extractChapters: spec.output.extract_chapters,
-              extractAttachments: spec.output.extract_attachments,
             };
-          } else {
+          } else if (spec.output.mode === "bluray") {
             nextState = {
               ...nextState,
               outputMode: "bluray",
@@ -1258,14 +1308,19 @@ export const App: React.FC = () => {
     async (tabId: string) => {
       const current = tabs.find((tItem) => tItem.id === tabId);
       if (!current) return;
-      const spec = buildJobSpecFromTab(current, makeUid("val"));
+      const spec = buildJobSpecFromTab(
+        current,
+        makeUid("val"),
+        cleanupPolicyRef.current,
+        scratchDirRef.current
+      );
       updateTab(tabId, (tItem) => ({
         ...tItem,
         isBusy: true,
         busyLabel: tRef.current("app.validating"),
       }));
       try {
-        const report = await ipcApi.validateJob(spec, current.enableStreamingPipe);
+        const report = await ipcApi.validateJob(spec, true);
         updateTab(tabId, (tItem) => ({
           ...tItem,
           validationReport: report,
@@ -1291,14 +1346,19 @@ export const App: React.FC = () => {
     async (tabId: string) => {
       const current = tabs.find((tItem) => tItem.id === tabId);
       if (!current) return;
-      const spec = buildJobSpecFromTab(current, makeUid("plan"));
+      const spec = buildJobSpecFromTab(
+        current,
+        makeUid("plan"),
+        cleanupPolicyRef.current,
+        scratchDirRef.current
+      );
       updateTab(tabId, (tItem) => ({
         ...tItem,
         isBusy: true,
         busyLabel: tRef.current("app.planningDag"),
       }));
       try {
-        const report = await ipcApi.validateJob(spec, current.enableStreamingPipe);
+        const report = await ipcApi.validateJob(spec, true);
         if (!report.is_valid) {
           updateTab(tabId, (tItem) => ({
             ...tItem,
@@ -1311,11 +1371,7 @@ export const App: React.FC = () => {
           notify("error", tRef.current("app.validationFailedBeforeDag"));
           return;
         }
-        const plan = await ipcApi.planJob(
-          spec,
-          current.runAutoCropOnPlan,
-          current.enableStreamingPipe
-        );
+        const plan = await ipcApi.planJob(spec, current.runAutoCropOnPlan, true);
         updateTab(tabId, (tItem) => ({
           ...tItem,
           validationReport: report,
@@ -1337,7 +1393,12 @@ export const App: React.FC = () => {
       const current = tabs.find((tItem) => tItem.id === tabId);
       if (!current) return;
       const jobId = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      const spec = buildJobSpecFromTab(current, jobId);
+      const spec = buildJobSpecFromTab(
+        current,
+        jobId,
+        cleanupPolicyRef.current,
+        scratchDirRef.current
+      );
 
       updateTab(tabId, (tItem) => ({
         ...tItem,
@@ -1349,7 +1410,7 @@ export const App: React.FC = () => {
           spec,
           max_parallel_cpu: current.maxParallelCpu,
           max_parallel_gpu: current.maxParallelGpu,
-          enable_streaming_pipe: current.enableStreamingPipe,
+          enable_streaming_pipe: true,
           start_immediately: startImmediately,
         });
         updateTab(tabId, (tItem) => ({
@@ -1363,7 +1424,11 @@ export const App: React.FC = () => {
         }));
         setJobs((prev) => [summary, ...prev.filter((j) => j.job_id !== summary.job_id)]);
         const fallbackOutPath =
-          spec.output.mode === "demux" ? spec.output.output_dir : spec.output.output_path;
+          spec.output.mode === "demux"
+            ? spec.output.output_dir
+            : spec.output.mode === "patch_mkv_in_place"
+              ? spec.output.target_path
+              : spec.output.output_path;
         const submittedJobLabel = formatJobDisplayName(
           summary.output_path ?? fallbackOutPath,
           summary.job_id,
@@ -1405,7 +1470,11 @@ export const App: React.FC = () => {
       });
       if (typeof picked !== "string" || !picked) return;
       const spec: JobSpec = await ipcApi.loadJobSpecFile(picked);
-      const newTab = createEmptyMuxTab(cleanTempOnFailureRef.current);
+      const newTab = createEmptyMuxTab(
+        defaultParallelCpuRef.current,
+        defaultParallelGpuRef.current,
+        hardwareRef.current
+      );
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
       setActiveNav("multiplexer");
@@ -1438,9 +1507,6 @@ export const App: React.FC = () => {
           ...t,
           tracks: finalTracks,
           selectedSidecarUid: null,
-          scratchDir: spec.scratch_dir ?? "",
-          cleanupPolicy: spec.cleanup_policy,
-          verifyOutput: spec.verify_output,
           ...(spec.output.mode === "mux"
             ? {
                 outputMode: "mux" as const,
@@ -1448,10 +1514,6 @@ export const App: React.FC = () => {
                 targetContainer: spec.output.target_container,
                 mp4Faststart: Boolean(spec.output.mp4_faststart),
                 mp4DvMuxer: spec.output.mp4_dv_muxer ?? "mp4_box",
-                muxTitle: spec.output.title ?? "",
-                keepChapters: spec.output.keep_chapters,
-                keepAttachments: spec.output.keep_attachments,
-                externalChaptersInput: spec.output.external_chapters_input ?? null,
               }
             : spec.output.mode === "demux"
               ? {
@@ -1462,14 +1524,17 @@ export const App: React.FC = () => {
                       dirname(spec.inputs[0]).replace(/[\\/]+$/, "").toLowerCase()
                     : true,
                   demuxPrefix: spec.output.filename_prefix ?? "",
-                  extractChapters: spec.output.extract_chapters,
-                  extractAttachments: spec.output.extract_attachments,
                 }
-              : {
-                  outputMode: "bluray" as const,
-                  outputPath: spec.output.output_path,
-                  blurayAsIso: spec.output.as_iso,
-                }),
+              : spec.output.mode === "bluray"
+                ? {
+                    outputMode: "bluray" as const,
+                    outputPath: spec.output.output_path,
+                    blurayAsIso: spec.output.as_iso,
+                  }
+                : {
+                    outputMode: "mux" as const,
+                    outputPath: spec.output.target_path,
+                  }),
         };
       });
       notify("success", t("app.jobSpecLoaded"));
@@ -1488,7 +1553,12 @@ export const App: React.FC = () => {
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (typeof picked !== "string" || !picked) return;
-      const spec = buildJobSpecFromTab(current, `saved_${Date.now().toString(36)}`);
+      const spec = buildJobSpecFromTab(
+        current,
+        `saved_${Date.now().toString(36)}`,
+        cleanupPolicyRef.current,
+        scratchDirRef.current
+      );
       await ipcApi.saveJobSpecFile(picked, spec);
       notify("success", t("app.jobSpecSaved"));
     } catch (err) {
@@ -1549,6 +1619,207 @@ export const App: React.FC = () => {
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
   };
+
+  useEffect(() => {
+    const maxCpu = getMaxCpuParallelism(hardware);
+    const maxGpu = getMaxGpuParallelism(hardware);
+    const effDefaultCpu =
+      defaultParallelCpu != null
+        ? Math.max(1, Math.min(maxCpu, defaultParallelCpu))
+        : recommendedCpuParallelism(hardware);
+    const effDefaultGpu =
+      defaultParallelGpu != null && maxGpu > 0
+        ? Math.max(1, Math.min(maxGpu, defaultParallelGpu))
+        : null;
+    setTabs((prev) =>
+      prev.map((tabItem) => {
+        const nextCpu = tabItem.parallelCpuCustom
+          ? Math.max(1, Math.min(maxCpu, tabItem.maxParallelCpu))
+          : effDefaultCpu;
+        const nextGpu = tabItem.parallelGpuCustom
+          ? maxGpu === 0 || tabItem.maxParallelGpu == null
+            ? null
+            : Math.max(1, Math.min(maxGpu, tabItem.maxParallelGpu))
+          : effDefaultGpu;
+        if (nextCpu === tabItem.maxParallelCpu && nextGpu === tabItem.maxParallelGpu) {
+          return tabItem;
+        }
+        return {
+          ...tabItem,
+          maxParallelCpu: nextCpu,
+          maxParallelGpu: nextGpu,
+        };
+      })
+    );
+  }, [hardware, defaultParallelCpu, defaultParallelGpu]);
+
+  const handleChangeDefaultParallelCpu = useCallback(
+    async (val: number | null) => {
+      const maxCpu = getMaxCpuParallelism(hardwareRef.current);
+      const clamped = val != null ? Math.max(1, Math.min(maxCpu, val)) : null;
+      try {
+        await ipcApi.saveAppSettings({ default_parallel_cpu: clamped ?? 0 });
+        setDefaultParallelCpu(clamped);
+        defaultParallelCpuRef.current = clamped;
+        notify(
+          "success",
+          clamped != null
+            ? tRef.current("settings.parallel.cpuSavedNotice", { value: clamped })
+            : tRef.current("settings.parallel.cpuAutoNotice")
+        );
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const handleChangeDefaultParallelGpu = useCallback(
+    async (val: number | null) => {
+      const maxGpu = getMaxGpuParallelism(hardwareRef.current);
+      const clamped =
+        val != null && maxGpu > 0 ? Math.max(1, Math.min(maxGpu, val)) : null;
+      try {
+        await ipcApi.saveAppSettings({ default_parallel_gpu: clamped ?? 0 });
+        setDefaultParallelGpu(clamped);
+        defaultParallelGpuRef.current = clamped;
+        notify(
+          "success",
+          clamped != null
+            ? tRef.current("settings.parallel.gpuSavedNotice", { value: clamped })
+            : tRef.current("settings.parallel.gpuAutoNotice")
+        );
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const handleSaveAutoNamerConfig = useCallback(
+    async (cfg: Required<TrackAutoNamerConfig>) => {
+      try {
+        const saved = await ipcApi.saveAppSettings({ auto_namer: cfg });
+        const norm = normalizeAutoNamerConfig(saved.auto_namer ?? cfg);
+        setAutoNamerConfig(norm);
+        notify("success", tRef.current("autoNamer.savedDefaultNotice"));
+      } catch (err) {
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify]
+  );
+
+  const rebuildTabFromPatchedGraph = useCallback(
+    (
+      tabId: string,
+      targetPath: string,
+      graph: MediaGraph,
+      undoSnapshotId: string | null
+    ) => {
+      updateTab(tabId, (prev) => {
+        const prevSelectedTrack = prev.tracks.find((r) => r.uid === prev.selectedTrackUid);
+        const prevSelIndex = prevSelectedTrack?.track.index ?? null;
+        const sourceUid = makeUid("src");
+        const nextSource: SourceEntry = {
+          uid: sourceUid,
+          path: targetPath,
+          graph,
+        };
+        const nextTracks: TrackRowState[] = graph.tracks.map((tr) => ({
+          uid: makeUid("trk"),
+          sourceUid,
+          sourceInputIndex: 0,
+          track: tr,
+          lastActiveAction: { op: "copy" },
+          demuxSidecars: createDemuxSidecarsForTrack(tr, makeUid),
+          operation: {
+            source_input_index: 0,
+            source_track_index: tr.index,
+            action: { op: "copy" },
+            override_language: null,
+            override_title: null,
+            set_default: null,
+            set_forced: null,
+            set_flags: {},
+            delay_ms_override: null,
+            frame_rate_override: null,
+            demux_filename_override: null,
+          },
+        }));
+        const reselected =
+          prevSelIndex != null
+            ? nextTracks.find((r) => r.track.index === prevSelIndex) ?? nextTracks[0]
+            : nextTracks[0];
+        return {
+          ...prev,
+          sources: [nextSource],
+          tracks: nextTracks,
+          selectedSourceUid: sourceUid,
+          selectedTrackUid: reselected?.uid ?? null,
+          selectedSidecarUid: null,
+          lastUndoSnapshotId: undoSnapshotId,
+          validationReport: null,
+          dagPlan: null,
+          isBusy: false,
+          busyLabel: null,
+        };
+      });
+    },
+    [updateTab]
+  );
+
+  const handlePatchTabInPlace = useCallback(
+    async (tabId: string, spec: MkvHeaderPatchSpec) => {
+      updateTab(tabId, (prev) => ({
+        ...prev,
+        isBusy: true,
+        busyLabel: tRef.current("inPlace.applyingBusy"),
+      }));
+      try {
+        const res = await ipcApi.patchMkvHeaders(spec);
+        rebuildTabFromPatchedGraph(
+          tabId,
+          res.target_path,
+          res.updated_graph,
+          res.undo_snapshot_id ?? null
+        );
+        notify(
+          "success",
+          tRef.current("app.inPlacePatched", {
+            count: res.changes_applied,
+            ms: res.elapsed_ms,
+          })
+        );
+        for (const w of res.warnings ?? []) {
+          notify("info", w);
+        }
+      } catch (err) {
+        updateTab(tabId, (prev) => ({ ...prev, isBusy: false, busyLabel: null }));
+        throw err;
+      }
+    },
+    [notify, rebuildTabFromPatchedGraph, updateTab]
+  );
+
+  const handleRevertTabInPlace = useCallback(
+    async (tabId: string, snapshotId: string) => {
+      updateTab(tabId, (prev) => ({
+        ...prev,
+        isBusy: true,
+        busyLabel: tRef.current("inPlace.revertingBusy"),
+      }));
+      try {
+        const res = await ipcApi.revertMkvHeaderPatch(snapshotId);
+        rebuildTabFromPatchedGraph(tabId, res.target_path, res.updated_graph, null);
+        notify("success", tRef.current("app.inPlaceReverted", { ms: res.elapsed_ms }));
+      } catch (err) {
+        updateTab(tabId, (prev) => ({ ...prev, isBusy: false, busyLabel: null }));
+        notify("error", extractErrorMessage(err, tRef.current("common.unexpectedError")));
+      }
+    },
+    [notify, rebuildTabFromPatchedGraph, updateTab]
+  );
 
   const handleGlobalContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1752,6 +2023,10 @@ export const App: React.FC = () => {
               activeTabId={effectiveTabId}
               presets={presets}
               hardware={hardware}
+              autoNamerConfig={autoNamerConfig}
+              onSaveAutoNamerConfig={handleSaveAutoNamerConfig}
+              onPatchInPlace={handlePatchTabInPlace}
+              onRevertInPlace={handleRevertTabInPlace}
               onSelectTab={setActiveTabId}
               onNewTab={handleNewTab}
               onCloseTab={handleCloseTab}
@@ -1801,7 +2076,12 @@ export const App: React.FC = () => {
             {activeNav === "batch" && (
               <BatchView
                 presets={presets}
-                cleanTempOnFailure={cleanTempOnFailure}
+                hardware={hardware}
+                cleanupPolicy={cleanupPolicy}
+                scratchDir={scratchDir}
+                defaultParallelCpu={defaultParallelCpu}
+                defaultParallelGpu={defaultParallelGpu}
+                autoNamerConfig={autoNamerConfig}
                 onBatchSubmitted={() => {
                   void refreshJobs();
                   setActiveNav("queue");
@@ -1843,15 +2123,22 @@ export const App: React.FC = () => {
 
             {activeNav === "settings" && (
               <SettingsView
-                currentVersion={meta?.app_version ?? "1.6.0"}
+                currentVersion={meta?.app_version ?? "1.7.0"}
+                hardware={hardware}
                 autoCheckUpdates={autoCheckUpdates}
-                cleanTempOnFailure={cleanTempOnFailure}
+                cleanupPolicy={cleanupPolicy}
+                scratchDir={scratchDir}
+                defaultParallelCpu={defaultParallelCpu}
+                defaultParallelGpu={defaultParallelGpu}
                 skippedUpdateVersion={skippedUpdateVersion}
                 checkingUpdates={checkingUpdates}
                 availableUpdate={availableUpdate}
                 lastUpdateStatus={lastUpdateStatus}
                 onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
-                onToggleCleanTempOnFailure={handleToggleCleanTempOnFailure}
+                onChangeCleanupPolicy={handleChangeCleanupPolicy}
+                onChangeScratchDir={handleChangeScratchDir}
+                onChangeDefaultParallelCpu={handleChangeDefaultParallelCpu}
+                onChangeDefaultParallelGpu={handleChangeDefaultParallelGpu}
                 onClearSkippedVersion={handleClearSkippedVersion}
                 onManualCheckUpdates={() => runUpdateCheck(true)}
                 onOpenUpdateModal={() => {
@@ -1903,7 +2190,7 @@ export const App: React.FC = () => {
 
       {updateModalOpen && availableUpdate && (
         <UpdateModal
-          currentVersion={meta?.app_version ?? "1.6.0"}
+          currentVersion={meta?.app_version ?? "1.7.0"}
           release={availableUpdate}
           hasRunningJobs={jobs.some((j) => j.status === "running")}
           onClose={() => setUpdateModalOpen(false)}

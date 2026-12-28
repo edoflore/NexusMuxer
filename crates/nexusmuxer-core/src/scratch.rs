@@ -203,6 +203,10 @@ pub fn resolve_output_parent_dir(output: &JobOutputMode) -> Option<PathBuf> {
         JobOutputMode::Demux { output_dir, .. } => {
             (!output_dir.as_os_str().is_empty()).then(|| output_dir.clone())
         }
+        JobOutputMode::PatchMkvInPlace { target_path, .. } => target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf),
     }
 }
 
@@ -457,7 +461,7 @@ pub fn resolve_unique_job_output(
                 None
             }
         }
-        JobOutputMode::Demux { .. } => None,
+        JobOutputMode::Demux { .. } | JobOutputMode::PatchMkvInPlace { .. } => None,
     }
 }
 

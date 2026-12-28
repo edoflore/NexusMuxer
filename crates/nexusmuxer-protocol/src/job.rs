@@ -1,5 +1,5 @@
 use crate::hardware::CropBox;
-use crate::media::{ContainerFormat, Rational};
+use crate::media::{ContainerFormat, MediaGraph, Rational};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,168 @@ pub enum JobOutputMode {
         #[serde(default)]
         sidecars: Vec<DemuxSidecarSpec>,
     },
+    /// Instant in-place EBML header patch via `mkvpropedit` (zero remux, zero disk rewrite).
+    PatchMkvInPlace {
+        target_path: PathBuf,
+        #[serde(default)]
+        segment_title: Option<String>,
+        #[serde(default)]
+        clear_segment_title: bool,
+        #[serde(default = "default_true_patch")]
+        save_undo_snapshot: bool,
+    },
+}
+
+fn default_true_patch() -> bool {
+    true
+}
+
+/// Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TrackFlagsOverride {
+    #[serde(default)]
+    pub commentary: Option<bool>,
+    #[serde(default)]
+    pub hearing_impaired: Option<bool>,
+    #[serde(default)]
+    pub visual_impaired: Option<bool>,
+    #[serde(default)]
+    pub text_descriptions: Option<bool>,
+    #[serde(default)]
+    pub original: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl TrackFlagsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.commentary.is_none()
+            && self.hearing_impaired.is_none()
+            && self.visual_impaired.is_none()
+            && self.text_descriptions.is_none()
+            && self.original.is_none()
+            && self.enabled.is_none()
+    }
+}
+
+/// Single track edit inside an in-place `mkvpropedit` header patch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MkvPatchTrackEdit {
+    /// Per-type 1-based `mkvpropedit` track selector (e.g. `"v1"`, `"a1"`, `"s2"`).
+    pub selector: String,
+    pub source_track_index: u32,
+    #[serde(default)]
+    pub set_title: Option<String>,
+    #[serde(default)]
+    pub clear_title: bool,
+    #[serde(default)]
+    pub set_language_ietf: Option<String>,
+    #[serde(default)]
+    pub set_default: Option<bool>,
+    #[serde(default)]
+    pub set_forced: Option<bool>,
+    #[serde(default)]
+    pub set_flags: TrackFlagsOverride,
+}
+
+/// External attachment or cover art to add in-place via `mkvpropedit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MkvPatchAttachmentAdd {
+    pub file_path: PathBuf,
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+/// Declarative specification for an instant in-place MKV header patch (`mkvpropedit`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MkvHeaderPatchSpec {
+    pub target_path: PathBuf,
+    #[serde(default)]
+    pub segment_title: Option<String>,
+    #[serde(default)]
+    pub clear_segment_title: bool,
+    #[serde(default)]
+    pub track_edits: Vec<MkvPatchTrackEdit>,
+    #[serde(default)]
+    pub replace_chapters_file: Option<PathBuf>,
+    #[serde(default)]
+    pub delete_chapters: bool,
+    #[serde(default)]
+    pub delete_attachment_ids: Vec<u64>,
+    #[serde(default)]
+    pub add_attachments: Vec<MkvPatchAttachmentAdd>,
+    #[serde(default = "default_true_patch")]
+    pub save_undo_snapshot: bool,
+}
+
+/// Result returned by `patch_mkv_headers` / `revert_mkv_header_patch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MkvHeaderPatchResult {
+    pub target_path: PathBuf,
+    pub elapsed_ms: u64,
+    pub changes_applied: usize,
+    pub command_preview: Vec<String>,
+    #[serde(default)]
+    pub undo_snapshot_id: Option<String>,
+    pub updated_graph: MediaGraph,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Template-based track auto-naming configuration shared by Workflow and Batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TrackAutoNamerConfig {
+    #[serde(default = "default_autonamer_style")]
+    pub preset_style: String,
+    #[serde(default = "default_autonamer_audio")]
+    pub audio_template: String,
+    #[serde(default = "default_autonamer_sub")]
+    pub subtitle_template: String,
+    #[serde(default = "default_autonamer_video")]
+    pub video_template: String,
+    #[serde(default = "default_true_patch")]
+    pub apply_audio: bool,
+    #[serde(default = "default_true_patch")]
+    pub apply_subtitles: bool,
+    #[serde(default)]
+    pub apply_video: bool,
+    #[serde(default)]
+    pub only_unnamed: bool,
+}
+
+fn default_autonamer_style() -> String {
+    "clean_studio".into()
+}
+fn default_autonamer_audio() -> String {
+    "{lang} · {codec} {channels} {atmos} ({flags})".into()
+}
+fn default_autonamer_sub() -> String {
+    "{lang} ({flags})".into()
+}
+fn default_autonamer_video() -> String {
+    "{res} · {codec} · {hdr}".into()
+}
+
+impl Default for TrackAutoNamerConfig {
+    fn default() -> Self {
+        Self {
+            preset_style: default_autonamer_style(),
+            audio_template: default_autonamer_audio(),
+            subtitle_template: default_autonamer_sub(),
+            video_template: default_autonamer_video(),
+            apply_audio: true,
+            apply_subtitles: true,
+            apply_video: false,
+            only_unnamed: false,
+        }
+    }
 }
 
 /// Declarative sidecar extraction attached to a specific video track in Demux mode.
@@ -121,6 +283,8 @@ pub struct TrackOperation {
     pub override_title: Option<String>,
     pub set_default: Option<bool>,
     pub set_forced: Option<bool>,
+    #[serde(default)]
+    pub set_flags: TrackFlagsOverride,
     pub delay_ms_override: Option<i64>,
     /// Primarily useful when muxing raw video bitstreams (.hevc/.h264) without timestamps.
     pub frame_rate_override: Option<Rational>,

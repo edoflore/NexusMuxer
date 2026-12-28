@@ -885,6 +885,19 @@ impl RuleEngine {
                         };
                         track_ops.push(base_op(in_idx, t.index, action, None, None));
                     }
+                    TrackKind::Attachment => {
+                        let action = if custom.keep_attachments {
+                            decisions.push(format!(
+                                "Input #{in_idx} Attachment #{} ({}): keep attachment.",
+                                t.index,
+                                t.title.as_deref().unwrap_or(&t.codec_name)
+                            ));
+                            TrackAction::Copy
+                        } else {
+                            TrackAction::Drop
+                        };
+                        track_ops.push(base_op(in_idx, t.index, action, None, None));
+                    }
                 }
             }
         }
@@ -1154,6 +1167,9 @@ fn build_universal_mp4(
                         t.index
                     ));
                     track_ops.push(base_op(in_idx, t.index, TrackAction::Copy, None, None));
+                }
+                TrackKind::Attachment => {
+                    track_ops.push(base_op(in_idx, t.index, TrackAction::Drop, None, None));
                 }
             }
         }
@@ -1537,6 +1553,7 @@ fn base_op(
         override_title: None,
         set_default,
         set_forced,
+        set_flags: nexusmuxer_protocol::TrackFlagsOverride::default(),
         delay_ms_override: None,
         frame_rate_override: None,
         demux_filename_override: None,
@@ -1583,6 +1600,9 @@ fn track_is_lang(track: &Track, target_norm: &str) -> bool {
 }
 
 fn is_commentary(track: &Track) -> bool {
+    if track.flags.commentary {
+        return true;
+    }
     track.title.as_deref().is_some_and(|t| {
         let low = t.to_ascii_lowercase();
         low.contains("commentary") || low.contains("commento") || low.contains("director")
@@ -1635,6 +1655,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Video(VideoTrackDetails {
@@ -1670,6 +1691,7 @@ mod tests {
                     title: None,
                     is_default: true,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -1694,6 +1716,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: false,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Audio(AudioTrackDetails {
@@ -1718,6 +1741,7 @@ mod tests {
                     title: None,
                     is_default: false,
                     is_forced: true,
+                    flags: nexusmuxer_protocol::TrackFlagsRfc9559::default(),
                     delay_ms: 0,
                     bitrate_bps: None,
                     details: TrackDetails::Subtitle(SubtitleTrackDetails {

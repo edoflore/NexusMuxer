@@ -63,6 +63,7 @@ import {
   type MediaGraph,
   type MuxTabState,
   type NodeTelemetry,
+  type OcrAddonProgressEvent,
   type PresetInfo,
   type MkvHeaderPatchSpec,
   type SourceEntry,
@@ -70,6 +71,7 @@ import {
   type TrackAutoNamerConfig,
   type TrackRowState,
   type UpdateReleaseInfo,
+  type VisionLlmAddonStatus,
 } from "./types/ipc";
 import {
   DEFAULT_AUTO_NAMER_CONFIG,
@@ -252,6 +254,9 @@ export const App: React.FC = () => {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [lastUpdateStatus, setLastUpdateStatus] = useState<string | null>(null);
   const checkingUpdatesRef = useRef(false);
+  const [visionLlmStatus, setVisionLlmStatus] = useState<VisionLlmAddonStatus | null>(null);
+  const [visionLlmInstalling, setVisionLlmInstalling] = useState(false);
+  const [visionLlmProgress, setVisionLlmProgress] = useState<OcrAddonProgressEvent | null>(null);
 
   useEffect(() => {
     if (activeNav === "info") {
@@ -351,6 +356,75 @@ export const App: React.FC = () => {
       notify("error", extractErrorMessage(err));
     }
   }, [notify]);
+
+  const refreshVisionLlmStatus = useCallback(async () => {
+    try {
+      const st = await ipcApi.getVisionLlmAddonStatus();
+      setVisionLlmStatus(st);
+    } catch {
+      // Ignore if Tauri command is unavailable during hot-reload
+    }
+  }, []);
+
+  const handleInstallVisionLlm = useCallback(async () => {
+    if (visionLlmInstalling) return;
+    setVisionLlmInstalling(true);
+    setVisionLlmProgress({
+      stage: "downloading",
+      current_file: "llama-b13791-bin-win-vulkan-x64.zip",
+      downloaded_bytes: 0,
+      total_bytes: 1_466_060_649,
+      percent: 0,
+    });
+    try {
+      const st = await ipcApi.installVisionLlmAddon();
+      setVisionLlmStatus(st);
+      notify("success", tRef.current("ocrAddon.installedNotice"));
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      if (!msg.toLowerCase().includes("cancel")) {
+        notify("error", msg);
+      }
+    } finally {
+      setVisionLlmInstalling(false);
+      await refreshVisionLlmStatus();
+    }
+  }, [notify, refreshVisionLlmStatus, visionLlmInstalling]);
+
+  const handleCancelVisionLlmInstall = useCallback(async () => {
+    try {
+      await ipcApi.cancelVisionLlmAddonInstall();
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleUninstallVisionLlm = useCallback(async () => {
+    try {
+      const st = await ipcApi.uninstallVisionLlmAddon();
+      setVisionLlmStatus(st);
+      setVisionLlmProgress(null);
+      notify("info", tRef.current("ocrAddon.uninstalledNotice"));
+    } catch (err) {
+      notify("error", extractErrorMessage(err));
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void refreshVisionLlmStatus();
+    let unlisten: (() => void) | undefined;
+    void ipcApi
+      .onOcrAddonProgress((ev) => {
+        setVisionLlmProgress(ev);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [refreshVisionLlmStatus]);
 
   const connectAndBootstrap = useCallback(async () => {
     try {
@@ -2043,6 +2117,11 @@ export const App: React.FC = () => {
                 setPendingInfoPath(path);
                 setActiveNav("info");
               }}
+              visionLlmStatus={visionLlmStatus}
+              visionLlmInstalling={visionLlmInstalling}
+              visionLlmProgress={visionLlmProgress}
+              onInstallVisionLlm={handleInstallVisionLlm}
+              onCancelVisionLlmInstall={handleCancelVisionLlmInstall}
               onNotify={notify}
             />
           )}
@@ -2123,7 +2202,7 @@ export const App: React.FC = () => {
 
             {activeNav === "settings" && (
               <SettingsView
-                currentVersion={meta?.app_version ?? "1.7.0"}
+                currentVersion={meta?.app_version ?? "1.8.0"}
                 hardware={hardware}
                 autoCheckUpdates={autoCheckUpdates}
                 cleanupPolicy={cleanupPolicy}
@@ -2144,6 +2223,12 @@ export const App: React.FC = () => {
                 onOpenUpdateModal={() => {
                   if (availableUpdate) setUpdateModalOpen(true);
                 }}
+                visionLlmStatus={visionLlmStatus}
+                visionLlmInstalling={visionLlmInstalling}
+                visionLlmProgress={visionLlmProgress}
+                onInstallVisionLlm={handleInstallVisionLlm}
+                onCancelVisionLlmInstall={handleCancelVisionLlmInstall}
+                onUninstallVisionLlm={handleUninstallVisionLlm}
                 onNotify={notify}
               />
             )}

@@ -87,6 +87,7 @@
         "qsv_enc_c",
         "vce_enc_c",
         "subtitle_edit",
+        "tesseract",
         "vs_pipe",
         "fel_baker",
         "ffms2"

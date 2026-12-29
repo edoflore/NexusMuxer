@@ -727,6 +727,66 @@
         }
       ]
     },
+    "OcrEngineKind": {
+      "oneOf": [
+        {
+          "description": "Balanced default: local PP-OCRv5 Mobile ONNX (DirectML GPU or CPU).",
+          "type": "string",
+          "enum": [
+            "paddle_ocr"
+          ]
+        },
+        {
+          "description": "Faster built-in engine: local Tesseract 5 LSTM.",
+          "type": "string",
+          "enum": [
+            "tesseract"
+          ]
+        },
+        {
+          "description": "Best quality optional add-on: local Vision-LLM (`GLM-OCR 0.9B Q8_0` via llama.cpp).",
+          "type": "string",
+          "enum": [
+            "vision_llm"
+          ]
+        }
+      ]
+    },
+    "PaddleExecutionProvider": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "direct_ml",
+        "cpu"
+      ]
+    },
+    "PaddleOcrParams": {
+      "type": "object",
+      "properties": {
+        "det_db_thresh": {
+          "default": 0.30000001192092896,
+          "type": "number",
+          "format": "float"
+        },
+        "execution_provider": {
+          "default": "auto",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PaddleExecutionProvider"
+            }
+          ]
+        },
+        "isolate_colors": {
+          "default": true,
+          "type": "boolean"
+        },
+        "min_confidence": {
+          "default": 0.699999988079071,
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
     "Rational": {
       "description": "Exact rational fraction to avoid rounding errors (e.g. 24000/1001).",
       "type": "object",
@@ -879,6 +939,40 @@
         "av1",
         "h264"
       ]
+    },
+    "TesseractModelProfile": {
+      "type": "string",
+      "enum": [
+        "best",
+        "fast"
+      ]
+    },
+    "TesseractOcrParams": {
+      "type": "object",
+      "properties": {
+        "isolate_colors": {
+          "default": true,
+          "type": "boolean"
+        },
+        "model_profile": {
+          "default": "fast",
+          "allOf": [
+            {
+              "$ref": "#/definitions/TesseractModelProfile"
+            }
+          ]
+        },
+        "psm": {
+          "description": "Optional Tesseract page segmentation mode (`None` = Auto; typical values: 6, 7, 11).",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
     },
     "TrackAction": {
       "oneOf": [
@@ -1374,6 +1468,19 @@
             "target_format"
           ],
           "properties": {
+            "auto_detect_assa_alignment": {
+              "default": false,
+              "type": "boolean"
+            },
+            "engine": {
+              "description": "Selected local OCR engine (`PaddleOcr` by default).",
+              "default": "paddle_ocr",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OcrEngineKind"
+                }
+              ]
+            },
             "fix_common_errors": {
               "type": "boolean"
             },
@@ -1390,8 +1497,46 @@
                 "ocr_subtitle"
               ]
             },
+            "paddle": {
+              "default": {
+                "execution_provider": "auto",
+                "det_db_thresh": 0.30000001192092896,
+                "min_confidence": 0.699999988079071,
+                "isolate_colors": true
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/PaddleOcrParams"
+                }
+              ]
+            },
             "target_format": {
               "$ref": "#/definitions/TargetSubtitleFormat"
+            },
+            "tesseract": {
+              "default": {
+                "model_profile": "fast",
+                "psm": null,
+                "isolate_colors": true
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/TesseractOcrParams"
+                }
+              ]
+            },
+            "vision_llm": {
+              "default": {
+                "acceleration": "auto",
+                "temperature": 0.0,
+                "custom_prompt": null,
+                "isolate_colors": true
+              },
+              "allOf": [
+                {
+                  "$ref": "#/definitions/VisionLlmOcrParams"
+                }
+              ]
             }
           }
         }
@@ -1760,6 +1905,43 @@
           }
         }
       ]
+    },
+    "VisionLlmAcceleration": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "vulkan",
+        "cpu"
+      ]
+    },
+    "VisionLlmOcrParams": {
+      "type": "object",
+      "properties": {
+        "acceleration": {
+          "default": "auto",
+          "allOf": [
+            {
+              "$ref": "#/definitions/VisionLlmAcceleration"
+            }
+          ]
+        },
+        "custom_prompt": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "isolate_colors": {
+          "default": true,
+          "type": "boolean"
+        },
+        "temperature": {
+          "default": 0.0,
+          "type": "number",
+          "format": "float"
+        }
+      }
     }
   }
 }

@@ -26,6 +26,7 @@ import type {
   HardwareCapabilities,
   Hdr10PlusPeakSource,
   Mp4DvMuxerMode,
+  OcrEngineKind,
   PresetInfo,
   TargetAudioCodec,
   TargetSubtitleFormat,
@@ -1194,6 +1195,7 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                             rule: "keep_preferred_ocr_graphical",
                             target_format: "srt",
                             fix_common_errors: true,
+                            engine: "paddle_ocr",
                           };
                           break;
                         case "drop_all":
@@ -1218,26 +1220,54 @@ export const PresetEditorView: React.FC<PresetEditorViewProps> = ({
                 </div>
 
                 {draft.subtitle_rule.rule === "keep_preferred_ocr_graphical" && (
-                  <div className="prop-row">
-                    <label className="prop-label">{t("presetEditor.ocrFormat")}</label>
-                    <select
-                      value={draft.subtitle_rule.target_format}
-                      onChange={(e) =>
-                        draft.subtitle_rule.rule === "keep_preferred_ocr_graphical" &&
-                        setDraft({
-                          ...draft,
-                          subtitle_rule: {
-                            ...draft.subtitle_rule,
-                            target_format: e.target.value as TargetSubtitleFormat,
-                          },
-                        })
-                      }
-                    >
-                      <option value="srt">SRT</option>
-                      <option value="ass">ASS</option>
-                      <option value="web_vtt">WebVTT</option>
-                    </select>
-                  </div>
+                  <>
+                    <div className="prop-row">
+                      <label className="prop-label">{t("presetEditor.ocrFormat")}</label>
+                      <select
+                        value={draft.subtitle_rule.target_format}
+                        onChange={(e) =>
+                          draft.subtitle_rule.rule === "keep_preferred_ocr_graphical" &&
+                          setDraft({
+                            ...draft,
+                            subtitle_rule: {
+                              ...draft.subtitle_rule,
+                              target_format: e.target.value as TargetSubtitleFormat,
+                            },
+                          })
+                        }
+                      >
+                        <option value="srt">SRT</option>
+                        <option value="ass">ASS</option>
+                        <option value="web_vtt">WebVTT</option>
+                      </select>
+                    </div>
+                    <div className="prop-row">
+                      <label className="prop-label">{t("presetEditor.ocrEngine")}</label>
+                      <select
+                        value={draft.subtitle_rule.engine ?? "paddle_ocr"}
+                        onChange={(e) =>
+                          draft.subtitle_rule.rule === "keep_preferred_ocr_graphical" &&
+                          setDraft({
+                            ...draft,
+                            subtitle_rule: {
+                              ...draft.subtitle_rule,
+                              engine: e.target.value as OcrEngineKind,
+                            },
+                          })
+                        }
+                      >
+                        <option value="paddle_ocr">
+                          PaddleOCR ({t("prop.ocr.tier.balanced")})
+                        </option>
+                        <option value="tesseract">
+                          Tesseract 5 ({t("prop.ocr.tier.faster")})
+                        </option>
+                        <option value="vision_llm">
+                          Vision-LLM ({t("prop.ocr.tier.best")})
+                        </option>
+                      </select>
+                    </div>
+                  </>
                 )}
 
                 <div className="prop-grid-2">

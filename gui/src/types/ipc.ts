@@ -257,11 +257,85 @@ export type NormalizedTrackAction =
       speed_conversion?: AudioSpeedConversion | null;
     }
   | { op: "extract_audio_core" }
-  | {
+  | TrackActionOcrSubtitle;
+
+export type OcrEngineKind = "paddle_ocr" | "tesseract" | "vision_llm";
+export type TesseractModelProfile = "best" | "fast";
+export type PaddleExecutionProvider = "auto" | "direct_ml" | "cpu";
+export type VisionLlmAcceleration = "auto" | "vulkan" | "cpu";
+
+export interface TesseractOcrParams {
+  model_profile: TesseractModelProfile;
+  psm?: number | null;
+  isolate_colors: boolean;
+}
+
+export interface PaddleOcrParams {
+  execution_provider: PaddleExecutionProvider;
+  det_db_thresh: number;
+  min_confidence: number;
+  isolate_colors: boolean;
+}
+
+export interface VisionLlmOcrParams {
+  acceleration: VisionLlmAcceleration;
+  temperature: number;
+  custom_prompt?: string | null;
+  isolate_colors: boolean;
+}
+
+export interface VisionLlmAddonStatus {
+  installed: boolean;
+  model_id: string;
+  model_name: string;
+  llama_version: string;
+  storage_dir: string;
+  disk_bytes: number;
+  download_bytes: number;
+  in_progress: boolean;
+}
+
+export interface OcrAddonProgressEvent {
+  stage: "downloading" | "verifying" | "extracting" | "completed" | "cancelled";
+  current_file: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_mb_s?: number | null;
+}
+
+export function defaultTesseractOcrParams(): TesseractOcrParams {
+  return { model_profile: "fast", psm: null, isolate_colors: true };
+}
+
+export function defaultPaddleOcrParams(): PaddleOcrParams {
+  return {
+    execution_provider: "auto",
+    det_db_thresh: 0.3,
+    min_confidence: 0.7,
+    isolate_colors: true,
+  };
+}
+
+export function defaultVisionLlmOcrParams(): VisionLlmOcrParams {
+  return {
+    acceleration: "auto",
+    temperature: 0.0,
+    custom_prompt: null,
+    isolate_colors: true,
+  };
+}
+
+export type TrackActionOcrSubtitle = {
       op: "ocr_subtitle";
       target_format: TargetSubtitleFormat;
       language?: string | null;
       fix_common_errors: boolean;
+      engine?: OcrEngineKind;
+      tesseract?: TesseractOcrParams;
+      paddle?: PaddleOcrParams;
+      vision_llm?: VisionLlmOcrParams;
+      auto_detect_assa_alignment?: boolean;
     };
 
 export function normalizeTrackAction(raw: TrackAction): NormalizedTrackAction {

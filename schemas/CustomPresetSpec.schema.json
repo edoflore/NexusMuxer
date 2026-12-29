@@ -448,6 +448,14 @@
             "target_format"
           ],
           "properties": {
+            "engine": {
+              "default": "paddle_ocr",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OcrEngineKind"
+                }
+              ]
+            },
             "fix_common_errors": {
               "default": true,
               "type": "boolean"
@@ -820,6 +828,31 @@
           "type": "string",
           "enum": [
             "ffmpeg_fast_remux"
+          ]
+        }
+      ]
+    },
+    "OcrEngineKind": {
+      "oneOf": [
+        {
+          "description": "Balanced default: local PP-OCRv5 Mobile ONNX (DirectML GPU or CPU).",
+          "type": "string",
+          "enum": [
+            "paddle_ocr"
+          ]
+        },
+        {
+          "description": "Faster built-in engine: local Tesseract 5 LSTM.",
+          "type": "string",
+          "enum": [
+            "tesseract"
+          ]
+        },
+        {
+          "description": "Best quality optional add-on: local Vision-LLM (`GLM-OCR 0.9B Q8_0` via llama.cpp).",
+          "type": "string",
+          "enum": [
+            "vision_llm"
           ]
         }
       ]

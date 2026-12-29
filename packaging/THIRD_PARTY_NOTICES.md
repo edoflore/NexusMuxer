@@ -1,4 +1,4 @@
-# NexusMuxer (NexMux) v1.7.0 - Third-Party Open-Source Notices
+# NexusMuxer (NexMux) v1.8.0 - Third-Party Open-Source Notices
 
 NexusMuxer distributes unmodified external command-line tools inside the isolated `tools/`
 directory (and Microsoft Visual C++ Redistributable x64 for Windows runtime support).
@@ -8,7 +8,7 @@ Full license texts and the Written Offer for Corresponding Source Code are bundl
 the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache-2.0.txt`,
 `MIT.txt`, `BSD-2-Clause.txt`, `SOURCE_OFFER.txt`).
 
-## Bundled Open-Source Tools (Pinned Versions in v1.7.0)
+## Bundled Open-Source Tools (Pinned Versions in v1.8.0)
 
 1. **FFmpeg & FFprobe** (BtbN Win64 GPL Shared Build, `n9.1-7-gb19b76de55`)
    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
@@ -70,15 +70,37 @@ the `licenses/` directory (`GPL-3.0.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt`, `Apache
     - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
     - Project: https://github.com/FFMS/ffms2/releases/tag/5.0
 
+16. **Tesseract OCR 5** (Official Windows x64 `5.5.6.20261219` + `tessdata_fast` core languages, isolated in `tools/tesseract/`)
+    - License: Apache License 2.0 (`licenses/Apache-2.0.txt`)
+    - Project: https://github.com/tesseract-ocr/tesseract | https://github.com/tesseract-ocr/tesseract/releases/tag/5.5.6
+
+17. **SubtitleEdit OCR Dictionaries** (version `v5.4.0`, isolated in `tools/subtitleedit/Dictionaries/`)
+    - License: GNU General Public License v3.0 (`licenses/GPL-3.0.txt`)
+    - Project: https://github.com/SubtitleEdit/subtitleedit/tree/v5.4.0/Dictionaries
+
+18. **PaddleOCR PP-OCRv5 Mobile ONNX Models** (via `RapidAI/RapidOCR` v3.10.0, isolated in `tools/ocr/models/`)
+    - License: Apache License 2.0 (`licenses/Apache-2.0.txt`)
+    - Project: https://github.com/PaddlePaddle/PaddleOCR | https://github.com/RapidAI/RapidOCR
+
+19. **ONNX Runtime DirectML & Python OCR Libraries** (`onnxruntime-directml` 1.24.4, `numpy` 2.6.0, `pillow` 13.0.0, isolated in `tools/ocr/pylibs/`)
+    - Licenses: MIT License (ONNX Runtime), BSD-3-Clause (NumPy), HPND (Pillow)
+    - Projects: https://github.com/microsoft/onnxruntime | https://numpy.org/ | https://python-pillow.org/
+
+## Optional On-Demand Add-on (Downloaded Only Upon User Request)
+
+20. **AI Vision-LLM OCR Add-on** (`ggml-org/llama.cpp` `b13791` Windows Vulkan + `ggml-org/GLM-OCR-GGUF` `GLM-OCR 0.9B Q8_0`)
+    - Licenses: MIT License (`licenses/MIT.txt`) for both `llama.cpp` and `GLM-OCR`
+    - Projects: https://github.com/ggml-org/llama.cpp | https://huggingface.co/ggml-org/GLM-OCR-GGUF
+
 ## Linked Open-Source Rust Libraries
 
-16. **dolby_vision** (`quietvoid/dovi_tool` crate, version `3.4.0`)
+21. **dolby_vision** (`quietvoid/dovi_tool` crate, version `3.4.0`)
     - License: MIT License (`licenses/MIT.txt`)
     - Project: https://crates.io/crates/dolby_vision
 
 ## Windows Runtime Redistributable
 
-17. **Microsoft Visual C++ 2015-2022 Redistributable (x64)**
+22. **Microsoft Visual C++ 2015-2022 Redistributable (x64)**
     - Distributed unmodified (`vc_redist.x64.exe`) and installed silently if missing on target Windows systems.
     - Subject to Microsoft Software License Terms for Microsoft Visual Studio.
 

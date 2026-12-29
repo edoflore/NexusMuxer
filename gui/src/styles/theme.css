@@ -3002,3 +3002,232 @@ textarea:disabled {
   color: var(--emerald-fg);
   font-weight: 500;
 }
+
+/* Local 3-tier Subtitle OCR selector & optional Vision-LLM add-on UI */
+.ocr-engine-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ocr-engine-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, opacity 120ms ease;
+}
+
+.ocr-engine-btn:hover {
+  border-color: var(--accent-blue);
+  background: var(--bg-hover);
+}
+
+.ocr-engine-btn.selected {
+  border-color: var(--accent-blue);
+  background: var(--bg-selected);
+  box-shadow: 0 0 0 1px var(--accent-blue);
+}
+
+.ocr-engine-btn.dimmed {
+  opacity: 0.52;
+}
+
+.ocr-engine-btn.dimmed.selected {
+  opacity: 0.9;
+  border-color: var(--accent-amber);
+  background: rgba(226, 164, 59, 0.14);
+  box-shadow: 0 0 0 1px var(--accent-amber);
+}
+
+.ocr-engine-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ocr-engine-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ocr-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.ocr-tier-badge.faster {
+  border-color: var(--accent-green);
+  color: var(--badge-hdr-fg);
+}
+
+.ocr-tier-badge.balanced {
+  border-color: var(--accent-blue);
+  color: var(--badge-atmos-fg);
+}
+
+.ocr-tier-badge.best {
+  border-color: var(--accent-amber);
+  color: var(--badge-warn-fg);
+}
+
+.ocr-params-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--bg-surface);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.ocr-params-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-prop-toggle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ocr-params-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ocr-params-reset {
+  background: none;
+  border: none;
+  padding: 0 2px;
+  color: var(--accent-blue);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ocr-params-reset:hover {
+  text-decoration: underline;
+}
+
+.ocr-params-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+}
+
+.ocr-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ocr-slider-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent-blue);
+}
+
+.ocr-slider-val {
+  width: 34px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.ocr-addon-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(226, 164, 59, 0.55);
+  border-radius: 3px;
+  background: rgba(226, 164, 59, 0.11);
+}
+
+.ocr-addon-notice-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--badge-warn-fg);
+}
+
+.ocr-addon-notice-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.ocr-addon-install-full {
+  width: 100%;
+  justify-content: center;
+}
+
+.ocr-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ocr-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ocr-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.ocr-progress-fill {
+  height: 100%;
+  background: var(--accent-blue);
+  transition: width 150ms ease;
+}
+
+.btn-danger-outline {
+  border-color: rgba(223, 90, 90, 0.65);
+  color: var(--text-danger);
+  background: transparent;
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  border-color: var(--accent-red);
+  background: rgba(223, 90, 90, 0.14);
+}

@@ -44,11 +44,14 @@ import type {
   MkvHeaderPatchSpec,
   MuxSubTab,
   MuxTabState,
+  OcrAddonProgressEvent,
   PresetInfo,
   SourceEntry,
   TrackAutoNamerConfig,
   TrackRowState,
+  VisionLlmAddonStatus,
 } from "../types/ipc";
+import { createDemuxSidecarsForTrack } from "../types/ipc";
 import {
   basename,
   containerExtension,
@@ -62,6 +65,7 @@ import {
   getMaxGpuParallelism,
   getTrackBadges,
   isExplorerPathUnreachable,
+  makeUid,
   recommendedCpuParallelism,
   replaceOutputExtension,
   suggestDemuxTargetDir,
@@ -104,6 +108,11 @@ interface MultiplexerViewProps {
   ) => Promise<void>;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onInspectSourcePath: (path: string) => void;
+  visionLlmStatus: VisionLlmAddonStatus | null;
+  visionLlmInstalling: boolean;
+  visionLlmProgress: OcrAddonProgressEvent | null;
+  onInstallVisionLlm: () => Promise<void>;
+  onCancelVisionLlmInstall: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
@@ -129,6 +138,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
   onResolveOutputPath,
   onOpenContextMenu,
   onInspectSourcePath,
+  visionLlmStatus,
+  visionLlmInstalling,
+  visionLlmProgress,
+  onInstallVisionLlm,
+  onCancelVisionLlmInstall,
   onNotify,
 }) => {
   const { t, localeMeta, translatePreset, formatTrackKind } = useI18n();
@@ -343,6 +357,90 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
     } catch (err) {
       onNotify("error", extractErrorMessage(err, t("common.unexpectedError")));
     }
+  };
+
+  const resetMultiplexerSettings = () => {
+    updateCurrent((prev) => {
+      const rebuiltTracks: TrackRowState[] = [];
+      prev.sources.forEach((src, sourceInputIndex) => {
+        for (const tr of src.graph.tracks) {
+          rebuiltTracks.push({
+            uid: makeUid("trk"),
+            sourceUid: src.uid,
+            sourceInputIndex,
+            track: tr,
+            lastActiveAction: { op: "copy" },
+            demuxSidecars: createDemuxSidecarsForTrack(tr, makeUid),
+            operation: {
+              source_input_index: sourceInputIndex,
+              source_track_index: tr.index,
+              action: { op: "copy" },
+              override_language: null,
+              override_title: null,
+              set_default: null,
+              set_forced: null,
+              set_flags: {},
+              delay_ms_override: null,
+              frame_rate_override: null,
+              demux_filename_override: null,
+            },
+          });
+        }
+      });
+      const firstPath = prev.sources[0]?.path;
+      return {
+        ...prev,
+        tracks: rebuiltTracks,
+        selectedSourceUid: prev.sources[0]?.uid ?? null,
+        selectedTrackUid: rebuiltTracks[0]?.uid ?? null,
+        selectedSidecarUid: null,
+        outputMode: "mux",
+        outputPath: firstPath ? suggestMuxOutputPath(firstPath, "matroska") : "",
+        demuxDir: "",
+        demuxCreateFolder: true,
+        demuxPrefix: "",
+        targetContainer: "matroska",
+        mp4Faststart: false,
+        mp4DvMuxer: "mp4_box",
+        blurayAsIso: false,
+        appliedPresetId: null,
+        presetDecisions: [],
+        presetWarnings: [],
+        validationReport: null,
+        dagPlan: null,
+        runAutoCropOnPlan: false,
+      };
+    });
+    onNotify("info", t("mux.resetSettingsDone"));
+  };
+
+  const clearMultiplexerTab = () => {
+    updateCurrent((prev) => ({
+      ...prev,
+      sources: [],
+      tracks: [],
+      selectedSourceUid: null,
+      selectedTrackUid: null,
+      selectedSidecarUid: null,
+      outputMode: "mux",
+      outputPath: "",
+      demuxDir: "",
+      demuxCreateFolder: true,
+      demuxPrefix: "",
+      targetContainer: "matroska",
+      mp4Faststart: false,
+      mp4DvMuxer: "mp4_box",
+      blurayAsIso: false,
+      appliedPresetId: null,
+      presetDecisions: [],
+      presetWarnings: [],
+      validationReport: null,
+      dagPlan: null,
+      runAutoCropOnPlan: false,
+      lastUndoSnapshotId: null,
+      activeSubTab: "workflow",
+    }));
+    onNotify("info", t("mux.clearTabDone"));
   };
 
   const removeSource = (sourceUid: string) => {
@@ -1044,6 +1142,29 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                     <span>{t("mux.sourceFilesTitle", { count: tab.sources.length })}</span>
                     <div className="panel-header-actions">
                       <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={tab.sources.length === 0 || tab.isBusy}
+                        title={t("mux.resetSettingsTooltip")}
+                        onClick={resetMultiplexerSettings}
+                      >
+                        <RotateCcw size={13} />
+                        <span>{t("mux.resetSettings")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={
+                          (tab.sources.length === 0 && !tab.outputPath.trim() && !tab.demuxDir.trim()) ||
+                          tab.isBusy
+                        }
+                        title={t("mux.clearTabTooltip")}
+                        onClick={clearMultiplexerTab}
+                      >
+                        <X size={13} />
+                        <span>{t("mux.clearTab")}</span>
+                      </button>
+                      <button
                         className="btn btn-sm"
                         disabled={tab.isBusy}
                         onClick={browseSourceFiles}
@@ -1563,6 +1684,11 @@ export const MultiplexerView: React.FC<MultiplexerViewProps> = React.memo(({
                   if (!src) return null;
                   return onDetectCrop(src.path);
                 }}
+                visionLlmStatus={visionLlmStatus}
+                visionLlmInstalling={visionLlmInstalling}
+                visionLlmProgress={visionLlmProgress}
+                onInstallVisionLlm={onInstallVisionLlm}
+                onCancelVisionLlmInstall={onCancelVisionLlmInstall}
               />
             </div>
           )}

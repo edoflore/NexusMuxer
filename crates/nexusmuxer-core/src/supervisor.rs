@@ -1091,7 +1091,10 @@ pub fn parse_progress_metrics(
                 parsed_eta_seconds: None,
             })
         }
-        ToolKind::DoviTool | ToolKind::Hdr10PlusTool | ToolKind::SubtitleEdit => {
+        ToolKind::DoviTool
+        | ToolKind::Hdr10PlusTool
+        | ToolKind::SubtitleEdit
+        | ToolKind::Tesseract => {
             let pct_idx = line.find('%')?;
             let before = line[..pct_idx].trim();
             let token = before

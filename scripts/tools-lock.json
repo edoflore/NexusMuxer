@@ -122,6 +122,66 @@
       "subdir": "vs/plugins",
       "license": "GPL-3.0",
       "source_code_url": "https://github.com/FFMS/ffms2/archive/refs/tags/5.0.tar.gz"
+    },
+    "tesseract": {
+      "version": "5.5.6.20261219",
+      "url": "https://github.com/tesseract-ocr/tesseract/releases/download/5.5.6/tesseract-ocr-w64-setup-5.5.6.20261219.exe",
+      "sha256": "094084a2c183be3b2d834ae5e15a942ebb85695ea164b1364e50d650c931d7e8",
+      "subdir": "tesseract",
+      "license": "Apache-2.0",
+      "source_code_url": "https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.6.tar.gz"
+    },
+    "tessdata_fast": {
+      "version": "main-core7",
+      "url": "https://github.com/tesseract-ocr/tessdata_fast",
+      "sha256": "multi-item-sha256-verified",
+      "subdir": "tesseract/tessdata_fast",
+      "license": "Apache-2.0",
+      "source_code_url": "https://github.com/tesseract-ocr/tessdata_fast",
+      "items": [
+        { "filename": "eng.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata", "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2" },
+        { "filename": "ita.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/ita.traineddata", "sha256": "b8f89e1e785118dac4d51ae042c029a64edb5c3ee42ef73027a6d412748d8827" },
+        { "filename": "fra.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/fra.traineddata", "sha256": "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca" },
+        { "filename": "deu.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/deu.traineddata", "sha256": "19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d" },
+        { "filename": "spa.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/spa.traineddata", "sha256": "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464" },
+        { "filename": "por.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/por.traineddata", "sha256": "c4932b937207a9514b7514d518b931a99938c02a28a5a5a553f8599ed58b7deb" },
+        { "filename": "rus.traineddata", "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata", "sha256": "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225" }
+      ]
+    },
+    "subtitleedit_dictionaries": {
+      "version": "v5.4.0",
+      "url": "https://github.com/SubtitleEdit/subtitleedit/archive/refs/tags/v5.4.0.tar.gz",
+      "sha256": "b4498121d002197a07173fd8a9039c3ada12f385075eb9bf554db280e8d83997",
+      "subdir": "subtitleedit/Dictionaries",
+      "license": "GPL-3.0",
+      "source_code_url": "https://github.com/SubtitleEdit/subtitleedit/archive/refs/tags/v5.4.0.tar.gz"
+    },
+    "paddleocr_pylibs": {
+      "version": "ort-dml-1.24.4",
+      "url": "https://pypi.org/",
+      "sha256": "multi-item-sha256-verified",
+      "subdir": "ocr/pylibs",
+      "license": "MIT / BSD-3-Clause / HPND",
+      "source_code_url": "https://github.com/microsoft/onnxruntime",
+      "items": [
+        { "filename": "onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl", "url": "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl", "sha256": "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614" },
+        { "filename": "numpy-2.6.0-cp312-cp312-win_amd64.whl", "url": "https://files.pythonhosted.org/packages/ae/11/23aa5d640f133b5927b5a013c2b1f05952e12b9ecd35ddc10026864119c9/numpy-2.6.0-cp312-cp312-win_amd64.whl", "sha256": "ab5d5c7f89194f1d0dc7c3595ec2394e47e3ff2633d954393bf2a2de84e209e4" },
+        { "filename": "pillow-13.0.0-cp312-cp312-win_amd64.whl", "url": "https://files.pythonhosted.org/packages/ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/pillow-13.0.0-cp312-cp312-win_amd64.whl", "sha256": "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b" }
+      ]
+    },
+    "paddleocr_models": {
+      "version": "PP-OCRv5-mobile-v3.10.0",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5",
+      "sha256": "multi-item-sha256-verified",
+      "subdir": "ocr/models",
+      "license": "Apache-2.0",
+      "source_code_url": "https://github.com/PaddlePaddle/PaddleOCR",
+      "items": [
+        { "filename": "ch_PP-OCRv5_det_mobile.onnx", "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx", "sha256": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae" },
+        { "filename": "latin_PP-OCRv5_rec_mobile.onnx", "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx", "sha256": "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a" },
+        { "filename": "eslav_PP-OCRv5_rec_mobile.onnx", "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile.onnx", "sha256": "08705d6721849b1347d26187f15a5e362c431963a2a62bfff4feac578c489aab" },
+        { "filename": "ch_PP-OCRv5_rec_mobile.onnx", "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx", "sha256": "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5" }
+      ]
     }
   },
   "redist": {

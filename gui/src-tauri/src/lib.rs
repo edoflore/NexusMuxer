@@ -1,4 +1,5 @@
 mod ipc_client;
+mod ocr_addon;
 mod updater;
 
 use ipc_client::{DaemonConnectionInfo, IpcClientManager, IpcCommandError};
@@ -787,6 +788,37 @@ async fn open_release_url(url: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to open release URL task: {e}"))?
 }
 
+#[tauri::command]
+fn get_vision_llm_addon_status(
+    addon_state: State<'_, Arc<ocr_addon::OcrAddonState>>,
+) -> ocr_addon::VisionLlmAddonStatus {
+    ocr_addon::get_status(&addon_state)
+}
+
+#[tauri::command]
+async fn install_vision_llm_addon(
+    app: AppHandle,
+    addon_state: State<'_, Arc<ocr_addon::OcrAddonState>>,
+) -> Result<ocr_addon::VisionLlmAddonStatus, String> {
+    let app_clone = app.clone();
+    let st = Arc::clone(addon_state.inner());
+    tokio::task::spawn_blocking(move || ocr_addon::install_addon(&app_clone, &st))
+        .await
+        .map_err(|e| format!("Vision-LLM install task failed: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_vision_llm_addon_install(addon_state: State<'_, Arc<ocr_addon::OcrAddonState>>) {
+    addon_state.request_cancel();
+}
+
+#[tauri::command]
+fn uninstall_vision_llm_addon(
+    addon_state: State<'_, Arc<ocr_addon::OcrAddonState>>,
+) -> Result<ocr_addon::VisionLlmAddonStatus, String> {
+    ocr_addon::uninstall_addon(&addon_state)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Session mutex held for the lifetime of the GUI: the Inno Setup installer/uninstaller
@@ -796,12 +828,14 @@ pub fn run() {
     let ipc_manager = Arc::new(IpcClientManager::default());
     let placement_state = Arc::new(WindowPlacementState::default());
     let updater_state = Arc::new(updater::UpdaterState::default());
+    let ocr_addon_state = Arc::new(ocr_addon::OcrAddonState::default());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ipc_manager)
         .manage(placement_state)
         .manage(updater_state)
+        .manage(ocr_addon_state)
         .setup(|app| {
             // Local filesystem cleanup only (zero network traffic).
             updater::cleanup_stale_update_files();
@@ -911,6 +945,10 @@ pub fn run() {
             download_and_install_update,
             cancel_update_download,
             open_release_url,
+            get_vision_llm_addon_status,
+            install_vision_llm_addon,
+            cancel_vision_llm_addon_install,
+            uninstall_vision_llm_addon,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to initialize NexusMuxer Tauri application");

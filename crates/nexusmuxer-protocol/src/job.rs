@@ -905,6 +905,130 @@ pub enum TargetAudioCodec {
     Opus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineKind {
+    /// Balanced default: local PP-OCRv5 Mobile ONNX (DirectML GPU or CPU).
+    #[default]
+    PaddleOcr,
+    /// Faster built-in engine: local Tesseract 5 LSTM.
+    Tesseract,
+    /// Best quality optional add-on: local Vision-LLM (`GLM-OCR 0.9B Q8_0` via llama.cpp).
+    VisionLlm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TesseractModelProfile {
+    Best,
+    #[default]
+    Fast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PaddleExecutionProvider {
+    #[default]
+    Auto,
+    DirectMl,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VisionLlmAcceleration {
+    #[default]
+    Auto,
+    Vulkan,
+    Cpu,
+}
+
+fn ocr_default_true() -> bool {
+    true
+}
+
+fn default_paddle_det_thresh() -> f32 {
+    0.30
+}
+
+fn default_paddle_min_conf() -> f32 {
+    0.70
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TesseractOcrParams {
+    #[serde(default)]
+    pub model_profile: TesseractModelProfile,
+    /// Optional Tesseract page segmentation mode (`None` = Auto; typical values: 6, 7, 11).
+    #[serde(default)]
+    pub psm: Option<u8>,
+    #[serde(default = "ocr_default_true")]
+    pub isolate_colors: bool,
+}
+
+impl Default for TesseractOcrParams {
+    fn default() -> Self {
+        Self {
+            model_profile: TesseractModelProfile::Fast,
+            psm: None,
+            isolate_colors: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PaddleOcrParams {
+    #[serde(default)]
+    pub execution_provider: PaddleExecutionProvider,
+    #[serde(default = "default_paddle_det_thresh")]
+    pub det_db_thresh: f32,
+    #[serde(default = "default_paddle_min_conf")]
+    pub min_confidence: f32,
+    #[serde(default = "ocr_default_true")]
+    pub isolate_colors: bool,
+}
+
+impl Default for PaddleOcrParams {
+    fn default() -> Self {
+        Self {
+            execution_provider: PaddleExecutionProvider::Auto,
+            det_db_thresh: 0.30,
+            min_confidence: 0.70,
+            isolate_colors: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct VisionLlmOcrParams {
+    #[serde(default)]
+    pub acceleration: VisionLlmAcceleration,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default = "ocr_default_true")]
+    pub isolate_colors: bool,
+}
+
+impl Default for VisionLlmOcrParams {
+    fn default() -> Self {
+        Self {
+            acceleration: VisionLlmAcceleration::Auto,
+            temperature: 0.0,
+            custom_prompt: None,
+            isolate_colors: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SubtitleOcrSpec {
@@ -912,6 +1036,32 @@ pub struct SubtitleOcrSpec {
     /// Language code for OCR / spell checking (e.g. "eng", "ita").
     pub language: Option<String>,
     pub fix_common_errors: bool,
+    /// Selected local OCR engine (`PaddleOcr` by default).
+    #[serde(default)]
+    pub engine: OcrEngineKind,
+    #[serde(default)]
+    pub tesseract: TesseractOcrParams,
+    #[serde(default)]
+    pub paddle: PaddleOcrParams,
+    #[serde(default)]
+    pub vision_llm: VisionLlmOcrParams,
+    #[serde(default)]
+    pub auto_detect_assa_alignment: bool,
+}
+
+impl Default for SubtitleOcrSpec {
+    fn default() -> Self {
+        Self {
+            target_format: TargetSubtitleFormat::Srt,
+            language: None,
+            fix_common_errors: true,
+            engine: OcrEngineKind::PaddleOcr,
+            tesseract: TesseractOcrParams::default(),
+            paddle: PaddleOcrParams::default(),
+            vision_llm: VisionLlmOcrParams::default(),
+            auto_detect_assa_alignment: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,20 +13,26 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Sun,
   Trash2,
   WifiOff,
+  X,
 } from "lucide-react";
+import { ipcApi } from "../api/ipcClient";
 import { LOCALE_METAS, useI18n, type Locale } from "../i18n";
 import { useTheme } from "../theme";
 import type {
   CleanupPolicy,
   HardwareCapabilities,
+  OcrAddonProgressEvent,
   ThemePreference,
   UpdateReleaseInfo,
+  VisionLlmAddonStatus,
 } from "../types/ipc";
 import {
   extractErrorMessage,
+  formatBytes,
   getMaxCpuParallelism,
   getMaxGpuParallelism,
   recommendedCpuParallelism,
@@ -52,6 +58,12 @@ interface SettingsViewProps {
   onClearSkippedVersion: () => Promise<void>;
   onManualCheckUpdates: () => Promise<void>;
   onOpenUpdateModal: () => void;
+  visionLlmStatus: VisionLlmAddonStatus | null;
+  visionLlmInstalling: boolean;
+  visionLlmProgress: OcrAddonProgressEvent | null;
+  onInstallVisionLlm: () => Promise<void>;
+  onCancelVisionLlmInstall: () => Promise<void>;
+  onUninstallVisionLlm: () => Promise<void>;
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
@@ -75,6 +87,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onClearSkippedVersion,
   onManualCheckUpdates,
   onOpenUpdateModal,
+  visionLlmStatus,
+  visionLlmInstalling,
+  visionLlmProgress,
+  onInstallVisionLlm,
+  onCancelVisionLlmInstall,
+  onUninstallVisionLlm,
   onNotify,
 }) => {
   const { locale, settingsPath, setLocale, t, tFor } = useI18n();
@@ -539,6 +557,144 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   : t("settings.parallel.noGpuDesc")}
               </span>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel-box">
+        <div className="panel-header">
+          <div className="prop-inline" style={{ gap: 6 }}>
+            <Sparkles size={14} />
+            <span>{t("ocrAddon.sectionTitle")}</span>
+          </div>
+          <span
+            className={`badge ${visionLlmStatus?.installed ? "badge-hdr" : "badge-info"}`}
+          >
+            {visionLlmStatus?.installed
+              ? t("ocrAddon.badgeInstalled", {
+                  size: formatBytes(visionLlmStatus.disk_bytes || visionLlmStatus.download_bytes),
+                })
+              : t("ocrAddon.badgeNotInstalled")}
+          </span>
+        </div>
+        <div className="prop-section-body" style={{ gap: 10 }}>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+            {t("ocrAddon.desc")}
+          </div>
+
+          <div
+            className="kv-info-grid"
+            style={{
+              padding: "8px 10px",
+              borderRadius: 3,
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <span className="prop-label">{t("ocrAddon.modelLabel")}</span>
+            <span className="mono">{visionLlmStatus?.model_name ?? "GLM-OCR 0.9B (Q8_0)"}</span>
+            <span className="prop-label">{t("ocrAddon.storagePathLabel")}</span>
+            <span className="mono" style={{ wordBreak: "break-all" }}>
+              {visionLlmStatus?.storage_dir ?? "%LOCALAPPDATA%\\NexusMuxer\\ocr-models\\vision-llm"}
+            </span>
+          </div>
+
+          {visionLlmInstalling && (
+            <div className="ocr-progress-wrap">
+              <div className="ocr-progress-meta">
+                <span>
+                  {visionLlmProgress
+                    ? visionLlmProgress.stage === "downloading"
+                      ? t("ocrAddon.stage.downloading", { file: visionLlmProgress.current_file })
+                      : visionLlmProgress.stage === "verifying"
+                        ? t("ocrAddon.stage.verifying", { file: visionLlmProgress.current_file })
+                        : visionLlmProgress.stage === "extracting"
+                          ? t("ocrAddon.stage.extracting", { file: visionLlmProgress.current_file })
+                          : visionLlmProgress.stage === "completed"
+                            ? t("ocrAddon.stage.completed")
+                            : t("ocrAddon.stage.cancelled")
+                    : "..."}
+                </span>
+                <span className="mono">
+                  {Math.round(visionLlmProgress?.percent ?? 0)}%
+                  {visionLlmProgress?.speed_mb_s != null
+                    ? ` • ${visionLlmProgress.speed_mb_s.toFixed(1)} MB/s`
+                    : ""}
+                </span>
+              </div>
+              <div className="ocr-progress-track">
+                <div
+                  className="ocr-progress-fill"
+                  style={{ width: `${Math.round(visionLlmProgress?.percent ?? 0)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            {visionLlmStatus?.installed && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (visionLlmStatus.storage_dir) {
+                    void ipcApi
+                      .openPathInExplorer(visionLlmStatus.storage_dir)
+                      .catch((err) => onNotify("error", extractErrorMessage(err)));
+                  }
+                }}
+              >
+                <FolderOpen size={14} />
+                <span>{t("ocrAddon.openFolder")}</span>
+              </button>
+            )}
+
+            {visionLlmInstalling ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void onCancelVisionLlmInstall()}
+              >
+                <X size={14} />
+                <span>{t("ocrAddon.cancelBtn")}</span>
+              </button>
+            ) : visionLlmStatus?.installed ? (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void onInstallVisionLlm()}
+                >
+                  <RefreshCw size={14} />
+                  <span>{t("ocrAddon.reinstallBtn")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger-outline"
+                  onClick={() => void onUninstallVisionLlm()}
+                >
+                  <Trash2 size={14} />
+                  <span>{t("ocrAddon.uninstallBtn")}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void onInstallVisionLlm()}
+              >
+                <Download size={14} />
+                <span>{t("ocrAddon.installBtn")}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -4,7 +4,7 @@ use crate::scratch::{
 use nexusmuxer_protocol::{
     AudioTranscodeSpec, ContainerFormat, DemuxSidecarKind, DolbyVisionProfile, DvConvertTargetProfile,
     DvProcessingMode, FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode,
-    HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, Rational,
+    HdrProcessingOp, IssueSeverity, JobOutputMode, JobSpec, MediaGraph, OcrEngineKind, Rational,
     TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction,
     TrackDetails, TrackKind, ValidationIssue, ValidationReport, VideoEncoderBackend,
     VideoFpsChangeMode, VideoHdrEncodeMode, VideoRateControl, VideoTranscodeSpec,
@@ -894,6 +894,75 @@ impl JobValidator {
                                 ),
                                 None,
                             );
+                        } else if s.is_graphical && !target_is_graphical {
+                            match ocr.engine {
+                                OcrEngineKind::Tesseract => {
+                                    required_tools.insert(ToolKind::Tesseract);
+                                    if crate::toolchain::resolve_ocr_python_and_script(tool_paths)
+                                        .is_none()
+                                    {
+                                        push_issue(
+                                            &mut issues,
+                                            IssueSeverity::Error,
+                                            "OCR_RUNNER_MISSING",
+                                            format!(
+                                                "Subtitle track #{}: local OCR runner (`tools/vs/python.exe` + `tools/ocr/nexmux_ocr.py`) was not found.",
+                                                track.index
+                                            ),
+                                            Some("Run `scripts/fetch-tools.ps1` or reinstall NexusMuxer."),
+                                        );
+                                    }
+                                }
+                                OcrEngineKind::PaddleOcr => {
+                                    let runner_ok =
+                                        crate::toolchain::resolve_ocr_python_and_script(tool_paths)
+                                            .is_some();
+                                    let det_ok =
+                                        crate::toolchain::resolve_paddle_models_dir(tool_paths)
+                                            .is_some_and(|d| {
+                                                d.join("ch_PP-OCRv5_det_mobile.onnx").is_file()
+                                            });
+                                    if !runner_ok || !det_ok {
+                                        push_issue(
+                                            &mut issues,
+                                            IssueSeverity::Error,
+                                            "OCR_PADDLE_MISSING",
+                                            format!(
+                                                "Subtitle track #{}: bundled PaddleOCR PP-OCRv5 ONNX runtime/models were not found in `tools/ocr/`.",
+                                                track.index
+                                            ),
+                                            Some("Run `scripts/fetch-tools.ps1` or switch OCR engine to Tesseract 5."),
+                                        );
+                                    }
+                                }
+                                OcrEngineKind::VisionLlm => {
+                                    if crate::toolchain::resolve_ocr_python_and_script(tool_paths)
+                                        .is_none()
+                                    {
+                                        push_issue(
+                                            &mut issues,
+                                            IssueSeverity::Error,
+                                            "OCR_RUNNER_MISSING",
+                                            format!(
+                                                "Subtitle track #{}: local OCR runner (`tools/vs/python.exe` + `tools/ocr/nexmux_ocr.py`) was not found.",
+                                                track.index
+                                            ),
+                                            Some("Run `scripts/fetch-tools.ps1` or reinstall NexusMuxer."),
+                                        );
+                                    } else if !crate::toolchain::is_vision_llm_addon_installed() {
+                                        push_issue(
+                                            &mut issues,
+                                            IssueSeverity::Error,
+                                            "OCR_VISION_LLM_NOT_INSTALLED",
+                                            format!(
+                                                "Subtitle track #{}: optional local Vision-LLM OCR add-on (GLM-OCR 0.9B Q8_0) is not installed.",
+                                                track.index
+                                            ),
+                                            Some("Install the Vision-LLM add-on from Track Properties or Settings, or choose PaddleOCR / Tesseract 5."),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3866,8 +3935,27 @@ mod tests {
 
     #[test]
     fn validates_graphical_and_webm_subtitle_target_formats() {
+        let fake_root = std::env::temp_dir().join(format!(
+            "nexmux_val_ocr_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tools_dir = fake_root.join("tools");
+        let vs_dir = tools_dir.join("vs");
+        let ocr_dir = tools_dir.join("ocr");
+        let models_dir = ocr_dir.join("models");
+        let se_dir = tools_dir.join("subtitleedit");
+        std::fs::create_dir_all(&vs_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&se_dir).unwrap();
+        std::fs::write(vs_dir.join("python.exe"), b"").unwrap();
+        std::fs::write(ocr_dir.join("nexmux_ocr.py"), b"").unwrap();
+        std::fs::write(models_dir.join("ch_PP-OCRv5_det_mobile.onnx"), b"").unwrap();
+        let se_exe = se_dir.join("seconv.exe");
+        std::fs::write(&se_exe, b"").unwrap();
+
         let g = sample_mkv_graph();
-        let tools = all_tools();
+        let mut tools = all_tools();
+        tools.insert(ToolKind::SubtitleEdit, se_exe);
         let hw = HardwareCapabilities::default();
         let scratch = std::env::temp_dir();
 
@@ -3884,6 +3972,7 @@ mod tests {
                         target_format,
                         language: Some("eng".into()),
                         fix_common_errors: false,
+                        ..Default::default()
                     }),
                     override_language: None,
                     override_title: None,

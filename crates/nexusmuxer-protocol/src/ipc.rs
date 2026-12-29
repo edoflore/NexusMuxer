@@ -6,9 +6,9 @@ use crate::hdr::{
 };
 use crate::job::{
     CleanupPolicy, DagPlan, DvConvertTargetProfile, FelBakeEncoderBackend, Hdr10PlusPeakSource,
-    JobSpec, MkvHeaderPatchResult, MkvHeaderPatchSpec, Mp4DvMuxerMode, TargetAudioCodec,
-    TargetSubtitleFormat, TargetVideoCodec, TrackAutoNamerConfig, ValidationReport,
-    VideoEncoderBackend,
+    JobSpec, MkvHeaderPatchResult, MkvHeaderPatchSpec, Mp4DvMuxerMode, OcrEngineKind,
+    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, TrackAutoNamerConfig,
+    ValidationReport, VideoEncoderBackend,
 };
 use crate::media::{ContainerFormat, MediaGraph};
 use crate::toolchain::ToolchainStatus;
@@ -508,6 +508,8 @@ pub enum CustomSubtitleRule {
         target_format: TargetSubtitleFormat,
         #[serde(default = "default_true")]
         fix_common_errors: bool,
+        #[serde(default)]
+        engine: OcrEngineKind,
     },
     DropAll,
 }

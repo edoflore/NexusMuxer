@@ -383,6 +383,12 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $StagingDir "redist") -Force | Out-Null
 
         Copy-Item -Path $ReleaseExe -Destination $StagedBackendExe -Force
+        $OcrScriptSrc = Join-Path $RootDir "scripts\ocr\nexmux_ocr.py"
+        if (Test-Path $OcrScriptSrc) {
+            $OcrToolsDst = Join-Path $ToolsSrcDir "ocr"
+            New-Item -ItemType Directory -Path $OcrToolsDst -Force | Out-Null
+            Copy-Item -Path $OcrScriptSrc -Destination (Join-Path $OcrToolsDst "nexmux_ocr.py") -Force
+        }
         Copy-Item -Path (Join-Path $ToolsSrcDir "*") -Destination (Join-Path $StagingDir "tools") -Recurse -Force
         Copy-Item -Path (Join-Path $SchemasDir "*.json") -Destination (Join-Path $StagingDir "schemas") -Force
         Copy-Item -Path (Join-Path $RootDir "packaging\THIRD_PARTY_NOTICES.md") -Destination (Join-Path $StagingDir "licenses\THIRD_PARTY_NOTICES.md") -Force
@@ -443,8 +449,8 @@ Main CLI Commands (from Command Prompt or PowerShell):
 
 Directories:
   bin\        Back-end daemon and CLI (nexusmuxer.exe + nexmux.exe alias)
-  tools\      Isolated open-source toolchain (FFmpeg, MKVToolNix, GPAC MP4Box, dovi_tool, NVEncC, QSVEncC, VCEEncC, SeConv, VapourSynth, felbaker, ffms2, etc.)
-  schemas\    IPC protocol v1.13.0 JSON Schemas
+  tools\      Isolated open-source toolchain (FFmpeg, MKVToolNix, GPAC MP4Box, dovi_tool, NVEncC, QSVEncC, VCEEncC, SeConv, Tesseract 5, PaddleOCR ONNX, VapourSynth, felbaker, ffms2, etc.)
+  schemas\    IPC protocol v1.14.0 JSON Schemas
   licenses\   Full open-source licenses (GPL, LGPL, Apache, MIT, BSD) and written source offer
   redist\     Microsoft Visual C++ 2015-2022 Redistributable (x64)
 "@

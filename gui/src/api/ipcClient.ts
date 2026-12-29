@@ -36,6 +36,8 @@ import type {
   UpdateProgressEvent,
   UpdateReleaseInfo,
   ValidationReport,
+  VisionLlmAddonStatus,
+  OcrAddonProgressEvent,
 } from "../types/ipc";
 
 type IpcDataByType = {
@@ -286,6 +288,15 @@ export const ipcApi = {
       "output_path_resolved"
     ),
 
+  getVisionLlmAddonStatus: () =>
+    invoke<VisionLlmAddonStatus>("get_vision_llm_addon_status"),
+  installVisionLlmAddon: () =>
+    invoke<VisionLlmAddonStatus>("install_vision_llm_addon"),
+  cancelVisionLlmAddonInstall: () =>
+    invoke<void>("cancel_vision_llm_addon_install"),
+  uninstallVisionLlmAddon: () =>
+    invoke<VisionLlmAddonStatus>("uninstall_vision_llm_addon"),
+
   onJobEvent: (cb: (ev: JobEvent) => void): Promise<UnlistenFn> =>
     listen<JobEvent>("nexusmuxer://job-event", (event) => cb(event.payload)),
   onAnalysisProgress: (cb: (ev: AnalysisProgressEvent) => void): Promise<UnlistenFn> =>
@@ -294,6 +305,8 @@ export const ipcApi = {
     listen<DaemonStatusEvent>("nexusmuxer://daemon-status", (event) => cb(event.payload)),
   onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>("nexusmuxer://update-progress", (event) => cb(event.payload)),
+  onOcrAddonProgress: (cb: (ev: OcrAddonProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<OcrAddonProgressEvent>("nexusmuxer://ocr-addon-progress", (event) => cb(event.payload)),
 };
 
 export type { ToolchainStatus, HardwareCapabilities };

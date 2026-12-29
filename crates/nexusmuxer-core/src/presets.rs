@@ -852,18 +852,21 @@ impl RuleEngine {
                             CustomSubtitleRule::KeepPreferredOcrGraphical {
                                 target_format,
                                 fix_common_errors,
+                                engine,
                             } => {
                                 if !track_matches_langs(t, &langs) {
                                     TrackAction::Drop
                                 } else if is_graphical {
                                     decisions.push(format!(
-                                        "Input #{in_idx} Subtitle #{}: OCR -> {target_format:?}.",
+                                        "Input #{in_idx} Subtitle #{}: OCR ({engine:?}) -> {target_format:?}.",
                                         t.index
                                     ));
                                     TrackAction::OcrSubtitle(SubtitleOcrSpec {
                                         target_format: *target_format,
                                         language: t.language.clone(),
                                         fix_common_errors: *fix_common_errors,
+                                        engine: *engine,
+                                        ..Default::default()
                                     })
                                 } else {
                                     TrackAction::Copy
@@ -1143,7 +1146,7 @@ fn build_universal_mp4(
                     );
                     if is_graphical {
                         decisions.push(format!(
-                            "Input #{in_idx} Subtitle #{}: graphical subtitle unsupported in MP4 -> SRT OCR via seconv.",
+                            "Input #{in_idx} Subtitle #{}: graphical subtitle unsupported in MP4 -> SRT OCR (PaddleOCR).",
                             t.index
                         ));
                         track_ops.push(base_op(
@@ -1153,6 +1156,7 @@ fn build_universal_mp4(
                                 target_format: TargetSubtitleFormat::Srt,
                                 language: t.language.clone(),
                                 fix_common_errors: true,
+                                ..Default::default()
                             }),
                             None,
                             Some(t.is_forced),
@@ -1831,6 +1835,7 @@ mod tests {
             subtitle_rule: CustomSubtitleRule::KeepPreferredOcrGraphical {
                 target_format: TargetSubtitleFormat::Srt,
                 fix_common_errors: true,
+                engine: nexusmuxer_protocol::OcrEngineKind::PaddleOcr,
             },
             keep_chapters: true,
             keep_attachments: false,

@@ -418,24 +418,124 @@ fn find_in_system_path(filename: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the `tools/` root directory from any tool binary located directly in `tools/`
+/// or in an isolated subdirectory (e.g. `tools\subtitleedit\seconv.exe` or
+/// `tools\vs\Lib\site-packages\vapoursynth\vspipe.exe`).
+pub fn resolve_tools_root_from_tool(tool_path: &Path) -> Option<PathBuf> {
+    let mut cur = tool_path.parent();
+    while let Some(dir) = cur {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("tools") {
+                return Some(dir.to_path_buf());
+            }
+        }
+        cur = dir.parent();
+    }
+    tool_path
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+}
+
+/// Resolves the `tools/` root directory from the resolved `tool_paths` map.
+pub fn resolve_tools_root(tools: &HashMap<ToolKind, PathBuf>) -> Option<PathBuf> {
+    for kind in [
+        ToolKind::VsPipe,
+        ToolKind::SubtitleEdit,
+        ToolKind::Tesseract,
+        ToolKind::Ffmpeg,
+        ToolKind::MkvMerge,
+    ] {
+        if let Some(path) = tools.get(&kind) {
+            if let Some(root) = resolve_tools_root_from_tool(path) {
+                if root.is_dir() {
+                    return Some(root);
+                }
+            }
+        }
+    }
+    ToolchainConfig::default().portable_tools_dir
+}
+
+/// Locates the bundled embedded Python interpreter (`tools\vs\python.exe`) and
+/// unified local OCR runner script (`tools\ocr\nexmux_ocr.py`).
+pub fn resolve_ocr_python_and_script(
+    tools: &HashMap<ToolKind, PathBuf>,
+) -> Option<(PathBuf, PathBuf)> {
+    let root = resolve_tools_root(tools)?;
+    let python = root.join("vs").join("python.exe");
+    let script = root.join("ocr").join("nexmux_ocr.py");
+    if python.is_file() && script.is_file() {
+        Some((python, script))
+    } else {
+        None
+    }
+}
+
+/// Locates the bundled PP-OCRv5 Mobile ONNX models directory (`tools\ocr\models`).
+pub fn resolve_paddle_models_dir(tools: &HashMap<ToolKind, PathBuf>) -> Option<PathBuf> {
+    let root = resolve_tools_root(tools)?;
+    let dir = root.join("ocr").join("models");
+    dir.is_dir().then_some(dir)
+}
+
+/// Locates the bundled SubtitleEdit OCR dictionaries directory (`tools\subtitleedit\Dictionaries`).
+pub fn resolve_se_dictionaries_dir(tools: &HashMap<ToolKind, PathBuf>) -> Option<PathBuf> {
+    if let Some(se_bin) = tools.get(&ToolKind::SubtitleEdit) {
+        if let Some(se_dir) = se_bin.parent() {
+            let direct = se_dir.join("Dictionaries");
+            if direct.is_dir() {
+                return Some(direct);
+            }
+        }
+    }
+    let root = resolve_tools_root(tools)?;
+    let dir = root.join("subtitleedit").join("Dictionaries");
+    dir.is_dir().then_some(dir)
+}
+
+/// Returns true when the optional local Vision-LLM OCR add-on (`GLM-OCR 0.9B Q8_0`
+/// + `llama-server.exe`) is completely installed and verified on disk.
+pub fn is_vision_llm_addon_installed() -> bool {
+    let Some(dir) = nexusmuxer_win32::vision_llm_addon_dir() else {
+        return false;
+    };
+    dir.join("bin").join("llama-server.exe").is_file()
+        && dir.join("GLM-OCR-Q8_0.gguf").is_file()
+        && dir.join("mmproj-GLM-OCR-Q8_0.gguf").is_file()
+        && dir.join("manifest.json").is_file()
+}
+
 /// Applies tool-specific runtime environment tweaks:
 /// - For rigaya GPU encoders (`NVEncC`, `QSVEncC`, `VCEEncC`), prepends `tools\ffmpeg` to `PATH`.
-/// - For VapourSynth `vspipe.exe`, prepends both the VapourSynth package dir and `tools\vs`
-///   (containing `python312.dll`) to `PATH` and isolates Python from host user-site packages.
+/// - For SubtitleEdit (`seconv.exe`), prepends sibling `tools\tesseract` to `PATH` if present.
+/// - For VapourSynth `vspipe.exe` or embedded `python.exe` (used by `nexmux_ocr.py`),
+///   isolates Python from host packages and wires `tools\ocr\pylibs` on `PYTHONPATH`.
 pub fn apply_tool_runtime_env(
     cmd: &mut Command,
     tool: ToolKind,
     program: &Path,
     ffmpeg_bin_hint: Option<&Path>,
 ) {
-    if tool == ToolKind::VsPipe {
+    let is_embedded_python = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("python.exe"));
+
+    if tool == ToolKind::VsPipe || is_embedded_python {
         let mut paths = Vec::new();
-        if let Some(vp_dir) = program.parent() {
-            paths.push(vp_dir.to_path_buf());
-            // tools\vs\Lib\site-packages\vapoursynth\vspipe.exe -> tools\vs
-            if let Some(vs_root) = vp_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                if vs_root.is_dir() && !paths.contains(&vs_root.to_path_buf()) {
-                    paths.push(vs_root.to_path_buf());
+        if let Some(bin_dir) = program.parent() {
+            paths.push(bin_dir.to_path_buf());
+            if tool == ToolKind::VsPipe {
+                // tools\vs\Lib\site-packages\vapoursynth\vspipe.exe -> tools\vs
+                if let Some(vs_root) = bin_dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    if vs_root.is_dir() && !paths.contains(&vs_root.to_path_buf()) {
+                        paths.push(vs_root.to_path_buf());
+                    }
                 }
             }
         }
@@ -450,8 +550,42 @@ pub fn apply_tool_runtime_env(
             cmd.env("PATH", joined);
         }
         cmd.env("PYTHONNOUSERSITE", "1");
-        cmd.env_remove("PYTHONPATH");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         cmd.env_remove("PYTHONHOME");
+        if is_embedded_python {
+            if let Some(tools_root) = resolve_tools_root_from_tool(program) {
+                let pylibs = tools_root.join("ocr").join("pylibs");
+                if pylibs.is_dir() {
+                    cmd.env("PYTHONPATH", pylibs);
+                } else {
+                    cmd.env_remove("PYTHONPATH");
+                }
+            } else {
+                cmd.env_remove("PYTHONPATH");
+            }
+        } else {
+            cmd.env_remove("PYTHONPATH");
+        }
+        return;
+    }
+
+    if tool == ToolKind::SubtitleEdit {
+        if let Some(tools_root) = resolve_tools_root_from_tool(program) {
+            let tess_dir = tools_root.join("tesseract");
+            if tess_dir.is_dir() {
+                let mut paths = vec![tess_dir];
+                if let Some(existing) = std::env::var_os("PATH") {
+                    for p in std::env::split_paths(&existing) {
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
         return;
     }
 
@@ -502,7 +636,8 @@ async fn query_tool_version(kind: ToolKind, bin_path: &Path) -> Result<String, S
         | ToolKind::NvEncC
         | ToolKind::QsvEncC
         | ToolKind::VceEncC
-        | ToolKind::SubtitleEdit => &["--version"],
+        | ToolKind::SubtitleEdit
+        | ToolKind::Tesseract => &["--version"],
         ToolKind::MediaInfoCli => &["--Version"],
         ToolKind::VsPipe => &["--version"],
         // tsMuxeR prints its version when invoked with no arguments.

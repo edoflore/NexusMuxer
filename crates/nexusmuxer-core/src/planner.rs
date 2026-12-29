@@ -7,11 +7,12 @@ use nexusmuxer_protocol::{
     AudioTranscodeSpec, AutoCropResult, ContainerFormat, CropBox, DemuxSidecarKind,
     DemuxSidecarSpec, DolbyVisionProfile, DvConvertTargetProfile, DvProcessingMode,
     FelBakeEncoderBackend, HardwareCapabilities, Hdr10PlusProcessingMode, HdrProcessingOp,
-    JobOutputMode, JobSpec, MediaGraph, Mp4DvMuxerMode, NodeResource, Rational,
-    SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec, TargetAudioCodec,
-    TargetSubtitleFormat, TargetVideoCodec, ToolKind, Track, TrackAction, TrackDetails, TrackKind,
-    TrackOperation, VideoCropMode, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode,
-    VideoRateControl, VideoTranscodeSpec, TrackFlagsOverride,
+    JobOutputMode, JobSpec, MediaGraph, Mp4DvMuxerMode, NodeResource, OcrEngineKind,
+    PaddleExecutionProvider, Rational, SpeedConversionPreset, SubtitleFormat, SubtitleOcrSpec,
+    TargetAudioCodec, TargetSubtitleFormat, TargetVideoCodec, TesseractModelProfile, ToolKind,
+    Track, TrackAction, TrackDetails, TrackFlagsOverride, TrackKind, TrackOperation,
+    VideoCropMode, VideoEncoderBackend, VideoFpsChangeMode, VideoHdrEncodeMode, VideoRateControl,
+    VideoTranscodeSpec, VisionLlmAcceleration,
 };
 use nexusmuxer_win32::ProcessPriority;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -5806,8 +5807,6 @@ impl<'a> PlanBuilder<'a> {
         is_demux_mode: bool,
         recal_opt: Option<InputSpeedRecalibration>,
     ) -> Result<(PathBuf, Vec<String>, String), PlanError> {
-        let seconv_bin = self.tool(ToolKind::SubtitleEdit)?;
-
         let (ext, se_fmt, codec_hint) = match ocr.target_format {
             TargetSubtitleFormat::Srt => ("srt", "SubRip", "S_TEXT/UTF8".to_string()),
             TargetSubtitleFormat::Ass => ("ass", "AdvancedSubStationAlpha", "S_TEXT/ASS".to_string()),
@@ -5840,8 +5839,8 @@ impl<'a> PlanBuilder<'a> {
         let target_is_graphical = ocr.target_format.is_graphical();
         let needs_ocr = is_graphical && !target_is_graphical;
 
-        // SubtitleEdit CLI requires the .idx index file to decode VobSub streams (.sub + .idx)
-        let seconv_input = if is_vobsub_src {
+        // Subtitle bitmap decoders require the .idx index file to decode VobSub streams (.sub + .idx).
+        let ocr_input = if is_vobsub_src {
             extracted_path.with_extension("idx")
         } else {
             extracted_path
@@ -5854,52 +5853,270 @@ impl<'a> PlanBuilder<'a> {
             .or(track.language.as_deref())
             .and_then(normalize_ocr_language_code);
 
-        let seconv_produced = out_stage_dir.join(format!("sub_op{op_idx}.{ext}"));
         let final_primary = if is_demux_mode {
             self.demux_target_path(op, track, ext)
         } else {
             self.workspace.join(format!("sub_conv_op{op_idx}.{ext}"))
         };
 
+        let dict_dir = crate::toolchain::resolve_se_dictionaries_dir(self.tool_paths);
+
+        if needs_ocr {
+            let (python_bin, ocr_script) =
+                crate::toolchain::resolve_ocr_python_and_script(self.tool_paths).ok_or_else(|| {
+                    PlanError::InvalidOperation(
+                        "Local OCR runner (`tools/vs/python.exe` + `tools/ocr/nexmux_ocr.py`) not found in toolchain."
+                            .to_string(),
+                    )
+                })?;
+
+            let needs_post_process = ocr.fix_common_errors
+                || ocr.target_format != TargetSubtitleFormat::Srt
+                || recal_opt.is_some();
+
+            let raw_srt_path = if needs_post_process {
+                ocr_stage_dir.join(format!("raw_ocr_op{op_idx}.srt"))
+            } else {
+                final_primary.clone()
+            };
+
+            let mut ocr_args = vec![
+                ocr_script.display().to_string(),
+                "--input".into(),
+                ocr_input.display().to_string(),
+                "--output".into(),
+                raw_srt_path.display().to_string(),
+            ];
+
+            let (engine_arg, engine_label, node_tool, node_resource, isolate_colors) =
+                match ocr.engine {
+                    OcrEngineKind::PaddleOcr => {
+                        let models_dir =
+                            crate::toolchain::resolve_paddle_models_dir(self.tool_paths)
+                            .ok_or_else(|| {
+                                PlanError::InvalidOperation(
+                                    "Bundled PaddleOCR PP-OCRv5 models (`tools/ocr/models`) not found."
+                                        .to_string(),
+                                )
+                            })?;
+                        let provider = match ocr.paddle.execution_provider {
+                            PaddleExecutionProvider::Auto => "auto",
+                            PaddleExecutionProvider::DirectMl => "directml",
+                            PaddleExecutionProvider::Cpu => "cpu",
+                        };
+                        ocr_args.extend([
+                            "--engine".into(),
+                            "paddle".into(),
+                            "--paddle-models-dir".into(),
+                            models_dir.display().to_string(),
+                            "--paddle-provider".into(),
+                            provider.into(),
+                            "--det-thresh".into(),
+                            format!("{:.2}", ocr.paddle.det_db_thresh.clamp(0.10, 0.60)),
+                            "--min-conf".into(),
+                            format!("{:.2}", ocr.paddle.min_confidence.clamp(0.50, 0.95)),
+                        ]);
+                        (
+                            "paddle",
+                            "PaddleOCR",
+                            ToolKind::SubtitleEdit,
+                            NodeResource::CpuIo,
+                            ocr.paddle.isolate_colors,
+                        )
+                    }
+                    OcrEngineKind::Tesseract => {
+                        let tess_bin = self.tool(ToolKind::Tesseract)?;
+                        let tess_root = tess_bin.parent().ok_or_else(|| {
+                            PlanError::InvalidOperation(
+                                "Unable to resolve Tesseract root directory.".to_string(),
+                            )
+                        })?;
+                        let preferred_dir = match ocr.tesseract.model_profile {
+                            TesseractModelProfile::Best => tess_root.join("tessdata_best"),
+                            TesseractModelProfile::Fast => tess_root.join("tessdata_fast"),
+                        };
+                        let tessdata_dir = if preferred_dir.is_dir() {
+                            preferred_dir
+                        } else if tess_root.join("tessdata_fast").is_dir() {
+                            tess_root.join("tessdata_fast")
+                        } else if tess_root.join("tessdata_best").is_dir() {
+                            tess_root.join("tessdata_best")
+                        } else if tess_root.join("tessdata").is_dir() {
+                            tess_root.join("tessdata")
+                        } else {
+                            return Err(PlanError::InvalidOperation(
+                                "Tesseract traineddata directory (`tessdata_fast`) not found."
+                                    .to_string(),
+                            ));
+                        };
+                        ocr_args.extend([
+                            "--engine".into(),
+                            "tesseract".into(),
+                            "--tesseract-bin".into(),
+                            tess_bin.display().to_string(),
+                            "--tessdata-dir".into(),
+                            tessdata_dir.display().to_string(),
+                        ]);
+                        if let Some(psm) = ocr.tesseract.psm {
+                            ocr_args.extend(["--psm".into(), psm.to_string()]);
+                        }
+                        (
+                            "tesseract",
+                            "Tesseract 5",
+                            ToolKind::Tesseract,
+                            NodeResource::CpuIo,
+                            ocr.tesseract.isolate_colors,
+                        )
+                    }
+                    OcrEngineKind::VisionLlm => {
+                        if !crate::toolchain::is_vision_llm_addon_installed() {
+                            return Err(PlanError::InvalidOperation(
+                                "Optional local Vision-LLM OCR add-on (GLM-OCR 0.9B Q8_0) is not installed."
+                                    .to_string(),
+                            ));
+                        }
+                        let vlm_dir =
+                            nexusmuxer_win32::vision_llm_addon_dir().ok_or_else(|| {
+                                PlanError::InvalidOperation(
+                                    "Unable to resolve local Vision-LLM add-on directory."
+                                        .to_string(),
+                                )
+                            })?;
+                        let accel = match ocr.vision_llm.acceleration {
+                            VisionLlmAcceleration::Auto => "auto",
+                            VisionLlmAcceleration::Vulkan => "vulkan",
+                            VisionLlmAcceleration::Cpu => "cpu",
+                        };
+                        let resource = if matches!(
+                            ocr.vision_llm.acceleration,
+                            VisionLlmAcceleration::Cpu
+                        ) {
+                            NodeResource::CpuIo
+                        } else {
+                            NodeResource::Gpu
+                        };
+                        ocr_args.extend([
+                            "--engine".into(),
+                            "vision_llm".into(),
+                            "--vlm-dir".into(),
+                            vlm_dir.display().to_string(),
+                            "--vlm-accel".into(),
+                            accel.into(),
+                            "--vlm-temp".into(),
+                            format!("{:.2}", ocr.vision_llm.temperature.clamp(0.0, 0.5)),
+                        ]);
+                        if let Some(prompt) = ocr
+                            .vision_llm
+                            .custom_prompt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ocr_args.extend(["--vlm-prompt".into(), prompt.to_string()]);
+                        }
+                        (
+                            "vision_llm",
+                            "Vision-LLM",
+                            ToolKind::SubtitleEdit,
+                            resource,
+                            ocr.vision_llm.isolate_colors,
+                        )
+                    }
+                };
+            let _ = engine_arg;
+
+            ocr_args.extend([
+                "--lang".into(),
+                resolved_lang.clone().unwrap_or_else(|| "eng".into()),
+                if isolate_colors {
+                    "--isolate-colors".into()
+                } else {
+                    "--no-isolate-colors".into()
+                },
+            ]);
+            if ocr.auto_detect_assa_alignment && ocr.target_format == TargetSubtitleFormat::Ass {
+                ocr_args.push("--auto-assa-alignment".into());
+            }
+
+            let n_ocr = format!("subtitle_ocr_op{op_idx}");
+            self.nodes.push(ExecutableNode {
+                id: n_ocr.clone(),
+                label: format!(
+                    "OCR subtitle track #{} ({engine_label}) -> .srt",
+                    track.index
+                ),
+                tool: node_tool,
+                resource: node_resource,
+                program: python_bin,
+                args: ocr_args,
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: demux_dep.into_iter().collect(),
+                expected_outputs: vec![raw_srt_path.clone()],
+                atomic_commits: Vec::new(),
+                duration_hint_ms: None,
+            });
+
+            if !needs_post_process {
+                return Ok((final_primary, vec![n_ocr], codec_hint));
+            }
+
+            let seconv_bin = self.tool(ToolKind::SubtitleEdit)?;
+            let seconv_produced = out_stage_dir.join(format!("raw_ocr_op{op_idx}.{ext}"));
+            let mut post_args = vec![
+                raw_srt_path.display().to_string(),
+                se_fmt.into(),
+                format!("--output-folder:{}", out_stage_dir.display()),
+                "--overwrite".into(),
+                "--no-language-suffix".into(),
+            ];
+            if ocr.fix_common_errors {
+                post_args.push("--fix-common-errors".into());
+                if let Some(lang) = &resolved_lang {
+                    post_args.push(format!("--fce-language:{lang}"));
+                }
+                if let Some(dd) = &dict_dir {
+                    post_args.push(format!("--dictionary-folder:{}", dd.display()));
+                }
+            }
+            if let Some(recal) = recal_opt {
+                post_args.push(format!("--change-speed:{:.6}", recal.speed_factor * 100.0));
+            }
+
+            let n_post = format!("subtitle_post_op{op_idx}");
+            self.nodes.push(ExecutableNode {
+                id: n_post.clone(),
+                label: format!(
+                    "Post-process subtitle track #{} -> {:?} (seconv)",
+                    track.index, ocr.target_format
+                ),
+                tool: ToolKind::SubtitleEdit,
+                resource: NodeResource::CpuIo,
+                program: seconv_bin,
+                args: post_args,
+                working_dir: None,
+                pipe_producer: None,
+                depends_on: vec![n_ocr],
+                expected_outputs: vec![final_primary.clone()],
+                atomic_commits: vec![(seconv_produced, final_primary.clone())],
+                duration_hint_ms: None,
+            });
+
+            return Ok((final_primary, vec![n_post], codec_hint));
+        }
+
+        // Non-OCR path: text->text, text->graphical, or graphical->graphical via seconv.exe
+        let seconv_bin = self.tool(ToolKind::SubtitleEdit)?;
+        let seconv_produced = out_stage_dir.join(format!("sub_op{op_idx}.{ext}"));
         let mut args = vec![
-            seconv_input.display().to_string(),
+            ocr_input.display().to_string(),
             se_fmt.into(),
             format!("--output-folder:{}", out_stage_dir.display()),
             "--overwrite".into(),
             "--no-language-suffix".into(),
         ];
 
-        if needs_ocr {
-            if is_tesseract_in_path() {
-                args.push("--ocr-engine:tesseract".into());
-                if let Some(lang) = &resolved_lang {
-                    args.push(format!("--ocr-language:{lang}"));
-                }
-            } else if let Some(nocr_db) = find_nocr_db(&seconv_bin, resolved_lang.as_deref()) {
-                args.push("--ocr-engine:nocr".into());
-                args.push(format!("--ocr-db:{}", nocr_db.display()));
-                if let Some(lang) = &resolved_lang {
-                    args.push(format!("--ocr-language:{lang}"));
-                }
-                self.warnings.push(format!(
-                    "Subtitle track #{}: `tesseract.exe` not found in PATH; falling back to built-in SubtitleEdit nOCR engine ({}).",
-                    track.index,
-                    nocr_db
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("nocr")
-                ));
-            } else {
-                args.push("--ocr-engine:tesseract".into());
-                if let Some(lang) = &resolved_lang {
-                    args.push(format!("--ocr-language:{lang}"));
-                }
-                self.warnings.push(format!(
-                    "Subtitle track #{}: `tesseract.exe` not found in PATH and no compatible .nocr database detected; Tesseract OCR may fail.",
-                    track.index
-                ));
-            }
-        } else if !is_graphical && target_is_graphical {
+        if !is_graphical && target_is_graphical {
             // Text -> bitmap rendering requires an explicit canvas resolution.
             let ref_video = self
                 .graphs
@@ -5953,6 +6170,9 @@ impl<'a> PlanBuilder<'a> {
             if let Some(lang) = &resolved_lang {
                 args.push(format!("--fce-language:{lang}"));
             }
+            if let Some(dd) = &dict_dir {
+                args.push(format!("--dictionary-folder:{}", dd.display()));
+            }
         }
         if let Some(recal) = recal_opt {
             args.push(format!("--change-speed:{:.6}", recal.speed_factor * 100.0));
@@ -5968,7 +6188,6 @@ impl<'a> PlanBuilder<'a> {
                         (seconv_produced, final_primary.clone()),
                         (seconv_idx, final_idx.clone()),
                     ],
-                    // mkvmerge imports VobSub tracks via the `.idx` index file (loading sibling `.sub`).
                     if is_demux_mode {
                         final_primary
                     } else {
@@ -5983,21 +6202,13 @@ impl<'a> PlanBuilder<'a> {
                 )
             };
 
-        let n_ocr = format!("subtitle_ocr_op{op_idx}");
-        let label = if needs_ocr {
-            format!(
-                "OCR & convert subtitle track #{} -> {:?} (seconv)",
-                track.index, ocr.target_format
-            )
-        } else {
-            format!(
+        let n_conv = format!("subtitle_ocr_op{op_idx}");
+        self.nodes.push(ExecutableNode {
+            id: n_conv.clone(),
+            label: format!(
                 "Convert subtitle track #{} -> {:?} (seconv)",
                 track.index, ocr.target_format
-            )
-        };
-        self.nodes.push(ExecutableNode {
-            id: n_ocr.clone(),
-            label,
+            ),
             tool: ToolKind::SubtitleEdit,
             resource: NodeResource::CpuIo,
             program: seconv_bin,
@@ -6010,7 +6221,7 @@ impl<'a> PlanBuilder<'a> {
             duration_hint_ms: None,
         });
 
-        Ok((mux_input_path, vec![n_ocr], codec_hint))
+        Ok((mux_input_path, vec![n_conv], codec_hint))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7851,49 +8062,6 @@ fn normalize_ocr_language_code(raw: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
-fn is_tesseract_in_path() -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let bin_name = if cfg!(windows) {
-        "tesseract.exe"
-    } else {
-        "tesseract"
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
-}
-
-fn find_nocr_db(seconv_bin: &Path, norm_lang: Option<&str>) -> Option<PathBuf> {
-    let db_filename = match norm_lang {
-        Some("rus" | "ukr" | "bul" | "bel" | "mkd" | "srp" | "kaz" | "kir" | "tgk" | "mon") => {
-            "Cyrillic.nocr"
-        }
-        Some(
-            "ara" | "heb" | "jpn" | "kor" | "chi_sim" | "chi_tra" | "ell" | "hin" | "tha"
-            | "ben" | "tam" | "tel" | "kan" | "mal" | "guj" | "pan" | "mar" | "ori" | "asm"
-            | "nep" | "sin" | "mya" | "khm" | "lao" | "bod" | "amh" | "fas" | "urd" | "pus"
-            | "yid" | "kat" | "hye" | "uig",
-        ) => return None,
-        _ => "Latin.nocr",
-    };
-
-    let mut candidate_dirs = Vec::new();
-    if let Some(se_dir) = seconv_bin.parent() {
-        candidate_dirs.push(se_dir.join("OCR"));
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidate_dirs.push(PathBuf::from(appdata).join("Subtitle Edit").join("OCR"));
-    }
-    if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
-        candidate_dirs.push(PathBuf::from(localappdata).join("Subtitle Edit").join("OCR"));
-    }
-
-    candidate_dirs
-        .into_iter()
-        .map(|d| d.join(db_filename))
-        .find(|p| p.is_file())
-}
-
 fn elementary_extension_for_track(track: &Track) -> &'static str {
     let low = format!("{} {}", track.codec_id, track.codec_name).to_ascii_lowercase();
     match track.kind {
@@ -8578,6 +8746,7 @@ mod tests {
                         target_format: TargetSubtitleFormat::Srt,
                         language: Some("ita".into()),
                         fix_common_errors: true,
+                        ..Default::default()
                     }),
                     override_language: Some("ita".into()),
                     override_title: None,
@@ -8593,8 +8762,29 @@ mod tests {
             verify_output: true,
         };
 
-        let planned = JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default())
+        let fake_root = std::env::temp_dir().join(format!(
+            "nexmux_full_dag_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tools_dir = fake_root.join("tools");
+        let vs_dir = tools_dir.join("vs");
+        let ocr_dir = tools_dir.join("ocr");
+        let models_dir = ocr_dir.join("models");
+        let se_dir = tools_dir.join("subtitleedit");
+        std::fs::create_dir_all(&vs_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&se_dir).unwrap();
+        std::fs::write(vs_dir.join("python.exe"), b"").unwrap();
+        std::fs::write(ocr_dir.join("nexmux_ocr.py"), b"").unwrap();
+        std::fs::write(models_dir.join("ch_PP-OCRv5_det_mobile.onnx"), b"").unwrap();
+        let se_exe = se_dir.join("seconv.exe");
+        std::fs::write(&se_exe, b"").unwrap();
+        let mut tools = all_tools();
+        tools.insert(ToolKind::SubtitleEdit, se_exe);
+
+        let planned = JobPlanner::plan(&spec, &[g], &tools, &PlannerOptions::default())
             .expect("Planning should succeed");
+        let _ = std::fs::remove_dir_all(&fake_root);
 
         assert!(planned.dag.validate().is_ok());
         // Must have at least the L5 JSON file in prep_files
@@ -9054,7 +9244,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_seconv5_ocr_flags_normalizes_language_and_commits_vobsub_idx() {
+    fn plans_local_ocr_engines_without_nocr_and_commits_vobsub_idx() {
         assert_eq!(normalize_ocr_language_code("en").as_deref(), Some("eng"));
         assert_eq!(normalize_ocr_language_code("it-IT").as_deref(), Some("ita"));
         assert_eq!(normalize_ocr_language_code("fre").as_deref(), Some("fra"));
@@ -9063,6 +9253,36 @@ mod tests {
             Some("chi_tra")
         );
         assert_eq!(normalize_ocr_language_code("und"), None);
+
+        // Build a synthetic tools/ layout on disk so planner resolves Python/script/models/tesseract.
+        let fake_root = std::env::temp_dir().join(format!(
+            "nexmux_ocr_plan_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tools_dir = fake_root.join("tools");
+        let vs_dir = tools_dir.join("vs");
+        let ocr_dir = tools_dir.join("ocr");
+        let models_dir = ocr_dir.join("models");
+        let tess_dir = tools_dir.join("tesseract");
+        let tess_fast = tess_dir.join("tessdata_fast");
+        let se_dir = tools_dir.join("subtitleedit");
+        let se_dicts = se_dir.join("Dictionaries");
+        for d in [&vs_dir, &ocr_dir, &models_dir, &tess_fast, &se_dicts] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let py_exe = vs_dir.join("python.exe");
+        let script = ocr_dir.join("nexmux_ocr.py");
+        let tess_exe = tess_dir.join("tesseract.exe");
+        let se_exe = se_dir.join("seconv.exe");
+        std::fs::write(&py_exe, b"").unwrap();
+        std::fs::write(&script, b"").unwrap();
+        std::fs::write(&tess_exe, b"").unwrap();
+        std::fs::write(&se_exe, b"").unwrap();
+        std::fs::write(models_dir.join("ch_PP-OCRv5_det_mobile.onnx"), b"").unwrap();
+
+        let mut tools = all_tools();
+        tools.insert(ToolKind::Tesseract, tess_exe.clone());
+        tools.insert(ToolKind::SubtitleEdit, se_exe.clone());
 
         let mut g = sample_graph();
         g.tracks[2].codec_id = "S_VOBSUB".into();
@@ -9073,7 +9293,7 @@ mod tests {
             format: SubtitleFormat::VobSub,
         });
 
-        let spec = JobSpec {
+        let make_spec = |engine: OcrEngineKind, target_format: TargetSubtitleFormat, fce: bool| JobSpec {
             job_id: "plan_ocr_vobsub".into(),
             inputs: vec![g.path.clone()],
             output: JobOutputMode::Mux {
@@ -9086,14 +9306,16 @@ mod tests {
                 mp4_faststart: false,
                 mp4_dv_muxer: Mp4DvMuxerMode::Mp4Box,
             },
-            scratch_dir: Some(std::env::temp_dir()),
+            scratch_dir: Some(fake_root.clone()),
             track_ops: vec![TrackOperation {
                 source_input_index: 0,
                 source_track_index: 2,
                 action: TrackAction::OcrSubtitle(SubtitleOcrSpec {
-                    target_format: TargetSubtitleFormat::Ass,
+                    target_format,
                     language: Some("en".into()),
-                    fix_common_errors: true,
+                    fix_common_errors: fce,
+                    engine,
+                    ..Default::default()
                 }),
                 override_language: None,
                 override_title: None,
@@ -9108,8 +9330,14 @@ mod tests {
             verify_output: false,
         };
 
-        let planned = JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default())
-            .expect("VobSub OCR planning should succeed");
+        // PaddleOCR (default) + ASS + FCE => 2 stages (nexmux_ocr.py + seconv post-process)
+        let planned = JobPlanner::plan(
+            &make_spec(OcrEngineKind::PaddleOcr, TargetSubtitleFormat::Ass, true),
+            std::slice::from_ref(&g),
+            &tools,
+            &PlannerOptions::default(),
+        )
+        .expect("VobSub PaddleOCR planning should succeed");
 
         let demux_node = &planned.dag.nodes[0];
         assert_eq!(demux_node.atomic_commits.len(), 2);
@@ -9125,21 +9353,47 @@ mod tests {
             .iter()
             .find(|n| n.id == "subtitle_ocr_op0")
             .expect("Expected subtitle_ocr_op0 node");
-        assert!(ocr_node.args[0].ends_with(".idx"));
-        assert_eq!(ocr_node.args[1], "AdvancedSubStationAlpha");
-        assert!(ocr_node
+        assert!(ocr_node.args.iter().any(|a| a == "paddle"));
+        assert!(ocr_node.args.iter().any(|a| a.ends_with(".idx")));
+        assert!(!ocr_node.args.iter().any(|a| a.contains("nocr")));
+
+        let post_node = planned
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "subtitle_post_op0")
+            .expect("Expected subtitle_post_op0 node");
+        assert_eq!(post_node.args[1], "AdvancedSubStationAlpha");
+        assert!(post_node.args.iter().any(|a| a == "--fix-common-errors"));
+        assert!(post_node.args.iter().any(|a| a == "--fce-language:eng"));
+        assert!(post_node
             .args
             .iter()
-            .any(|a| a.starts_with("--output-folder:")));
-        assert!(ocr_node.args.iter().any(|a| a == "--overwrite"));
-        assert!(ocr_node.args.iter().any(|a| a == "--no-language-suffix"));
-        assert!(ocr_node.args.iter().any(|a| a == "--ocr-language:eng"));
-        assert!(ocr_node.args.iter().any(|a| a == "--fix-common-errors"));
-        assert!(ocr_node.args.iter().any(|a| a == "--fce-language:eng"));
-        assert!(!ocr_node
-            .args
+            .any(|a| a.starts_with("--dictionary-folder:")));
+
+        // Tesseract 5 + SRT without FCE => 1 stage directly
+        let planned_tess = JobPlanner::plan(
+            &make_spec(OcrEngineKind::Tesseract, TargetSubtitleFormat::Srt, false),
+            &[g],
+            &tools,
+            &PlannerOptions::default(),
+        )
+        .expect("Tesseract planning should succeed");
+        let tess_node = planned_tess
+            .dag
+            .nodes
             .iter()
-            .any(|a| a.starts_with("/language:") || a.starts_with("--language")));
+            .find(|n| n.id == "subtitle_ocr_op0")
+            .unwrap();
+        assert!(tess_node.args.iter().any(|a| a == "tesseract"));
+        assert!(tess_node.args.iter().any(|a| a.contains("tessdata_fast")));
+        assert!(planned_tess
+            .dag
+            .nodes
+            .iter()
+            .all(|n| n.id != "subtitle_post_op0"));
+
+        let _ = std::fs::remove_dir_all(&fake_root);
     }
 
     #[test]
@@ -12030,6 +12284,26 @@ mod tests {
 
     #[test]
     fn plans_subtitle_conversions_for_all_five_formats_and_scratch_fallback() {
+        let fake_root = std::env::temp_dir().join(format!(
+            "nexmux_sub5_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tools_dir = fake_root.join("tools");
+        let vs_dir = tools_dir.join("vs");
+        let ocr_dir = tools_dir.join("ocr");
+        let models_dir = ocr_dir.join("models");
+        let se_dir = tools_dir.join("subtitleedit");
+        std::fs::create_dir_all(&vs_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&se_dir).unwrap();
+        std::fs::write(vs_dir.join("python.exe"), b"").unwrap();
+        std::fs::write(ocr_dir.join("nexmux_ocr.py"), b"").unwrap();
+        std::fs::write(models_dir.join("ch_PP-OCRv5_det_mobile.onnx"), b"").unwrap();
+        let se_exe = se_dir.join("seconv.exe");
+        std::fs::write(&se_exe, b"").unwrap();
+        let mut tools = all_tools();
+        tools.insert(ToolKind::SubtitleEdit, se_exe);
+
         let make_sub_plan = |is_graphical: bool, fmt: SubtitleFormat, target: TargetSubtitleFormat, policy: CleanupPolicy| {
             let mut g = sample_graph();
             g.tracks[2].codec_id = if is_graphical { "S_HDMV/PGS" } else { "S_TEXT/UTF8" }.into();
@@ -12060,6 +12334,7 @@ mod tests {
                         target_format: target,
                         language: Some("eng".into()),
                         fix_common_errors: true,
+                        ..Default::default()
                     }),
                     override_language: None,
                     override_title: None,
@@ -12073,7 +12348,7 @@ mod tests {
                 cleanup_policy: policy,
                 verify_output: false,
             };
-            JobPlanner::plan(&spec, &[g], &all_tools(), &PlannerOptions::default())
+            JobPlanner::plan(&spec, &[g], &tools, &PlannerOptions::default())
                 .expect("subtitle conversion plan should succeed")
         };
 
@@ -12103,12 +12378,16 @@ mod tests {
         assert!(!pgs_vob_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
         assert!(!pgs_vob_node.args.iter().any(|a| a == "--fix-common-errors"));
 
-        // PGS -> SRT (picture -> text uses OCR)
+        // PGS -> SRT (picture -> text uses unified local OCR runner + seconv FCE post-process)
         let pgs_srt = make_sub_plan(true, SubtitleFormat::Pgs, TargetSubtitleFormat::Srt, CleanupPolicy::AlwaysDelete);
         let pgs_srt_node = pgs_srt.dag.nodes.iter().find(|n| n.id == "subtitle_ocr_op0").unwrap();
-        assert_eq!(pgs_srt_node.args[1], "SubRip");
-        assert!(pgs_srt_node.args.iter().any(|a| a.starts_with("--ocr-engine:")));
-        assert!(pgs_srt_node.args.iter().any(|a| a == "--fix-common-errors"));
+        assert!(pgs_srt_node.args.iter().any(|a| a == "--engine"));
+        assert!(pgs_srt_node.args.iter().any(|a| a == "paddle"));
+        assert!(!pgs_srt_node.args.iter().any(|a| a.contains("nocr")));
+        let pgs_post_node = pgs_srt.dag.nodes.iter().find(|n| n.id == "subtitle_post_op0").unwrap();
+        assert_eq!(pgs_post_node.args[1], "SubRip");
+        assert!(pgs_post_node.args.iter().any(|a| a == "--fix-common-errors"));
+        let _ = std::fs::remove_dir_all(&fake_root);
     }
 
     #[test]

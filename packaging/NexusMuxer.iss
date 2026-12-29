@@ -2,7 +2,7 @@
 ; Automatically invoked by the release build workflow: scripts\build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.0"
+  #define MyAppVersion "1.8.0"
 #endif
 
 #define MyAppName "NexusMuxer"
@@ -194,7 +194,7 @@ Source: "{#MyStagingDir}\bin\nexusmuxer.exe"; DestDir: "{app}\bin"; Flags: ignor
 ; Isolated open-source external toolchain in tools\ (including ffmpeg, gpac, nvencc, qsvencc, vceencc, subtitleedit subdirectories)
 Source: "{#MyStagingDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; IPC protocol v1.13.0 JSON schemas for GUI integration and external scripts
+; IPC protocol v1.14.0 JSON schemas for GUI integration and external scripts
 Source: "{#MyStagingDir}\schemas\*"; DestDir: "{app}\schemas"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Documentation, source offer, and full open-source licenses (GPL, LGPL, Apache, MIT, BSD)
@@ -217,6 +217,13 @@ Filename: "{app}\{#MyGuiExeName}"; Description: "{cm:LaunchApp,{#MyAppName},{#My
 Type: files; Name: "{app}\default-language.txt"
 Type: files; Name: "{app}\bin\nexmux.exe"
 Type: dirifempty; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\tools\ocr\__pycache__"
+Type: filesandordirs; Name: "{app}\tools\vs\__pycache__"
+Type: dirifempty; Name: "{app}\tools\ocr"
+Type: dirifempty; Name: "{app}\tools\vs"
+Type: dirifempty; Name: "{app}\tools"
+Type: dirifempty; Name: "{app}"
+Type: filesandordirs; Name: "{localappdata}\NexusMuxer"
 Type: filesandordirs; Name: "{localappdata}\org.nexusmuxer.app"
 Type: filesandordirs; Name: "{userappdata}\NexusMuxer"
 Type: filesandordirs; Name: "{userappdata}\org.nexusmuxer.app"
@@ -267,6 +274,7 @@ begin
     '$gui = Get-Process -Name ''NexusMuxer-v*'' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notlike ''*Setup*'' }; ' +
     'if ($gui) { $gui | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300 }; ' +
     'Get-Process -Name ''nexusmuxer'',''nexmux'' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ' +
+    'Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq ''llama-server.exe'' -and $_.CommandLine -like ''*NexusMuxer*ocr-models*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
     'Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq ''msedgewebview2.exe'' -and $_.CommandLine -like ''*org.nexusmuxer.app*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCmd + '"',
@@ -550,6 +558,7 @@ var
   I: Integer;
 begin
   // Always clean the active user's Local and Roaming AppData folders (including redirected paths).
+  RemoveDirTreeWithRetry(ExpandConstant('{localappdata}\NexusMuxer'));
   RemoveDirTreeWithRetry(ExpandConstant('{localappdata}\org.nexusmuxer.app'));
   RemoveDirTreeWithRetry(ExpandConstant('{userappdata}\NexusMuxer'));
   RemoveDirTreeWithRetry(ExpandConstant('{userappdata}\org.nexusmuxer.app'));
@@ -573,6 +582,7 @@ begin
             ProfileDir := RemoveBackslashUnlessRoot(ProfileDir);
             if (ProfileDir <> '') and DirExists(ProfileDir) then
             begin
+              RemoveDirTreeWithRetry(ProfileDir + '\AppData\Local\NexusMuxer');
               RemoveDirTreeWithRetry(ProfileDir + '\AppData\Local\org.nexusmuxer.app');
               RemoveDirTreeWithRetry(ProfileDir + '\AppData\Roaming\NexusMuxer');
               RemoveDirTreeWithRetry(ProfileDir + '\AppData\Roaming\org.nexusmuxer.app');

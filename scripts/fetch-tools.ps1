@@ -205,8 +205,20 @@ function Find-MSBuild {
 
 function Download-Verified([string]$Url, [string]$OutFile, [string]$ExpectedSha256, [string]$Label) {
     Write-Host "    Download: $Url" -ForegroundColor DarkGray
-    & curl.exe -fL --retry 3 --progress-bar -o $OutFile $Url
-    if ($LASTEXITCODE -ne 0) {
+    $maxAttempts = 3
+    $ok = $false
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        & curl.exe -fL --retry 5 --retry-delay 2 --retry-all-errors --progress-bar -o $OutFile $Url
+        if ($LASTEXITCODE -eq 0) {
+            $ok = $true
+            break
+        }
+        if ($attempt -lt $maxAttempts) {
+            Write-Warning "Download attempt $attempt/$maxAttempts failed (curl exit $LASTEXITCODE) for $Label; retrying in 2s..."
+            Start-Sleep -Seconds 2
+        }
+    }
+    if (-not $ok) {
         throw "Download failed (curl exit $LASTEXITCODE): $Url"
     }
     Assert-FileSha256 $OutFile $ExpectedSha256 $Label
@@ -772,11 +784,13 @@ try {
     $oldPyPath = $env:PYTHONPATH
     $oldPyHome = $env:PYTHONHOME
     $oldNoUser = $env:PYTHONNOUSERSITE
+    $oldNoByte = $env:PYTHONDONTWRITEBYTECODE
     try {
         $env:PATH = "$VsDir;$VsPkgDir;$oldPath"
         $env:PYTHONPATH = $null
         $env:PYTHONHOME = $null
         $env:PYTHONNOUSERSITE = "1"
+        $env:PYTHONDONTWRITEBYTECODE = "1"
         & $VsPipeExe --version | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Smoke check vspipe.exe --version failed (exit $LASTEXITCODE)"
@@ -791,7 +805,12 @@ try {
         $env:PYTHONPATH = $oldPyPath
         $env:PYTHONHOME = $oldPyHome
         $env:PYTHONNOUSERSITE = $oldNoUser
+        $env:PYTHONDONTWRITEBYTECODE = $oldNoByte
     }
+
+    # Ensure zero stale __pycache__ folders leak into VapourSynth manifest
+    Get-ChildItem -Path $VsDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
     # Non-overlapping manifest entries across python_embed, vapoursynth, felbaker, and ffms2
     $pyRelFiles = Get-ChildItem -Path $VsDir -File | ForEach-Object { "vs/$($_.Name)" }
@@ -803,6 +822,295 @@ try {
     $Manifest.tools["vapoursynth"] = New-ManifestEntry "vapoursynth" $vsSpec $vsRelFiles
     $Manifest.tools["felbaker"] = New-ManifestEntry "felbaker" $felSpec @("vs/plugins/felbaker.dll")
     $Manifest.tools["ffms2"] = New-ManifestEntry "ffms2" $ffmsSpec @("vs/plugins/ffms2.dll")
+
+    # ------------------------------------------------------------------
+    # 9c. Tesseract 5 (slim PE-import closure) + tessdata_fast
+    # ------------------------------------------------------------------
+    $tessSpec = $Lock.tools.tesseract
+    Write-Step "Tesseract OCR 5 ($($tessSpec.version))"
+    $TessDir = Join-Path $ToolsDir "tesseract"
+    $TessExe = Join-Path $TessDir "tesseract.exe"
+    $TessMarker = Join-Path $TessDir ".nexmux_tesseract_ver"
+    $needTess = $Force -or -not (Test-Path $TessExe) -or -not (Test-Path $TessMarker)
+    if (-not $needTess) {
+        if ((Get-Content -Path $TessMarker -Raw).Trim() -ne $tessSpec.version) {
+            $needTess = $true
+        }
+    }
+    if ($needTess) {
+        if (-not $SevenZip) {
+            throw "7z.exe is required to extract Tesseract installer payload."
+        }
+        $tessArch = Join-Path $TempDir "tesseract-setup.exe"
+        $tessExt = Join-Path $TempDir "tesseract_ext"
+        Download-Verified $tessSpec.url $tessArch $tessSpec.sha256 "tesseract"
+        Extract-7z $SevenZip $tessArch $tessExt
+        if (Test-Path $TessDir) { Remove-Item -Path $TessDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $TessDir -Force | Out-Null
+
+        # Compute exact transitive DLL closure imported by tesseract.exe (skips unused ICU/Cairo/Pango/text2image DLLs).
+        $excludedRuntime = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+        $availableTess = @{}
+        Get-ChildItem -Path $tessExt -File | Where-Object {
+            $_.Name -ieq "tesseract.exe" -or $_.Extension -ieq ".dll"
+        } | Where-Object {
+            $excludedRuntime -notcontains $_.Name.ToLowerInvariant()
+        } | ForEach-Object {
+            $availableTess[$_.Name.ToLowerInvariant()] = $_
+        }
+        if (-not $availableTess.ContainsKey("tesseract.exe")) {
+            throw "tesseract.exe missing in extracted Tesseract archive."
+        }
+        $visitedTess = New-Object 'System.Collections.Generic.HashSet[string]'
+        $queueTess = New-Object 'System.Collections.Generic.Queue[string]'
+        $queueTess.Enqueue("tesseract.exe")
+        while ($queueTess.Count -gt 0) {
+            $curName = $queueTess.Dequeue()
+            if (-not $visitedTess.Add($curName)) { continue }
+            $curFile = $availableTess[$curName]
+            foreach ($dep in (Get-PeImports $curFile.FullName)) {
+                $depLower = $dep.ToLowerInvariant()
+                if ($availableTess.ContainsKey($depLower) -and -not $visitedTess.Contains($depLower)) {
+                    $queueTess.Enqueue($depLower)
+                }
+            }
+        }
+        foreach ($keepName in ($visitedTess | Sort-Object)) {
+            $srcFile = $availableTess[$keepName]
+            Copy-Item -Path $srcFile.FullName -Destination (Join-Path $TessDir $srcFile.Name) -Force
+        }
+        Set-Content -Path $TessMarker -Value $tessSpec.version -Encoding ASCII
+        Write-Host "    Extracted slim Tesseract payload ($($visitedTess.Count) files)." -ForegroundColor DarkGreen
+    } else {
+        Write-Host "    Already present in tools\tesseract ($($tessSpec.version))." -ForegroundColor Green
+    }
+    # Remove stale tessdata_best directory if left over from an older toolchain run.
+    $staleTessBest = Join-Path $TessDir "tessdata_best"
+    if (Test-Path $staleTessBest) {
+        Remove-Item -Path $staleTessBest -Recurse -Force
+    }
+    if (-not (Test-Path $TessExe)) {
+        throw "tesseract.exe missing after extraction."
+    }
+    $oldTessPath = $env:PATH
+    try {
+        $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+        & $TessExe --version | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check tesseract.exe --version failed with isolated PATH (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PATH = $oldTessPath
+    }
+    $tessFiles = Get-ChildItem -Path $TessDir -File | ForEach-Object { "tesseract/$($_.Name)" }
+    $Manifest.tools["tesseract"] = New-ManifestEntry "tesseract" $tessSpec $tessFiles
+
+    foreach ($tdKey in @("tessdata_fast")) {
+        $tdSpec = $Lock.tools.$tdKey
+        Write-Step "Tesseract traineddata: $tdKey ($($tdSpec.version))"
+        $tdDir = Join-Path $ToolsDir ($tdSpec.subdir -replace '/', '\')
+        New-Item -ItemType Directory -Path $tdDir -Force | Out-Null
+        $tdRel = @()
+        foreach ($item in $tdSpec.items) {
+            $dest = Join-Path $tdDir $item.filename
+            $need = $Force -or -not (Test-Path $dest)
+            if (-not $need) {
+                if ((Get-Sha256Lower $dest) -ne $item.sha256.ToLowerInvariant()) {
+                    $need = $true
+                }
+            }
+            if ($need) {
+                Download-Verified $item.url $dest $item.sha256 "$tdKey/$($item.filename)"
+            }
+            $tdRel += "$($tdSpec.subdir)/$($item.filename)"
+        }
+        $Manifest.tools[$tdKey] = New-ManifestEntry $tdKey $tdSpec $tdRel
+    }
+
+    # ------------------------------------------------------------------
+    # 9d. SubtitleEdit OCR Dictionaries (OCRFixReplaceList + WordSplitList + Hunspell)
+    # ------------------------------------------------------------------
+    $dictSpec = $Lock.tools.subtitleedit_dictionaries
+    Write-Step "SubtitleEdit OCR Dictionaries ($($dictSpec.version))"
+    $DictDir = Join-Path $SeDir "Dictionaries"
+    if ($Force -or -not (Test-Path (Join-Path $DictDir "ita_OCRFixReplaceList.xml"))) {
+        $seSrcTgz = Join-Path $TempDir "se_src.tar.gz"
+        $seSrcExt = Join-Path $TempDir "se_src"
+        Download-Verified $dictSpec.url $seSrcTgz $dictSpec.sha256 "subtitleedit_dictionaries"
+        New-Item -ItemType Directory -Path $seSrcExt -Force | Out-Null
+        & tar.exe -xzf $seSrcTgz -C $seSrcExt "*/Dictionaries/*"
+        if ($LASTEXITCODE -ne 0) {
+            # Fallback: extract full archive if glob fails in bsdtar
+            & tar.exe -xzf $seSrcTgz -C $seSrcExt
+            if ($LASTEXITCODE -ne 0) { throw "tar.gz extraction failed for SubtitleEdit dictionaries" }
+        }
+        $foundDictDir = Get-ChildItem -Path $seSrcExt -Recurse -Directory -Filter "Dictionaries" | Select-Object -First 1
+        if (-not $foundDictDir) {
+            throw "Dictionaries directory not found in SubtitleEdit archive."
+        }
+        if (Test-Path $DictDir) { Remove-Item -Path $DictDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $DictDir -Force | Out-Null
+        Get-ChildItem -Path $foundDictDir.FullName -File | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path $DictDir $_.Name) -Force
+        }
+    } else {
+        Write-Host "    Already present in tools\subtitleedit\Dictionaries." -ForegroundColor Green
+    }
+    $dictRel = Get-ChildItem -Path $DictDir -File | ForEach-Object { "subtitleedit/Dictionaries/$($_.Name)" }
+    $Manifest.tools["subtitleedit_dictionaries"] = New-ManifestEntry "subtitleedit_dictionaries" $dictSpec $dictRel
+
+    # ------------------------------------------------------------------
+    # 9e. PaddleOCR PP-OCRv5 Mobile ONNX runtime (tools\ocr\pylibs) & models (tools\ocr\models)
+    # ------------------------------------------------------------------
+    $OcrDir = Join-Path $ToolsDir "ocr"
+    $OcrPyLibsDir = Join-Path $OcrDir "pylibs"
+    $OcrModelsDir = Join-Path $OcrDir "models"
+    New-Item -ItemType Directory -Path $OcrDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $OcrPyLibsDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $OcrModelsDir -Force | Out-Null
+
+    $pylibsSpec = $Lock.tools.paddleocr_pylibs
+    Write-Step "PaddleOCR Python ONNX Runtime DirectML libraries ($($pylibsSpec.version))"
+    $markerFile = Join-Path $OcrPyLibsDir ".nexmux_pylibs_ok"
+    $expectedPylibsMarker = "$($pylibsSpec.version)-slim1"
+    $needPylibs = $Force -or -not (Test-Path $markerFile)
+    if (-not $needPylibs) {
+        if ((Get-Content -Path $markerFile -Raw).Trim() -ne $expectedPylibsMarker) {
+            $needPylibs = $true
+        }
+    }
+    if ($needPylibs) {
+        if (Test-Path $OcrPyLibsDir) { Remove-Item -Path $OcrPyLibsDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $OcrPyLibsDir -Force | Out-Null
+        foreach ($item in $pylibsSpec.items) {
+            $whlPath = Join-Path $TempDir ($item.filename + ".zip")
+            Download-Verified $item.url $whlPath $item.sha256 "paddleocr_pylibs/$($item.filename)"
+            Expand-Archive -Path $whlPath -DestinationPath $OcrPyLibsDir -Force
+        }
+
+        # Deterministic pruning of unused Pillow codecs, ONNX tooling, NumPy tests/dev headers, and bytecode.
+        $pilDir = Join-Path $OcrPyLibsDir "PIL"
+        if (Test-Path $pilDir) {
+            Get-ChildItem -Path $pilDir -File | Where-Object {
+                $_.Name -match '^(_avif|_imagingft|_webp|_imagingcms).+\.pyd$'
+            } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        $pruneDirs = @(
+            "onnxruntime\transformers",
+            "onnxruntime\quantization",
+            "onnxruntime\tools",
+            "onnxruntime\datasets",
+            "numpy\f2py",
+            "numpy\testing",
+            "numpy\doc",
+            "numpy\_core\include",
+            "numpy\_core\lib",
+            "numpy\typing"
+        )
+        foreach ($relDir in $pruneDirs) {
+            $targetDir = Join-Path $OcrPyLibsDir $relDir
+            if (Test-Path $targetDir) {
+                Remove-Item -Path $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $npDir = Join-Path $OcrPyLibsDir "numpy"
+        if (Test-Path $npDir) {
+            Get-ChildItem -Path $npDir -Recurse -Directory -Filter "tests" -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -Path $OcrPyLibsDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Extension -in @(".pyi", ".h", ".lib", ".a", ".c")
+        } | Remove-Item -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $OcrPyLibsDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+        Set-Content -Path $markerFile -Value $expectedPylibsMarker -Encoding ASCII
+    } else {
+        Write-Host "    Already present in tools\ocr\pylibs ($expectedPylibsMarker)." -ForegroundColor Green
+    }
+    $pylibsRel = Get-ChildItem -Path $OcrPyLibsDir -Recurse -File | ForEach-Object {
+        $_.FullName.Substring($ToolsDir.Length).TrimStart('\', '/').Replace('\', '/')
+    }
+    $Manifest.tools["paddleocr_pylibs"] = New-ManifestEntry "paddleocr_pylibs" $pylibsSpec $pylibsRel
+
+    $modelsSpec = $Lock.tools.paddleocr_models
+    Write-Step "PaddleOCR PP-OCRv5 Mobile ONNX models ($($modelsSpec.version))"
+    $expectedModelNames = @($modelsSpec.items | ForEach-Object { $_.filename.ToLowerInvariant() })
+    Get-ChildItem -Path $OcrModelsDir -Filter "*.onnx" -File -ErrorAction SilentlyContinue | Where-Object {
+        $expectedModelNames -notcontains $_.Name.ToLowerInvariant()
+    } | ForEach-Object {
+        Write-Host "    Removing obsolete ONNX model: $($_.Name)" -ForegroundColor DarkGray
+        Remove-Item -Path $_.FullName -Force
+    }
+    $modelRel = @()
+    foreach ($item in $modelsSpec.items) {
+        $dest = Join-Path $OcrModelsDir $item.filename
+        $need = $Force -or -not (Test-Path $dest)
+        if (-not $need) {
+            if ((Get-Sha256Lower $dest) -ne $item.sha256.ToLowerInvariant()) {
+                $need = $true
+            }
+        }
+        if ($need) {
+            Download-Verified $item.url $dest $item.sha256 "paddleocr_models/$($item.filename)"
+        }
+        $modelRel += "ocr/models/$($item.filename)"
+    }
+    $Manifest.tools["paddleocr_models"] = New-ManifestEntry "paddleocr_models" $modelsSpec $modelRel
+
+    # Sync unified OCR runner script from scripts\ocr\nexmux_ocr.py
+    $ocrScriptSrc = Join-Path $ScriptDir "ocr\nexmux_ocr.py"
+    if (Test-Path $ocrScriptSrc) {
+        Copy-Item -Path $ocrScriptSrc -Destination (Join-Path $OcrDir "nexmux_ocr.py") -Force
+    }
+
+    # Smoke test PaddleOCR ONNX imports + numpy/PIL ops + model load + dictionary metadata check
+    $oldPath = $env:PATH
+    $oldPyPath = $env:PYTHONPATH
+    $oldPyHome = $env:PYTHONHOME
+    $oldNoUser = $env:PYTHONNOUSERSITE
+    $oldNoByte = $env:PYTHONDONTWRITEBYTECODE
+    try {
+        $env:PATH = "$VsDir;$oldPath"
+        $env:PYTHONPATH = $OcrPyLibsDir
+        $env:PYTHONHOME = $null
+        $env:PYTHONNOUSERSITE = "1"
+        $env:PYTHONDONTWRITEBYTECODE = "1"
+        $ocrModelsPyPath = $OcrModelsDir.Replace("'", "\\'")
+        $ocrPyLibsPyPath = $OcrPyLibsDir.Replace("'", "\\'")
+        $ocrCheck = @"
+import sys, io, os
+sys.path.insert(0, r'$ocrPyLibsPyPath')
+import onnxruntime as ort, numpy as np
+from PIL import Image
+arr = np.zeros((32, 64, 3), dtype=np.uint8)
+arr[8:24, 10:54] = 255
+img = Image.fromarray(arr).resize((128, 64), Image.Resampling.BICUBIC)
+buf = io.BytesIO()
+img.save(buf, format='PNG')
+assert buf.tell() > 0
+models_dir = r'$ocrModelsPyPath'
+ort.InferenceSession(os.path.join(models_dir, 'ch_PP-OCRv5_det_mobile.onnx'), providers=['CPUExecutionProvider'])
+lens = {}
+for mn in ('latin_PP-OCRv5_rec_mobile.onnx', 'eslav_PP-OCRv5_rec_mobile.onnx', 'ch_PP-OCRv5_rec_mobile.onnx'):
+    rec = ort.InferenceSession(os.path.join(models_dir, mn), providers=['CPUExecutionProvider'])
+    chars = (rec.get_modelmeta().custom_metadata_map or {}).get('character', '').splitlines()
+    assert len(chars) > 100, f'Empty charset metadata for {mn}'
+    lens[mn.split('_')[0]] = len(chars)
+print('OCR_SMOKE_OK providers=', ort.get_available_providers(), 'charsets=', lens)
+"@
+        $smokeOut = & $PyExe -c $ocrCheck
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke check for PaddleOCR ONNX runtime/models failed (exit $LASTEXITCODE)"
+        }
+        Write-Host "    $smokeOut" -ForegroundColor DarkGreen
+    } finally {
+        $env:PATH = $oldPath
+        $env:PYTHONPATH = $oldPyPath
+        $env:PYTHONHOME = $oldPyHome
+        $env:PYTHONNOUSERSITE = $oldNoUser
+        $env:PYTHONDONTWRITEBYTECODE = $oldNoByte
+    }
 
     # ------------------------------------------------------------------
     # 10. Microsoft Visual C++ 2015-2022 Redistributable (x64)

@@ -1,11 +1,24 @@
 import React, { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, RotateCcw, Scan, ShieldAlert } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Info,
+  Loader2,
+  RotateCcw,
+  Scan,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { ipcApi } from "../api/ipcClient";
 import { useI18n } from "../i18n";
 import { ClampedNumberInput } from "./ClampedNumberInput";
 import { ThemedCombobox } from "./ThemedCombobox";
 import { BCP47_LANGUAGE_OPTIONS } from "../utils/autoNamer";
 import {
+  defaultPaddleOcrParams,
+  defaultTesseractOcrParams,
+  defaultVisionLlmOcrParams,
   toAdvancedHdrPair,
   type AutoCropResult,
   type ContainerFormat,
@@ -20,6 +33,9 @@ import {
   type Mp4DvMuxerMode,
   type NormalizedTrackAction,
   type NormalizedTrackOperation,
+  type OcrAddonProgressEvent,
+  type OcrEngineKind,
+  type PaddleExecutionProvider,
   type Rational,
   type SourceEntry,
   type TargetAudioCodec,
@@ -29,6 +45,8 @@ import {
   type TrackRowState,
   type VideoEncoderBackend,
   type VideoFpsChangeMode,
+  type VisionLlmAcceleration,
+  type VisionLlmAddonStatus,
 } from "../types/ipc";
 import {
   clampQualityToRange,
@@ -83,6 +101,11 @@ interface TrackPropertiesPanelProps {
     updater: (sc: DemuxSidecarRowState) => DemuxSidecarRowState
   ) => void;
   onDetectCrop: (sourceIndex: number) => Promise<AutoCropResult | null>;
+  visionLlmStatus: VisionLlmAddonStatus | null;
+  visionLlmInstalling: boolean;
+  visionLlmProgress: OcrAddonProgressEvent | null;
+  onInstallVisionLlm: () => Promise<void>;
+  onCancelVisionLlmInstall: () => Promise<void>;
 }
 
 const FPS_PRESETS: Array<{ value: string; label?: string; rational: Rational | null }> = [
@@ -203,6 +226,11 @@ function buildDefaultAction(
         target_format: "srt",
         language: normalizeOcrLanguageCode(track.language) || null,
         fix_common_errors: true,
+        engine: "paddle_ocr",
+        tesseract: defaultTesseractOcrParams(),
+        paddle: defaultPaddleOcrParams(),
+        vision_llm: defaultVisionLlmOcrParams(),
+        auto_detect_assa_alignment: false,
       };
   }
 }
@@ -231,6 +259,11 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
   onUpdateRow,
   onUpdateSidecar,
   onDetectCrop,
+  visionLlmStatus,
+  visionLlmInstalling,
+  visionLlmProgress,
+  onInstallVisionLlm,
+  onCancelVisionLlmInstall,
 }) => {
   const { t, localeMeta, formatTrackKind } = useI18n();
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -242,6 +275,7 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
     video_enc: true,
     audio_enc: true,
     sub_ocr: true,
+    ocr_model_params: true,
     chapters_list: true,
     source_info: true,
   });
@@ -2495,6 +2529,58 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
               const isTargetGraphical =
                 action.target_format === "sup" || action.target_format === "vob_sub";
               const usesOcr = isSourceGraphical && !isTargetGraphical;
+              const ocrEngine: OcrEngineKind = action.engine ?? "paddle_ocr";
+              const tessParams = action.tesseract ?? defaultTesseractOcrParams();
+              const paddleParams = action.paddle ?? defaultPaddleOcrParams();
+              const vlmParams = action.vision_llm ?? defaultVisionLlmOcrParams();
+              const vlmInstalled = Boolean(visionLlmStatus?.installed);
+              const engineLabel =
+                ocrEngine === "tesseract"
+                  ? "Tesseract 5"
+                  : ocrEngine === "vision_llm"
+                    ? "Vision-LLM"
+                    : "PaddleOCR";
+              const selectEngine = (next: OcrEngineKind) =>
+                updateAction({
+                  ...action,
+                  engine: next,
+                  tesseract: tessParams,
+                  paddle: paddleParams,
+                  vision_llm: vlmParams,
+                });
+              const resetCurrentEngineParams = () => {
+                if (ocrEngine === "tesseract") {
+                  updateAction({
+                    ...action,
+                    engine: ocrEngine,
+                    tesseract: defaultTesseractOcrParams(),
+                  });
+                } else if (ocrEngine === "paddle_ocr") {
+                  updateAction({
+                    ...action,
+                    engine: ocrEngine,
+                    paddle: defaultPaddleOcrParams(),
+                  });
+                } else {
+                  updateAction({
+                    ...action,
+                    engine: ocrEngine,
+                    vision_llm: defaultVisionLlmOcrParams(),
+                  });
+                }
+              };
+              const vlmProgressPct = Math.round(visionLlmProgress?.percent ?? 0);
+              const vlmStageText = visionLlmProgress
+                ? visionLlmProgress.stage === "downloading"
+                  ? t("ocrAddon.stage.downloading", { file: visionLlmProgress.current_file })
+                  : visionLlmProgress.stage === "verifying"
+                    ? t("ocrAddon.stage.verifying", { file: visionLlmProgress.current_file })
+                    : visionLlmProgress.stage === "extracting"
+                      ? t("ocrAddon.stage.extracting", { file: visionLlmProgress.current_file })
+                      : visionLlmProgress.stage === "completed"
+                        ? t("ocrAddon.stage.completed")
+                        : t("ocrAddon.stage.cancelled")
+                : "";
               return (
                 <div className="prop-section-body">
                   <div className="prop-row">
@@ -2515,52 +2601,109 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                       <option value="web_vtt">WebVTT (.vtt)</option>
                     </select>
                   </div>
-                  <div
-                    className={`alert-box ${usesOcr ? "warn" : ""}`}
-                    style={{ fontSize: 11.5, padding: "6px 8px" }}
-                  >
-                    {usesOcr
-                      ? t("prop.sub.ocrNotice")
-                      : isSourceGraphical && isTargetGraphical
+                  {!usesOcr && (
+                    <div
+                      className="alert-box"
+                      style={{ fontSize: 11.5, padding: "6px 8px" }}
+                    >
+                      {isSourceGraphical && isTargetGraphical
                         ? t("prop.sub.imgToImgNotice")
                         : !isSourceGraphical && isTargetGraphical
                           ? t("prop.sub.textToImgNotice")
                           : t("prop.sub.textToTextNotice")}
-                  </div>
-                  {usesOcr && (
-                    <div className="prop-row">
-                      <label className="prop-label">{t("prop.ocrLanguage")}</label>
-                      <select
-                        value={normalizedOcrLang}
-                        onChange={(e) =>
-                          updateAction({
-                            ...action,
-                            language: e.target.value ? e.target.value : null,
-                          })
-                        }
-                      >
-                        <option value="">{t("prop.ocrAutoTrackLang")}</option>
-                        {normalizedOcrLang && !isKnownOcrLanguageCode(normalizedOcrLang) && (
-                          <option value={normalizedOcrLang}>
-                            {t("prop.ocrCustomLang", { code: normalizedOcrLang })}
-                          </option>
-                        )}
-                        <optgroup label={t("prop.ocrPrimaryGroup")}>
-                          {ocrLanguages.primary.map((lang) => (
-                            <option key={lang.code} value={lang.code}>
-                              {lang.label} ({lang.code})
-                            </option>
-                          ))}
-                        </optgroup>
-                        <optgroup label={t("prop.ocrOtherGroup")}>
-                          {ocrLanguages.other.map((lang) => (
-                            <option key={lang.code} value={lang.code}>
-                              {lang.label} ({lang.code})
-                            </option>
-                          ))}
-                        </optgroup>
-                      </select>
                     </div>
+                  )}
+                  {usesOcr && (
+                    <>
+                      <div className="prop-row-stack">
+                        <label className="prop-label">{t("prop.ocr.engineLabel")}</label>
+                        <div
+                          className="ocr-engine-stack"
+                          role="radiogroup"
+                          aria-label={t("prop.ocr.engineLabel")}
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={ocrEngine === "tesseract"}
+                            className={`ocr-engine-btn ${ocrEngine === "tesseract" ? "selected" : ""}`}
+                            onClick={() => selectEngine("tesseract")}
+                          >
+                            <span className="ocr-engine-title-row">Tesseract 5</span>
+                            <span className="ocr-engine-right">
+                              <span className="ocr-tier-badge faster">
+                                {t("prop.ocr.tier.faster")}
+                              </span>
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={ocrEngine === "paddle_ocr"}
+                            className={`ocr-engine-btn ${ocrEngine === "paddle_ocr" ? "selected" : ""}`}
+                            onClick={() => selectEngine("paddle_ocr")}
+                          >
+                            <span className="ocr-engine-title-row">PaddleOCR</span>
+                            <span className="ocr-engine-right">
+                              <span className="ocr-tier-badge balanced">
+                                {t("prop.ocr.tier.balanced")}
+                              </span>
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={ocrEngine === "vision_llm"}
+                            className={`ocr-engine-btn ${ocrEngine === "vision_llm" ? "selected" : ""} ${!vlmInstalled ? "dimmed" : ""}`}
+                            onClick={() => selectEngine("vision_llm")}
+                          >
+                            <span className="ocr-engine-title-row">Vision-LLM</span>
+                            <span className="ocr-engine-right">
+                              <span className="ocr-tier-badge best">
+                                {t("prop.ocr.tier.best")}
+                              </span>
+                              {!vlmInstalled && <Download size={13} />}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="prop-row">
+                        <label className="prop-label">{t("prop.ocrLanguage")}</label>
+                        <select
+                          value={normalizedOcrLang}
+                          onChange={(e) =>
+                            updateAction({
+                              ...action,
+                              language: e.target.value ? e.target.value : null,
+                            })
+                          }
+                        >
+                          <option value="">{t("prop.ocrAutoTrackLang")}</option>
+                          {normalizedOcrLang && !isKnownOcrLanguageCode(normalizedOcrLang) && (
+                            <option value={normalizedOcrLang}>
+                              {t("prop.ocrCustomLang", { code: normalizedOcrLang })}
+                            </option>
+                          )}
+                          <optgroup label={t("prop.ocrPrimaryGroup")}>
+                            {ocrLanguages.primary.map((lang) => (
+                              <option key={lang.code} value={lang.code}>
+                                {lang.label} ({lang.code})
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label={t("prop.ocrOtherGroup")}>
+                            {ocrLanguages.other.map((lang) => (
+                              <option key={lang.code} value={lang.code}>
+                                {lang.label} ({lang.code})
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
+                      </div>
+                    </>
                   )}
                   {!isTargetGraphical && (
                     <label className="prop-inline">
@@ -2575,6 +2718,326 @@ export const TrackPropertiesPanel: React.FC<TrackPropertiesPanelProps> = React.m
                         {usesOcr ? t("prop.ocrFixErrors") : t("prop.sub.fixErrorsText")}
                       </span>
                     </label>
+                  )}
+                  {usesOcr && action.target_format === "ass" && (
+                    <label className="prop-inline">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(action.auto_detect_assa_alignment)}
+                        onChange={(e) =>
+                          updateAction({
+                            ...action,
+                            auto_detect_assa_alignment: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>{t("prop.ocr.assaAlign")}</span>
+                    </label>
+                  )}
+                  {usesOcr && ocrEngine === "vision_llm" && !vlmInstalled && (
+                    <div className="ocr-addon-notice">
+                      <div className="ocr-addon-notice-title">
+                        <Info size={14} />
+                        <span>{t("prop.ocr.vlm.notInstalledTitle")}</span>
+                      </div>
+                      <div className="ocr-addon-notice-desc">
+                        {t("prop.ocr.vlm.notInstalledDesc")}
+                      </div>
+                      {visionLlmInstalling ? (
+                        <div className="ocr-progress-wrap">
+                          <div className="ocr-progress-meta">
+                            <span>{vlmStageText}</span>
+                            <span className="mono">{vlmProgressPct}%</span>
+                          </div>
+                          <div className="ocr-progress-track">
+                            <div
+                              className="ocr-progress-fill"
+                              style={{ width: `${vlmProgressPct}%` }}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm ocr-addon-install-full"
+                            onClick={() => void onCancelVisionLlmInstall()}
+                          >
+                            <X size={13} />
+                            <span>{t("ocrAddon.cancelBtn")}</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary ocr-addon-install-full"
+                          disabled={isBusy}
+                          onClick={() => void onInstallVisionLlm()}
+                        >
+                          <Download size={14} />
+                          <span>{t("prop.ocr.vlm.installBtn")}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {usesOcr && !(ocrEngine === "vision_llm" && !vlmInstalled) && (
+                    <div className="ocr-params-box">
+                      <div className="ocr-params-header">
+                        <button
+                          type="button"
+                          className="ocr-params-toggle"
+                          onClick={() => toggle("ocr_model_params")}
+                        >
+                          {openSections.ocr_model_params ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                          <span>{t("prop.ocr.paramsTitle", { engine: engineLabel })}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ocr-params-reset"
+                          onClick={resetCurrentEngineParams}
+                        >
+                          {t("prop.ocr.resetParams")}
+                        </button>
+                      </div>
+                      {openSections.ocr_model_params && (
+                        <div className="ocr-params-body">
+                          {ocrEngine === "tesseract" && (
+                            <>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.tess.psm")}</label>
+                                <select
+                                  value={tessParams.psm == null ? "auto" : String(tessParams.psm)}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "tesseract",
+                                      tesseract: {
+                                        ...tessParams,
+                                        psm:
+                                          e.target.value === "auto"
+                                            ? null
+                                            : Number.parseInt(e.target.value, 10),
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="auto">{t("prop.ocr.tess.psmAuto")}</option>
+                                  <option value="6">{t("prop.ocr.tess.psm6")}</option>
+                                  <option value="7">{t("prop.ocr.tess.psm7")}</option>
+                                  <option value="11">{t("prop.ocr.tess.psm11")}</option>
+                                </select>
+                              </div>
+                              <label className="prop-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={tessParams.isolate_colors}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "tesseract",
+                                      tesseract: {
+                                        ...tessParams,
+                                        isolate_colors: e.target.checked,
+                                      },
+                                    })
+                                  }
+                                />
+                                <span>{t("prop.ocr.isolateColors")}</span>
+                              </label>
+                            </>
+                          )}
+
+                          {ocrEngine === "paddle_ocr" && (
+                            <>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.paddle.provider")}</label>
+                                <select
+                                  value={paddleParams.execution_provider}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "paddle_ocr",
+                                      paddle: {
+                                        ...paddleParams,
+                                        execution_provider: e.target
+                                          .value as PaddleExecutionProvider,
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="auto">{t("prop.ocr.paddle.auto")}</option>
+                                  <option value="direct_ml">
+                                    {t("prop.ocr.paddle.directml")}
+                                  </option>
+                                  <option value="cpu">{t("prop.ocr.paddle.cpu")}</option>
+                                </select>
+                              </div>
+                              <div className="prop-row">
+                                <label className="prop-label">
+                                  {t("prop.ocr.paddle.detThresh")}
+                                </label>
+                                <div className="ocr-slider-row">
+                                  <input
+                                    type="range"
+                                    min={0.1}
+                                    max={0.6}
+                                    step={0.05}
+                                    value={paddleParams.det_db_thresh}
+                                    onChange={(e) =>
+                                      updateAction({
+                                        ...action,
+                                        engine: "paddle_ocr",
+                                        paddle: {
+                                          ...paddleParams,
+                                          det_db_thresh: Number.parseFloat(e.target.value),
+                                        },
+                                      })
+                                    }
+                                  />
+                                  <span className="mono ocr-slider-val">
+                                    {paddleParams.det_db_thresh.toFixed(2)}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.paddle.minConf")}</label>
+                                <div className="ocr-slider-row">
+                                  <input
+                                    type="range"
+                                    min={0.5}
+                                    max={0.95}
+                                    step={0.05}
+                                    value={paddleParams.min_confidence}
+                                    onChange={(e) =>
+                                      updateAction({
+                                        ...action,
+                                        engine: "paddle_ocr",
+                                        paddle: {
+                                          ...paddleParams,
+                                          min_confidence: Number.parseFloat(e.target.value),
+                                        },
+                                      })
+                                    }
+                                  />
+                                  <span className="mono ocr-slider-val">
+                                    {paddleParams.min_confidence.toFixed(2)}
+                                  </span>
+                                </div>
+                              </div>
+                              <label className="prop-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={paddleParams.isolate_colors}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "paddle_ocr",
+                                      paddle: {
+                                        ...paddleParams,
+                                        isolate_colors: e.target.checked,
+                                      },
+                                    })
+                                  }
+                                />
+                                <span>{t("prop.ocr.isolateColors")}</span>
+                              </label>
+                            </>
+                          )}
+
+                          {ocrEngine === "vision_llm" && vlmInstalled && (
+                            <>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.vlm.accel")}</label>
+                                <select
+                                  value={vlmParams.acceleration}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "vision_llm",
+                                      vision_llm: {
+                                        ...vlmParams,
+                                        acceleration: e.target.value as VisionLlmAcceleration,
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="auto">{t("prop.ocr.vlm.auto")}</option>
+                                  <option value="vulkan">{t("prop.ocr.vlm.vulkan")}</option>
+                                  <option value="cpu">{t("prop.ocr.vlm.cpu")}</option>
+                                </select>
+                              </div>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.vlm.temp")}</label>
+                                <div className="ocr-slider-row">
+                                  <input
+                                    type="range"
+                                    min={0.0}
+                                    max={0.5}
+                                    step={0.05}
+                                    value={vlmParams.temperature}
+                                    onChange={(e) =>
+                                      updateAction({
+                                        ...action,
+                                        engine: "vision_llm",
+                                        vision_llm: {
+                                          ...vlmParams,
+                                          temperature: Number.parseFloat(e.target.value),
+                                        },
+                                      })
+                                    }
+                                  />
+                                  <span className="mono ocr-slider-val">
+                                    {vlmParams.temperature.toFixed(2)}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="prop-row">
+                                <label className="prop-label">{t("prop.ocr.vlm.prompt")}</label>
+                                <input
+                                  type="text"
+                                  value={vlmParams.custom_prompt ?? ""}
+                                  placeholder={t("prop.ocr.vlm.promptPlaceholder")}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "vision_llm",
+                                      vision_llm: {
+                                        ...vlmParams,
+                                        custom_prompt: e.target.value ? e.target.value : null,
+                                      },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <label className="prop-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={vlmParams.isolate_colors}
+                                  onChange={(e) =>
+                                    updateAction({
+                                      ...action,
+                                      engine: "vision_llm",
+                                      vision_llm: {
+                                        ...vlmParams,
+                                        isolate_colors: e.target.checked,
+                                      },
+                                    })
+                                  }
+                                />
+                                <span>{t("prop.ocr.isolateColors")}</span>
+                              </label>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {visionLlmInstalling && ocrEngine !== "vision_llm" && (
+                    <div className="prop-inline" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                      <Loader2 size={12} className="icon-spin" />
+                      <span>{vlmStageText} ({vlmProgressPct}%)</span>
+                    </div>
                   )}
                 </div>
               );

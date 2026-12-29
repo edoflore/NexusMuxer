@@ -61,6 +61,7 @@ export type CustomSubtitleRule =
       rule: "keep_preferred_text_only";
     }
   | {
+      engine?: OcrEngineKind & string;
       fix_common_errors?: boolean;
       rule: "keep_preferred_ocr_graphical";
       target_format: TargetSubtitleFormat;
@@ -68,6 +69,11 @@ export type CustomSubtitleRule =
   | {
       rule: "drop_all";
     };
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "OcrEngineKind".
+ */
+export type OcrEngineKind = "paddle_ocr" | "tesseract" | "vision_llm";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "TargetSubtitleFormat".
@@ -453,6 +459,7 @@ export type ToolKind =
   | "qsv_enc_c"
   | "vce_enc_c"
   | "subtitle_edit"
+  | "tesseract"
   | "vs_pipe"
   | "fel_baker"
   | "ffms2";
@@ -744,13 +751,21 @@ export type TrackAction =
       op: "extract_audio_core";
     }
   | {
+      auto_detect_assa_alignment?: boolean;
+      /**
+       * Selected local OCR engine (`PaddleOcr` by default).
+       */
+      engine?: OcrEngineKind & string;
       fix_common_errors: boolean;
       /**
        * Language code for OCR / spell checking (e.g. "eng", "ita").
        */
       language?: string | null;
       op: "ocr_subtitle";
+      paddle?: PaddleOcrParams;
       target_format: TargetSubtitleFormat;
+      tesseract?: TesseractOcrParams;
+      vision_llm?: VisionLlmOcrParams;
     };
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
@@ -880,6 +895,21 @@ export type SpeedConversionPreset =
       factor: number;
       preset: "custom_factor";
     };
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "PaddleExecutionProvider".
+ */
+export type PaddleExecutionProvider = "auto" | "direct_ml" | "cpu";
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "TesseractModelProfile".
+ */
+export type TesseractModelProfile = "best" | "fast";
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "VisionLlmAcceleration".
+ */
+export type VisionLlmAcceleration = "auto" | "vulkan" | "cpu";
 /**
  * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
  * via the `definition` "IssueSeverity".
@@ -2042,6 +2072,38 @@ export interface AudioSpeedConversion {
    * If true, preserves original pitch using the FFmpeg `rubberband` filter; if false, uses `asetrate` + `aresample=resampler=soxr`.
    */
   preserve_pitch: boolean;
+}
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "PaddleOcrParams".
+ */
+export interface PaddleOcrParams {
+  det_db_thresh?: number;
+  execution_provider?: PaddleExecutionProvider & string;
+  isolate_colors?: boolean;
+  min_confidence?: number;
+}
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "TesseractOcrParams".
+ */
+export interface TesseractOcrParams {
+  isolate_colors?: boolean;
+  model_profile?: TesseractModelProfile & string;
+  /**
+   * Optional Tesseract page segmentation mode (`None` = Auto; typical values: 6, 7, 11).
+   */
+  psm?: number | null;
+}
+/**
+ * This interface was referenced by `NexusMuxerProtocolBundle`'s JSON-Schema
+ * via the `definition` "VisionLlmOcrParams".
+ */
+export interface VisionLlmOcrParams {
+  acceleration?: VisionLlmAcceleration & string;
+  custom_prompt?: string | null;
+  isolate_colors?: boolean;
+  temperature?: number;
 }
 /**
  * Optional tri-state overrides for Matroska v4 / RFC 9559 track flags.

@@ -73,6 +73,20 @@ pub fn default_presets_dir() -> Option<PathBuf> {
     default_data_dir().map(|d| d.join("presets"))
 }
 
+/// Returns `%LocalAppData%\NexusMuxer\ocr-models` for optional local OCR models
+/// (falling back to `%AppData%\NexusMuxer\ocr-models` if `LOCALAPPDATA` is unset).
+pub fn default_ocr_models_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("NexusMuxer").join("ocr-models"))
+        .or_else(|| default_data_dir().map(|d| d.join("ocr-models")))
+}
+
+/// Returns `%LocalAppData%\NexusMuxer\ocr-models\vision-llm` for the optional
+/// local Vision-LLM OCR add-on (`llama-server.exe` + `GLM-OCR-Q8_0.gguf` + `mmproj`).
+pub fn vision_llm_addon_dir() -> Option<PathBuf> {
+    default_ocr_models_dir().map(|d| d.join("vision-llm"))
+}
+
 /// Normalizes long paths (>260 chars) on Windows with the extended-length `\\?\` prefix.
 pub fn to_extended_length_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
